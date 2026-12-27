@@ -273,10 +273,10 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
   }
   const readOnly = library.readOnly === true || page?.directory.readOnly === true
   function folderActions(folder: Crumb, canUpload: boolean | undefined, canPublish: boolean | undefined, canAppend?: boolean): ContextMenuItem[] {
-    if (readOnly) return page?.directory.managementEnabled!==true && canAppend === true ? [{ label: 'Добавить файл', icon: 'upload', onSelect: () => openAction('append', folder) }] : []
+    if (readOnly) return page?.directory.managementEnabled!==true && canAppend === true ? [{ label: 'Загрузить файл', icon: 'upload', onSelect: () => openAction('append', folder) }] : []
     const actions: ContextMenuItem[] = []
     if (canPublish === true) actions.push({ label: 'Поделиться', icon: 'link', onSelect: () => openAction('share', folder) })
-    if (page?.directory.managementEnabled!==true && canUpload === true) actions.push({ label: 'Загрузить', icon: 'upload', onSelect: () => openAction('upload', folder) })
+    if (page?.directory.managementEnabled!==true && canUpload === true) actions.push({ label: 'Загрузить файл', icon: 'upload', onSelect: () => openAction('upload', folder) })
     return actions
   }
   const favorites = useFavorites()
@@ -295,10 +295,14 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
     ]
   }
   const uploadAction = page?.directory.managementEnabled!==true && currentFolder && (readOnly
-    ? page?.directory.readOnly === true && page.directory.canAppend === true ? {kind: 'append' as const, label: 'Добавить файл'} : null
-    : page?.directory.canUpload === true ? {kind: 'upload' as const, label: 'Загрузить'} : null)
-  // Keep the primary action visible and preserve the exact same folder target
-  // and permission recheck in LibraryFolderDialog. Child-row menus are unchanged.
+    ? page?.directory.readOnly === true && page.directory.canAppend === true ? {kind: 'append' as const} : null
+    : page?.directory.canUpload === true ? {kind: 'upload' as const} : null)
+  // Same primary Add menu on all file sources; available actions are based on
+  // the existing capability checks, never on a UI-only permission inference.
+  const addItems: ContextMenuItem[] = currentFolder ? [
+    ...(uploadAction ? [{ label: 'Загрузить файл', icon: 'upload' as const, onSelect: () => openAction(uploadAction.kind, currentFolder) }] : []),
+    ...(canManageHere ? [{ label: 'Новая папка', icon: 'plus' as const, onSelect: () => showManagement({kind:'mkdir',folder:currentFolder}) }] : []),
+  ] : []
   const toolbar = currentFolder ? [
     ...favoriteItems(currentFolder.id),
     ...(!readOnly && page?.directory.canPublish === true
@@ -324,11 +328,9 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
     </nav>
     <header className="files-page-header">
       <div className="page-heading"><h2 id="library-directory-heading" ref={heading} tabIndex={-1}>{name}</h2><p className="library-directory__hint">{capability ? (readOnly?'NFS · Управление по правам':'Управление по правам') : readOnly ? (page?.directory.canAppend===true ? 'NFS · Добавление новых файлов' : 'NFS · Только чтение') : 'Внешняя библиотека'}</p></div>
-      {uploadAction || toolbar.length || canManageHere || canOpenTrash ? <div className="files-toolbar library-directory__toolbar">
-        {canManageHere && currentFolder && !uploadAction ? <button className="button button--primary library-directory__upload" type="button" onClick={event=>{event.currentTarget.focus({preventScroll:true});showManagement({kind:'mkdir',folder:currentFolder})}}><Icon name="plus"/><span>Новая папка</span></button>:null}
-        {canManageHere && currentFolder && uploadAction ? <button className="button button--ghost library-management-secondary" type="button" onClick={()=>showManagement({kind:'mkdir',folder:currentFolder})}><Icon name="plus"/><span>Новая папка</span></button>:null}
+      {addItems.length || toolbar.length || canOpenTrash ? <div className="files-toolbar library-directory__toolbar">
+        {addItems.length ? <ActionMenu label="Добавить" triggerLabel="Добавить" items={addItems} /> : null}
         {canOpenTrash?<button className="icon-button" aria-label="Корзина библиотеки" title="Корзина библиотеки" type="button" onClick={event=>{event.currentTarget.focus({preventScroll:true});setTrashOpen(true)}}><Icon name="trash"/></button>:null}
-        {uploadAction && currentFolder ? <button className="button button--primary library-directory__upload" type="button" onClick={event=>{event.currentTarget.focus({preventScroll:true});openAction(uploadAction.kind,currentFolder)}}><Icon name="upload"/><span>{uploadAction.label}</span></button> : null}
         {toolbar.length ? <ActionMenu objectName={name} label={`Действия папки: ${name}`} items={toolbar} /> : null}
       </div> : null}
     </header>

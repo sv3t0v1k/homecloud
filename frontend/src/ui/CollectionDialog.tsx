@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
-import { Icon } from './Icon'
+import { LiquidCloseButton } from './LiquidCloseButton'
 import './collection-dialog.css'
 
 export type CollectionKind = 'activity' | 'favorites'
@@ -26,7 +26,7 @@ export function CollectionDialog({ kind, onClose, viewer, children, headerAction
       onClose()
       return
     }
-    const animation = overlay.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 250, easing: 'ease-out', fill: 'both' })
+    const animation = overlay.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 450, easing: 'cubic-bezier(.4, 0, .3, 1)', fill: 'both' })
     closingAnimation.current = animation
     const finish = () => { if (closingAnimation.current === animation) onClose() }
     void animation.finished.then(finish, finish)
@@ -49,7 +49,7 @@ export function CollectionDialog({ kind, onClose, viewer, children, headerAction
       <div ref={dialog} role="dialog" aria-modal={!showingViewer || undefined} aria-labelledby="collection-title" tabIndex={-1} className="dialog-surface collection-dialog">
         <header className="dialog-header collection-header">
           <h2 id="collection-title">{title}</h2>
-          <div className="collection-header-actions">{headerActions}<button type="button" ref={closeRef} className="icon-button collection-close" aria-label="Закрыть окно" onClick={animateClose}><Icon name="close"/></button></div>
+          <div className="collection-header-actions">{headerActions}<LiquidCloseButton ref={closeRef} aria-label="Закрыть окно" onClick={animateClose} /></div>
         </header>
         <div className="collection-body">{children}</div>
       </div>

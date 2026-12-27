@@ -1,9 +1,17 @@
 
 :root {
-  /* Общие параметры кнопки Liquid Close */
-  --liquid-close-size: 44px;
-  --liquid-close-icon-size: 20px;
-  --liquid-close-radius: 999px;
+  /* Canonical control geometry: semantic variants, not screen-local sizes. */
+  --control-size: 44px;
+  --control-icon-size: 20px;
+  --control-radius-pill: 999px;
+  --control-radius-field: 14px;
+  --control-compact-size: 36px;
+  --control-neutral-rest: rgb(128 128 128 / 13%);
+  --control-neutral-hover: rgb(128 128 128 / 24%);
+  /* Legacy aliases for close, consumed by the shared icon control. */
+  --liquid-close-size: var(--control-size);
+  --liquid-close-icon-size: var(--control-icon-size);
+  --liquid-close-radius: var(--control-radius-pill);
   --liquid-close-expanded-width: 128px;
   --liquid-close-upload-width: 116px;
   --liquid-close-label-width: 85px;

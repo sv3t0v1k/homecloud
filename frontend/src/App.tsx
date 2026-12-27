@@ -79,8 +79,8 @@ function LibraryDirectoryRoute() {
 }
 
 function DirectoryRoute({ root = false }: { root?: boolean }) {
-  const { revision, libraryRevision, openCollection } = useOutletContext<{ revision: number; libraryRevision: number; openCollection(kind: CollectionKind): void }>()
-  return <FileBrowserPage revision={revision} rootContent={root ? <><button type="button" className="button button--ghost activity-mobile-shortcut" onClick={event => { event.currentTarget.focus(); openCollection("activity") }}><Icon name="clock"/>Недавние и история</button><LibraryShelf key={libraryRevision} /></> : undefined} />
+  const { revision, libraryRevision } = useOutletContext<{ revision: number; libraryRevision: number }>()
+  return <FileBrowserPage revision={revision} rootContent={root ? <LibraryShelf key={libraryRevision} /> : undefined} />
 }
 
 function useOffline(): boolean {
@@ -302,7 +302,7 @@ function Navbar({ onOpenAccount, onOpenCollection }: { onOpenAccount(): void; on
   return (
     <>
     <header className="topbar">
-      <Link className="brand" to="/files"><span className="brand-mark"><Icon name="cloud" /><HolidayLogoDecorAuto /></span><span>HomeCloud</span></Link>
+      <Link className="brand" to="/files" aria-label="HomeCloud"><span className="brand-mark"><Icon name="cloud" /><HolidayLogoDecorAuto /></span><span>HomeCloud</span></Link>
       <div className="spotlight-launcher-slot">
         <button
           className="global-search-launcher button button--ghost"

@@ -19,7 +19,7 @@ export const LiquidCloseButton = forwardRef<
   return (
     <button
       aria-label={ariaLabel}
-      className={`icon-button liquid-close-button liquid-close-button--compact${className ? ` ${className}` : ''}`}
+      className={`icon-button liquid-close-button liquid-close-button--compact liquid-icon-control${className ? ` ${className}` : ''}`}
       disabled={disabled}
       onClick={onClick}
       ref={ref}

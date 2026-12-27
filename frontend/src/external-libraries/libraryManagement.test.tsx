@@ -30,6 +30,7 @@ function mock(handler:(cfg:Parameters<typeof apiRequest>[0])=>unknown=()=>undefi
     throw new Error('Unexpected request')
   })
 }
+async function addFolder(){fireEvent.click(await screen.findByRole('button',{name:/^Добавить$/}));fireEvent.click(screen.getByRole('menuitem',{name:'Новая папка'}))}
 async function menu(name:string,action:string){fireEvent.click(await screen.findByRole('button',{name:'Действия: '+name}));fireEvent.click(screen.getByRole('menuitem',{name:action}))}
 beforeEach(()=>{vi.clearAllMocks();sessionStorage.clear();localStorage.clear()})
 afterEach(cleanup)
@@ -37,11 +38,11 @@ afterEach(cleanup)
 it.each([{managementAvailable:false},{managementEnabled:false},{canManage:false,entries:[]},{generation:null}])('does not expose management without fresh complete permission %j',async extra=>{
   mock(cfg=>cfg.url===base+'/entries'?dir(extra):undefined);mount()
   await screen.findByRole('heading',{name:'Incoming'})
-  expect(screen.queryByRole('button',{name:'Новая папка'})).toBeNull()
+  expect(screen.queryByRole('button',{name:/^Добавить$/})).toBeNull()
   expect(mutation()).toHaveLength(0)
 })
 it('creates a folder with only opaque destination and fresh generation',async()=>{
-  mock();mount();fireEvent.click(await screen.findByRole('button',{name:'Новая папка'}))
+  mock();mount();await addFolder()
   const dialog=await screen.findByRole('dialog',{name:'Новая папка'})
   fireEvent.change(within(dialog).getByRole('textbox',{name:'Название'}),{target:{value:'Новая папка'}})
   fireEvent.click(within(dialog).getByRole('button',{name:'Создать'}))
@@ -150,7 +151,7 @@ it('does not replay a lost ACK; checks exact op ID on reload',async()=>{
     if(cfg.url===base+'/manage'){operationId=cfg.data.operationId;throw new Error('Disconnected')}
     if(cfg.url===base+'/manage/'+operationId&&operationId)return {operationId,state:'reconciled'}
   })
-  const mounted=mount();fireEvent.click(await screen.findByRole('button',{name:'Новая папка'}))
+  const mounted=mount();await addFolder()
   fireEvent.change(screen.getByRole('textbox',{name:'Название'}),{target:{value:'Тест'}})
   fireEvent.click(screen.getByRole('button',{name:'Создать'}))
   expect(await screen.findByText(/Результат операции не подтверждён/)).toBeVisible()
@@ -200,9 +201,9 @@ it('recovers a pending operation when library is no longer listed, and GET404 ne
 })
 it('suppresses legacy writer actions on the management source even if old append flags arrive',async()=>{
  mock(cfg=>cfg.url===base+'/entries'?dir({canAppend:true,canUpload:true}):undefined);mount()
- await screen.findByRole('button',{name:'Новая папка'})
- expect(screen.queryByRole('button',{name:'Добавить файл'})).toBeNull()
- expect(screen.queryByRole('button',{name:'Загрузить'})).toBeNull()
+ fireEvent.click(await screen.findByRole('button',{name:/^Добавить$/}))
+ expect(screen.getByRole('menuitem',{name:'Новая папка'})).toBeVisible()
+ expect(screen.queryByRole('menuitem',{name:'Загрузить файл'})).toBeNull()
 })
 it('rejects a stale destination revision without a submission',async()=>{
  mock(cfg=>cfg.url===base+'/entries'&&cfg.params?.parent===folder?dir({revision:'5',entries:[]}):undefined)
@@ -214,7 +215,7 @@ it('rejects a stale destination revision without a submission',async()=>{
  expect(mutation()).toHaveLength(0)
 })
 it('never enables an automatic HTTP authentication replay for management POST',async()=>{
- mock();mount();fireEvent.click(await screen.findByRole('button',{name:'Новая папка'}))
+ mock();mount();await addFolder()
  fireEvent.change(screen.getByRole('textbox',{name:'Название'}),{target:{value:'Тест'}})
  fireEvent.click(screen.getByRole('button',{name:'Создать'}))
  await waitFor(()=>expect(mutation()).toHaveLength(1))
@@ -227,7 +228,7 @@ it.each([403,404])('preserves ambiguous POST %s and permits only exact-ID inspec
   if(cfg.url===base+'/manage'){operationId=cfg.data.operationId;throw new ApiError('Access changed','authorization',status)}
   if(operationId&&cfg.url===base+'/manage/'+operationId)return {operationId,state:'reconciled'}
  })
- mount();fireEvent.click(await screen.findByRole('button',{name:'Новая папка'}))
+ mount();await addFolder()
  fireEvent.change(screen.getByRole('textbox',{name:'Название'}),{target:{value:'Тест'}})
  fireEvent.click(screen.getByRole('button',{name:'Создать'}))
  expect(await screen.findByText(/Результат операции не подтверждён/)).toBeVisible()

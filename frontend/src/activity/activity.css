@@ -18,10 +18,7 @@
 .activity-summary-counts dd { margin:0; font-variant-numeric:tabular-nums; }
 .ux-v2 .topbar .liquid-topbar-activity { --topbar-expanded-width:130px; --topbar-label-width:76px; }
 .ux-v2 .topbar .liquid-topbar-activity[aria-current="page"] { color:var(--accent); }
-.ux-v2 .activity-mobile-shortcut { display:none; }
 @media (max-width: 600px) {
-  .ux-v2 .topbar .account-area > .liquid-topbar-activity { display:none; }
-  .ux-v2 .activity-mobile-shortcut { display:inline-flex; align-items:center; gap:8px; min-height:44px; margin-bottom:8px; padding-inline:12px; }
   .activity-row { padding-inline: 5px; gap: 7px; }
   .activity-tabs { max-width:100%; }
   .activity-tabs button { padding-inline:12px; }

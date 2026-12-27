@@ -113,7 +113,7 @@ it('keyboard and pointer open the folder menu, which restores focus when dismiss
   fireEvent.contextMenu(photo)
   const menu = screen.getByRole('menu')
   expect(within(menu).getByRole('menuitem', { name: 'Открыть' })).toBeVisible()
-  expect(within(menu).getByRole('menuitem', { name: 'Загрузить' })).toBeVisible()
+  expect(within(menu).getByRole('menuitem', { name: 'Загрузить файл' })).toBeVisible()
   expect(within(menu).queryByRole('menuitem', { name: 'В корзину' })).not.toBeInTheDocument()
 })
 
@@ -216,11 +216,12 @@ it('offers a visible NFS append button on the authorized deep link and rechecks 
     if (cfg.url?.endsWith('/nfs-append')) return []
   })
   renderLibrary('?folder='+FOLDER)
-  const button = await screen.findByRole('button',{name:'Добавить файл'})
+  const button = await screen.findByRole('button',{name:/^Добавить$/})
   expect(screen.getByRole('heading',{name:'Incoming'})).toBeVisible()
   expect(within(screen.getByRole('navigation',{name:'Путь библиотеки'})).getByText('Incoming')).toHaveAttribute('aria-current','page')
   expect(screen.queryByRole('button',{name:'Действия папки: Incoming'})).toBeNull()
   fireEvent.click(button)
+  fireEvent.click(screen.getByRole('menuitem',{name:'Загрузить файл'}))
   const dialog=await screen.findByRole('dialog',{name:'Добавить файл в папку'})
   expect(within(dialog).getByText('Incoming')).toBeVisible()
   await waitFor(()=>expect(vi.mocked(apiRequest).mock.calls.filter(([cfg])=>cfg.url===`${base}/entries`&&cfg.params?.parent===FOLDER)).toHaveLength(2))
@@ -230,12 +231,13 @@ it('offers direct local upload and leaves sharing in the folder menu, without a 
   defaults(cfg=>cfg.url===`${base}/entries`&&cfg.params?.parent===FOLDER
     ? response([], {folderName:'Фото',canUpload:true,canPublish:true}) : undefined)
   renderLibrary('?folder='+FOLDER)
-  const button=await screen.findByRole('button',{name:'Загрузить'})
+  const button=await screen.findByRole('button',{name:/^Добавить$/})
   fireEvent.click(screen.getByRole('button',{name:'Действия папки: Фото'}))
   expect(screen.getByRole('menuitem',{name:'Поделиться'})).toBeVisible()
-  expect(screen.queryByRole('menuitem',{name:'Загрузить'})).toBeNull()
+  expect(screen.queryByRole('menuitem',{name:'Загрузить файл'})).toBeNull()
   fireEvent.keyDown(screen.getByRole('menu'),{key:'Escape'})
   fireEvent.click(button)
+  fireEvent.click(screen.getByRole('menuitem',{name:'Загрузить файл'}))
   expect(await screen.findByRole('dialog',{name:'Загрузить в папку'})).toBeVisible()
   expect(await screen.findByLabelText('Файл для загрузки')).toBeVisible()
 })
@@ -250,7 +252,7 @@ it.each([
   renderLibrary('?folder='+FOLDER)
   await screen.findByText('В этой папке пока нет файлов.')
   expect(screen.queryByRole('button',{name:'Загрузить'})).toBeNull()
-  expect(screen.queryByRole('button',{name:'Добавить файл'})).toBeNull()
+  expect(screen.queryByRole('button',{name:/^Добавить$/})).toBeNull()
 })
 
 it('does not display a deep-link folder name or write action until an authorized API response arrives', async()=>{
@@ -259,7 +261,7 @@ it('does not display a deep-link folder name or write action until an authorized
   expect(await screen.findByRole('alert')).toHaveTextContent('Папка недоступна')
   expect(screen.getByRole('heading',{name:'Папка библиотеки'})).toBeVisible()
   expect(screen.queryByRole('button',{name:'Загрузить'})).toBeNull()
-  expect(screen.queryByRole('button',{name:'Добавить файл'})).toBeNull()
+  expect(screen.queryByRole('button',{name:/^Добавить$/})).toBeNull()
 })
 
 it('rechecks a revoked append grant and never starts a write from the visible button', async()=>{
@@ -269,7 +271,8 @@ it('rechecks a revoked append grant and never starts a write from the visible bu
     if(cfg.url===`${base}/entries`&&cfg.params?.parent===FOLDER) return response([], {folderName:'Incoming',readOnly:true,canAppend:++reads===1})
   })
   renderLibrary('?folder='+FOLDER)
-  fireEvent.click(await screen.findByRole('button',{name:'Добавить файл'}))
+  fireEvent.click(await screen.findByRole('button',{name:/^Добавить$/}))
+  fireEvent.click(screen.getByRole('menuitem',{name:'Загрузить файл'}))
   expect(await screen.findByRole('alert')).toHaveTextContent('Действие недоступно')
   expect(vi.mocked(apiRequest).mock.calls.some(([cfg])=>cfg.method==='POST'||cfg.url?.endsWith('/nfs-append'))).toBe(false)
 })
