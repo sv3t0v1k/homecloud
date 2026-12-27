@@ -32,6 +32,7 @@ type Directory = {
   canPublish: boolean
   readOnly?: boolean
   openRoot?: string
+  folderName?: string
 }
 type Crumb = Pick<Entry, 'id' | 'name'>
 type FolderAction = 'share' | 'upload' | 'append'
@@ -88,7 +89,8 @@ export function LibraryMount({ library }: { library: Library }) {
 
 export function LibraryDirectory({ library }: { library: Library }) {
   const location = useLocation()
-  // Only folders the current session has already listed contribute breadcrumb labels.
+  // Only authorized API responses and folders the current session has already
+  // listed contribute breadcrumb labels; no name or path comes from the URL.
   // The URL contains an opaque key, never path components or display names.
   const trails = useRef(new Map<string, Crumb[]>())
   const param = new URLSearchParams(location.search).get('folder')
@@ -150,7 +152,11 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
     return () => downloadRequest.current?.abort()
   }, [])
 
-  const trail = page && parent ? getTrail(parent) : []
+  const previousTrail = page && parent ? getTrail(parent) : []
+  const currentName = page?.directory.folderName
+  const trail = parent && typeof currentName === 'string' && currentName.length
+    ? [...previousTrail.slice(0, -1), { id: parent, name: currentName }]
+    : previousTrail
   const name = parent ? trail[trail.length - 1]?.name ?? 'Папка библиотеки' : library.name
   const currentFolder = page?.resolvedParent ? { id: page.resolvedParent, name } : null
 
@@ -200,7 +206,17 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
       { label: 'Скачать', icon: 'download', onSelect: () => void download(item) },
     ]
   }
-  const toolbar = currentFolder ? [...favoriteItems(currentFolder.id), ...folderActions(currentFolder, page?.directory.canUpload, page?.directory.canPublish, page?.directory.canAppend)] : []
+  const uploadAction = currentFolder && (readOnly
+    ? page?.directory.readOnly === true && page.directory.canAppend === true ? {kind: 'append' as const, label: 'Добавить файл'} : null
+    : page?.directory.canUpload === true ? {kind: 'upload' as const, label: 'Загрузить'} : null)
+  // Keep the primary action visible and preserve the exact same folder target
+  // and permission recheck in LibraryFolderDialog. Child-row menus are unchanged.
+  const toolbar = currentFolder ? [
+    ...favoriteItems(currentFolder.id),
+    ...(!readOnly && page?.directory.canPublish === true
+      ? [{ label: 'Поделиться', icon: 'link' as const, onSelect: () => openAction('share', currentFolder) }]
+      : []),
+  ] : []
   const contextEntry = context && page?.directory.entries.find(entry => entry.id === context.item.id)
   const previous = offset > 0 ? Math.max(0, offset - pageSize) : null
   const next = page?.directory.nextOffset
@@ -220,7 +236,10 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
     </nav>
     <header className="files-page-header">
       <div className="page-heading"><h2 id="library-directory-heading" ref={heading} tabIndex={-1}>{name}</h2><p className="library-directory__hint">{readOnly ? (page?.directory.canAppend===true ? 'NFS · Добавление новых файлов' : 'NFS · Только чтение') : 'Внешняя библиотека'}</p></div>
-      {toolbar.length ? <div className="files-toolbar"><ActionMenu objectName={name} label={`Действия папки: ${name}`} items={toolbar} /></div> : null}
+      {uploadAction || toolbar.length ? <div className="files-toolbar library-directory__toolbar">
+        {uploadAction && currentFolder ? <button className="button button--primary library-directory__upload" type="button" onClick={event=>{event.currentTarget.focus({preventScroll:true});openAction(uploadAction.kind,currentFolder)}}><Icon name="upload"/><span>{uploadAction.label}</span></button> : null}
+        {toolbar.length ? <ActionMenu objectName={name} label={`Действия папки: ${name}`} items={toolbar} /> : null}
+      </div> : null}
     </header>
     {downloadMessage === 'success' ? <p role="status">Скачивание передано браузеру.</p> : null}
     {downloadMessage === 'error' ? <p className="inline-alert" role="alert">Не удалось начать скачивание. Возможно, файл или права изменились.</p> : null}
