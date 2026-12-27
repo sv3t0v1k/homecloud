@@ -189,12 +189,12 @@ postgres("Удаление аккаунта с физическим журнал
         filePath = path.join(root, key);
       fs.writeFileSync(filePath, "older");
       fs.chmodSync(filePath, 0o644);
+      // Migrations use a synthetic SSD path to build their schema. This
+      // physical proof exercises the existing legacy root, so do not feed a
+      // partial SSD mount configuration into the real runtime.
+      delete process.env.UPLOAD_SSD_PATH;
       const storage = new StorageService(
-        new ConfigService({
-          STORAGE_PATH: root,
-          NODE_ENV: "test",
-          UPLOAD_SSD_ENABLED: "false",
-        }),
+        new ConfigService({ STORAGE_PATH: root, NODE_ENV: "test" }),
       );
       try {
         const proof = await acquireVersionProof(
