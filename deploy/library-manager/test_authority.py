@@ -53,6 +53,8 @@ class AuthorityTest(unittest.TestCase):
         self.assertEqual((self.root/'readable').stat().st_mode & 0o777,0o750)
         self.assertEqual((self.root/'readable').stat().st_gid,self.root.stat().st_gid)
         self.assertEqual((self.root/TRASH).stat().st_mode & 0o777,0o700)
+    def test_unknown_inspect_is_not_terminal_rejection(self):
+        self.assertEqual(self.a.inspect(str(uuid.uuid4()))['state'],'pending')
     def test_move_never_replaces(self):
         original = self.file('a', b'first')
         self.file('b', b'second')

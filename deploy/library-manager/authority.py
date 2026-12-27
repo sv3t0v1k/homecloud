@@ -389,7 +389,9 @@ class Authority:
         with self._lock:
             row = self._get(operation_id)
             if row is None:
-                return self._response(operation_id,"rejected")
+                # A request may be delayed or not yet durably admitted. Absence
+                # is never a terminal rejection after a lost response.
+                return self._response(operation_id,"pending")
             _,state,prepared,value = row
             if state in ("pending","ambiguous") and prepared:
                 return self._settle(operation_id,json.loads(prepared))

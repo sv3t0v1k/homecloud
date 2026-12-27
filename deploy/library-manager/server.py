@@ -176,6 +176,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if body is None: return
         try:
             if self.path=="/v1/execute":
+                verify=getattr(self.server.binding,"verify_source",None)
+                if verify is not None: verify()
                 result=self.server.authority.execute(body)
             else:
                 result=self.server.binding.resolve(body)
