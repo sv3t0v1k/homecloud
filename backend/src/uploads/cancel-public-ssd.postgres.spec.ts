@@ -310,7 +310,7 @@ postgres("Public SSD cancellation guards", () => {
   it("rejects cancellation for private sessions", async () => {
     await reserve("published", true);
     await revoke();
-    await expect(begin()).rejects.toThrow("uncommitted public session");
+    await expect(begin()).rejects.toThrow("SSD cancellation requires an uncommitted public or exact owner version session");
   });
 
   it("preserves commit, cleanup and normal File updates but never cancels a committed operation", async () => {
@@ -346,10 +346,24 @@ postgres("Public SSD cancellation guards", () => {
     await db.undoLastMigration();
     await expect(db.query(`UPDATE ssd_finalization_operations SET state='cancelling'`))
       .rejects.toThrow("Invalid finalization transition");
+    await expect(db.runMigrations()).rejects.toThrow("Unfinished SSD publication prevents version guard migration");
+    // The historical public cancellation guard is restored first; resolve the
+    // exact pending session legitimately before reapplying version publication.
+    const allMigrations = [...db.migrations];
+    const historicalMigrations = allMigrations.filter(m => !["SearchMetadataIndexes1792833500000", "CreateFileActivity1792833600000", "CreateFileVersions1792833700000", "EnableSsdVersionPublication1792833710000", "StorageAnalyzerIndexes1792833800000"].includes(m.name ?? m.constructor.name));
+    db.migrations.splice(0, db.migrations.length, ...historicalMigrations);
+    try {
+      await db.runMigrations();
+      expect(await newestMigration()).toBe("CreateNfsAppendOperations1792833400000");
+      await revoke();
+      await begin();
+      await terminal();
+      expect(await db.query("SELECT state FROM ssd_finalization_operations")).toEqual([{ state: "cancelled" }]);
+    } finally {
+      db.migrations.splice(0, db.migrations.length, ...allMigrations);
+    }
     await db.runMigrations();
-    await revoke();
-    await begin();
-    await terminal();
+    expect(await newestMigration()).toBe("StorageAnalyzerIndexes1792833800000");
     expect(await db.query("SELECT state FROM ssd_finalization_operations")).toEqual([{ state: "cancelled" }]);
   });
 });

@@ -1141,7 +1141,7 @@ WITH t AS (
     starts_with(p.proname,'exact_version_') OR starts_with(p.proname,'exact_ssd_version_')
     OR starts_with(p.proname,'exact_legacy_version_') OR p.proname IN (
       'reject_file_version_update','guard_file_version_operation_update','lock_file_version_placement','check_file_version_placement',
-      'guard_file_version_target_mutation','guard_file_version_folder_mutation','check_version_session_terminal','release_aborted_version_session',
+      'guard_file_version_target_mutation','guard_file_version_folder_mutation','guard_file_version_cleanup_update','check_version_session_terminal','release_aborted_version_session',
       'guard_ssd_reserved_file','guard_ssd_file_assignment','guard_ssd_cancellation','check_ssd_cancellation','preview_file_generation'))
 ), inventory AS (
  SELECT jsonb_build_array('table',relname,relkind,relpersistence,relispartition,relrowsecurity,relforcerowsecurity)::text AS line FROM t
@@ -1161,7 +1161,7 @@ WITH t AS (
 SELECT CASE WHEN (SELECT count(*) FROM t)=10 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM normalized;
 HC112_SCHEMA_SQL
           )") || die "HomeCloud 1.1.2 catalog check failed"
-          [ "$RELEASE_CATALOG" = "ff813d2836c743edc6337075a2f0cc6d9dc16d408587b559415319a778c1b85f" ] || die "HomeCloud 1.1.2 catalog differs from trusted definition"
+          [ "$RELEASE_CATALOG" = "e86c44bbfae881f37d3f82301d04b3b1bee56276c2ea5b8dc28ccd532e3bab3c" ] || die "HomeCloud 1.1.2 catalog differs from trusted definition"
   fi
   log "  All expected tables present: OK ($TABLE_COUNT tables)"
   # Verify key columns against the existing historical gate.
