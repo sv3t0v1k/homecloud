@@ -34,6 +34,7 @@ function scenario(initial: unknown, handle?: (url: string, data: unknown) => unk
     throw new Error('unexpected path')
   })
   render(<AdminLibraries onMutationBusyChange={() => {}}/>)
+  fireEvent.click(screen.getByRole('button', {name:'Подключить'}))
   fireEvent.click(screen.getByRole('button', {name:'Подключить NAS'}))
   return {posts, readCount: () => reads, set: (v: unknown) => {current = v}}
 }
@@ -102,7 +103,7 @@ it('never blindly replays an unknown POST result across 503; only status is reco
   expect(await screen.findByRole('option',{name:/media-nas/})).toBeEnabled()
   expect(screen.getByLabelText('Источник')).toHaveValue('media-nas')
   expect(app.posts).toHaveLength(1)
-  change('Название','Домашнее видео'); fireEvent.click(button('Подключить'))
+  change('Название','Домашнее видео'); fireEvent.click(button('Подключить библиотеку'))
   expect(app.posts[1]).toEqual({url:admin,data:{name:'Домашнее видео',sourceKey:'media-nas'}})
 })
 it.each([
