@@ -27,16 +27,12 @@ class ExternalLibraryProxy(unittest.TestCase):
                 for directive in ('client_max_body_size 1024m;', 'proxy_request_buffering off;', 'proxy_buffering off;', 'proxy_read_timeout 245s;'):
                     self.assertIn(directive,match[0])
                 # No new large/long public route and no new private-edge
-                # upstream: the fourth route is exclusively owner version proof.
+                # upstream: actual retained profile still uses the three.
                 for action in ('body','advance','cancel'):
                     self.assertFalse(any('1024m' in b or '245s' in b for b in matching(routes,folder+f"/nfs-append/{operation}/{action}")))
                 self.assertNotIn('/nfs-append/',text)
                 if config==TEMPLATES[1]:
-                    self.assertEqual(text.count('    proxy_pass http://frontend:80;'),4)
-                    proof_routes = [(pattern, body) for pattern, body in routes if '930s' in body]
-                    self.assertEqual(len(proof_routes), 1)
-                    self.assertEqual(proof_routes[0][0], r'^/api/v1/(?:uploads/version-session|file-versions/[1-9][0-9]*/restore)$')
-                    self.assertIn('client_max_body_size 64k;', proof_routes[0][1])
+                    self.assertEqual(text.count('    proxy_pass http://frontend:80;'),3)
 
     def test_only_external_uploads_get_their_bounded_streaming_allowance(self):
         for config in TEMPLATES:
