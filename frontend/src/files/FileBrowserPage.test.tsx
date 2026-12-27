@@ -266,9 +266,9 @@ describe('FileBrowserPage', () => {
       name: 'Скачать ZIP',
     })).not.toBeInTheDocument()
 
-    await user.click(within(dock).getByRole('button', {
-      name: 'Выбрать всё',
-    }))
+    const selectAll = within(dock).getByRole('button', { name: 'Выбрать всё' })
+    expect(selectAll.querySelector('svg')).toHaveClass('lucide-check-check')
+    await user.click(selectAll)
 
     expect(within(dock).getByText('Выбрано: 2')).toBeInTheDocument()
 

@@ -32,6 +32,7 @@ import {
   ChevronRight,
   ChevronLeft,
   Check,
+  CheckCheck,
   Link,
   Copy,
   Edit2,
@@ -92,6 +93,7 @@ type IconName =
   | 'chevron'
   | 'chevron-left'
   | 'check'
+  | 'check-check'
   | 'link'
   | 'copy'
   | 'edit'
@@ -160,6 +162,7 @@ const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = 
   chevron: ChevronRight,
   'chevron-left': ChevronLeft,
   check: Check,
+  "check-check": CheckCheck,
   link: Link,
   copy: Copy,
   edit: Edit2,

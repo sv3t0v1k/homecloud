@@ -1,3 +1,4 @@
+import { CollectionDialog } from '../ui/CollectionDialog'
 import { useEffect, useRef, useState } from 'react'
 import { Link,useNavigate } from 'react-router-dom'
 import { apiRequest } from '../api/client'
@@ -16,7 +17,7 @@ const PAGE_SIZE=50
 type Tab='recent'|'history'
 const formatDate=(date:string)=>new Intl.DateTimeFormat('ru-RU',{dateStyle:'short',timeStyle:'short'}).format(new Date(date))
 
-export function ActivityPage(){
+export function ActivityPage({onClose}:{onClose?:()=>void} = {}){
   const navigate=useNavigate()
   const owner=useRef(tokenStorage.getOwnerGeneration())
   const [ownerLost,setOwnerLost]=useState(false)
@@ -55,6 +56,7 @@ export function ActivityPage(){
   function locate(item:ActivityItem){
     if(ownerLost)return
     const id=item.isFolder?item.folderId:item.parentId
+    onClose?.()
     navigate(id?'/files/folders/'+id:'/files',item.isFolder?undefined:{state:{target:{kind:'file',id:item.fileId}}})
   }
   function open(item:ActivityItem){
@@ -69,11 +71,10 @@ export function ActivityPage(){
       ...(!item.isFolder?[{label:'Показать в папке',icon:'folder' as const,onSelect:()=>locate(item)}]:[]),
     ]
   }
-  return <section className="files-page activity-page" aria-labelledby="activity-heading">
-    <nav className="breadcrumbs" aria-label="Путь"><Link className="text-link" to="/files">Мои файлы</Link><span aria-hidden="true"> / </span><span aria-current="page">Активность</span></nav>
-    <header className="files-page-header"><div className="page-heading"><h2 id="activity-heading">Активность</h2></div>
-      <button className="button button--ghost activity-refresh" aria-label="Обновить активность" type="button" onClick={refresh} disabled={ownerLost||(!result&&!error)}><Icon name="refresh"/></button>
-    </header>
+  const refreshButton = <button className={onClose ? "icon-button collection-refresh" : "button button--ghost activity-refresh"} aria-label="Обновить активность" title="Обновить активность" type="button" onClick={refresh} disabled={ownerLost||(!result&&!error)}><Icon name="refresh"/></button>
+  const content = <section className="files-page activity-page" aria-labelledby={onClose ? undefined : "activity-heading"}>
+    {!onClose && <nav className="breadcrumbs" aria-label="Путь"><Link className="text-link" to="/files">Мои файлы</Link><span aria-hidden="true"> / </span><span aria-current="page">Активность</span></nav>}
+    {!onClose && <header className="files-page-header"><div className="page-heading"><h2 id="activity-heading">Активность</h2></div>{refreshButton}</header>}
     <div className="activity-tabs" role="group" aria-label="Раздел активности">
       <button type="button" aria-pressed={tab==='recent'} onClick={()=>changeTab('recent')}>Недавние</button>
       <button type="button" aria-pressed={tab==='history'} onClick={()=>changeTab('history')}>История</button>
@@ -82,7 +83,7 @@ export function ActivityPage(){
     {!result&&!error&&!ownerLost?<p role="status">Загружаем активность…</p>:null}
     {error?<p role="alert" className="inline-alert">Не удалось загрузить активность. Проверьте соединение и обновите список.</p>:null}
     {ownerLost?<p role="status">Сессия изменилась.</p>:null}
-    {result&&!result.items.length?<div className="empty-state"><Icon name="clock"/><h3>{tab==='recent'?'Недавних просмотров пока нет':'История пока пуста'}</h3><Link className="text-link" to="/files">К моим файлам</Link></div>:null}
+    {result&&!result.items.length?<div className="empty-state"><Icon name="clock"/><h3>{tab==='recent'?'Недавних просмотров пока нет':'История пока пуста'}</h3><>{onClose ? <button className="text-link" type="button" onClick={onClose}>К моим файлам</button> : <Link className="text-link" to="/files">К моим файлам</Link>}</></div>:null}
     {result?.items.length?<ul className="activity-list" aria-label={tab==='recent'?'Недавние просмотры':'История действий'}>
       {result.items.map(item=><li className="directory-row activity-row" key={item.id}>
         <FileFormatIcon name={item.name} mimeType={item.mimeType} isFolder={item.isFolder}/>
@@ -92,7 +93,7 @@ export function ActivityPage(){
         <div className="file-actions activity-actions">
           {item.isFolder?<OpenObjectButton icon="chevron" label={'Открыть '+item.name} onOpen={()=>open(item)}/>:null}
           {!item.isFolder&&canPreviewOwnedFile(item)?<OpenObjectButton icon="preview" label={'Просмотреть '+item.name} onOpen={()=>open(item)}/>:null}
-          <ActionMenu label={'Действия: '+item.name} objectName={item.name} items={actions(item)}/>
+          <ActionMenu label={'Действия: '+item.name} objectName={onClose ? undefined : item.name} items={actions(item)}/>
         </div>
       </li>)}
     </ul>:null}
@@ -101,6 +102,7 @@ export function ActivityPage(){
       <span className="muted">Страница {offset/PAGE_SIZE+1}</span>
       <button className="icon-button" type="button" aria-label="Следующая страница" disabled={!result?.hasMore} onClick={()=>page(offset+PAGE_SIZE)}><Icon name="chevron"/></button>
     </nav>:null}
-    {preview?<PreviewModal file={{id:preview.fileId,name:preview.name,mimeType:preview.mimeType,size:preview.size,updatedAt:preview.updatedAt}} onClose={()=>{setPreview(null);refresh()}}/>:null}
   </section>
+  const viewer = preview?<PreviewModal file={{id:preview.fileId,name:preview.name,mimeType:preview.mimeType,size:preview.size,updatedAt:preview.updatedAt}} onClose={()=>{setPreview(null);refresh()}}/>:null
+  return onClose ? <CollectionDialog kind="activity" onClose={onClose} viewer={viewer} headerActions={refreshButton}>{content}</CollectionDialog> : <>{content}{viewer}</>
 }
