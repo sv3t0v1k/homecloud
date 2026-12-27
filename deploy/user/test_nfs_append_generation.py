@@ -254,6 +254,24 @@ class EmptyPrecaptureAdmissionTests(unittest.TestCase):
    full=stack.enter_context(mock.patch.object(w,'nfs_append_precapture_abort'))
    self.assertTrue(w.recover_checkpoint({},None,(),resume=True));empty.assert_called_once_with({},None,(),entry);full.assert_not_called()
 
+class EmptyPrecaptureTerminalReplayTests(unittest.TestCase):
+ def test_trailing_lost_reply_does_not_replace_proven_stop(self):
+  with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+   base=Path(td);identity='5'*64;entry={'candidate':identity,'previous':'6'*64,'upload_contract':{'mode':'on'}}
+   status=base/'status';status.mkdir();intent=status/'checkpoint-intent.json';intent.write_text('{}')
+   (status/('nfs-append-checkpoint-'+identity+'.json')).write_text('{}')
+   (base/'checkpoints'/identity).mkdir(parents=True)
+   for name,value in [('BASE_DIR',base),('read_checkpoint_intent',mock.Mock(return_value=(entry,b'fixture'))),('verify_ssd_rollback_locks',mock.Mock()),('journal_exists',mock.Mock(return_value=False)),('verify_deployment_parents',mock.Mock()),('verify_deployment_directory',mock.Mock())]:
+    stack.enter_context(mock.patch.object(w,name,value))
+   def crash(*args):
+    intent.unlink()
+    raise OSError('crash after archive')
+   stack.enter_context(mock.patch.object(w,'nfs_append_empty_precapture_abort',side_effect=crash))
+   replay=stack.enter_context(mock.patch.object(w,'replay_nfs_append_empty_terminal',return_value=True,create=True))
+   old=stack.enter_context(mock.patch.object(w,'replay_nfs_append_precapture_terminal',return_value=False))
+   publish=stack.enter_context(mock.patch.object(w,'publish_status'))
+   self.assertTrue(w.recover_checkpoint({},None,(),resume=True));replay.assert_called_once_with({},None,(),identity);old.assert_not_called();publish.assert_not_called()
+
 class PrecaptureAbortAdmissionTests(unittest.TestCase):
  def test_partial_capture_or_swapped_deployment_refuses_before_mutation(self):
   for mismatch in ('partial-capture','swapped-deployment','foreign-archive'):
