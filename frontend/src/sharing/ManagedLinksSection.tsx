@@ -30,6 +30,14 @@ function decode(raw:unknown,source:Source):Page {
 const endpoint=(source:Source)=>source==='personal'?'/sharing/managed':'/external-libraries/managed-links'
 const live=(item:Item)=>item.status==='active'&&(item.expiresAt===null||Date.parse(item.expiresAt)>Date.now())
 const expiration=(date:string|null)=>date===null?'Без срока':'До '+new Date(date).toLocaleDateString('ru-RU')
+function accessDescription(item:Item) {
+  if(item.status==='revoked'||item.status==='expired'||(item.expiresAt!==null&&Date.parse(item.expiresAt)<=Date.now()))return 'Доступ закрыт'
+  if(item.status==='unavailable')return 'Ссылка сейчас недоступна'
+  if(item.kind==='personal'&&item.status==='limit')return 'Лимит скачиваний исчерпан; ссылка не отозвана'+(item.isFolder&&item.allowUpload?'. Загрузка может быть разрешена':'')
+  if(item.kind==='external')return item.canRead?(item.allowUpload?'Просмотр и загрузка':'Просмотр / скачивание'):'Только загрузка'
+  return item.allowUpload?'Разрешена загрузка':'Просмотр / скачивание'
+}
+
 export function ManagedLinksSection({onMutationBusyChange}:{onMutationBusyChange(value:boolean):void}) {
   const owner=useRef(tokenStorage.getOwnerGeneration())
   const pending=useRef<AbortController|null>(null)
@@ -103,7 +111,7 @@ export function ManagedLinksSection({onMutationBusyChange}:{onMutationBusyChange
       {source==='external'?<p className="account-hint">Ссылки внешних библиотек выдаются один раз; повторное копирование, QR и статистика скачиваний недоступны. Поиск проходит по всей доступной истории порциями до 100 ссылок. Если поиск не завершён, нажмите «Дальше».</p>:null}
       {page?<ul className="managed-links-list">{page.items.map(item=><li key={item.id}>
         <div className="managed-link-main"><div className="managed-link-name"><Icon name={item.isFolder?'folder':'link'}/><strong>{item.name??(item.kind==='external'?'Внешняя ссылка · '+String(item.id).slice(-8):'Недоступный объект')}</strong></div><span className="managed-link-status" data-status={item.status}>{live(item)?statuses.active:item.status==='active'?statuses.expired:statuses[item.status]}</span></div>
-        <div className="managed-link-details"><span>Создана {new Date(item.createdAt).toLocaleDateString('ru-RU')}</span><span>{expiration(item.expiresAt)}</span><span>{item.protected?'С паролем':'Без пароля'}</span><span>{item.kind==='external'?(live(item)?(item.canRead?(item.allowUpload?'Просмотр и загрузка':'Просмотр / скачивание'):'Только загрузка'):'Доступ закрыт'):(live(item)?(item.allowUpload?'Разрешена загрузка':'Просмотр / скачивание'):'Доступ закрыт')}</span></div>
+        <div className="managed-link-details"><span>Создана {new Date(item.createdAt).toLocaleDateString('ru-RU')}</span><span>{expiration(item.expiresAt)}</span><span>{item.protected?'С паролем':'Без пароля'}</span><span>{accessDescription(item)}</span></div>
         {item.downloadCount!==null?<div className="managed-link-count"><span>Допущено скачиваний</span><strong>{item.downloadCount}{item.maxDownloads===null?'':' из '+item.maxDownloads}</strong></div>:null}
         <div className="managed-link-actions">
           {item.kind==='personal'&&live(item)&&item.token?<><button className="button button--ghost" type="button" disabled={busy} onClick={()=>void copy(item)}>Копировать ссылку</button><button className="button button--ghost" type="button" disabled={busy} aria-expanded={qr?.id===item.id} onClick={()=>setQr(qr?.id===item.id?null:item)}><Icon name="qr"/>QR-код</button></>:null}

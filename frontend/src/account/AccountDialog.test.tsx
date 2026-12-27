@@ -130,6 +130,30 @@ describe('AccountDialog', () => {
     await waitFor(()=>expect(screen.getByText('Отозвана',{selector:'span'})).toBeVisible())
     expect(screen.queryByRole('button',{name:'Копировать ссылку'})).not.toBeInTheDocument()
   })
+  it('does not describe download exhaustion as revoked access or denied uploads', async () => {
+    const base={kind:'personal',isFolder:true,allowUpload:true,protected:false,expiresAt:null,createdAt:'2026-12-27T00:00:00Z',downloadCount:'5',maxDownloads:'5',revocable:true}
+    apiClient.defaults.adapter=async config=>({data:{success:true,data:{items:[
+      {...base,id:1,name:'Папка',status:'limit'},
+      {...base,id:2,name:'Файл',status:'limit',isFolder:false,allowUpload:false},
+      {...base,id:3,name:'Истекшая',status:'expired',expiresAt:'2020-01-01T00:00:00Z'},
+      {...base,id:4,name:'Недоступная',status:'unavailable'},
+      {...base,id:5,name:'Отозванная',status:'revoked',revocable:false},
+    ],nextCursor:null}},status:200,statusText:'OK',headers:{},config})
+    render(<AccountDialog onClose={vi.fn()} />)
+    await selectSettingsSection('Мои ссылки')
+    const row=(name:string)=>screen.getByText(name).closest('li')!
+    expect(await screen.findByText('Папка')).toBeVisible()
+    expect(row('Папка')).toHaveTextContent('Лимит скачиваний исчерпан; ссылка не отозвана')
+    expect(row('Папка')).toHaveTextContent('Загрузка может быть разрешена')
+    expect(row('Файл')).toHaveTextContent('Лимит скачиваний исчерпан; ссылка не отозвана')
+    expect(row('Файл')).not.toHaveTextContent('Загрузка может быть разрешена')
+    expect(row('Истекшая')).toHaveTextContent('Доступ закрыт')
+    expect(row('Недоступная')).not.toHaveTextContent('Доступ закрыт')
+    expect(row('Отозванная')).toHaveTextContent('Доступ закрыт')
+    expect(screen.getAllByRole('button',{name:'Закрыть доступ'})).toHaveLength(4)
+    expect(screen.queryByRole('button',{name:'Копировать ссылку'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('button',{name:'QR-код'})).not.toBeInTheDocument()
+  })
   it('does not present URL, QR or download count for external links and clears on owner switch', async () => {
     apiClient.defaults.adapter=async config=>({data:{success:true,data:{items:config.url==='/external-libraries/managed-links'?[{id:'00000000-0000-0000-0000-000000000001',kind:'external',name:'Архив',status:'active',isFolder:true,allowUpload:false,canRead:true,protected:false,expiresAt:'2099-12-27T00:00:00Z',createdAt:'2026-12-27T00:00:00Z',downloadCount:null,maxDownloads:null,revocable:true}]:[],nextCursor:null}},status:200,statusText:'OK',headers:{},config})
     render(<AccountDialog onClose={vi.fn()} />)
