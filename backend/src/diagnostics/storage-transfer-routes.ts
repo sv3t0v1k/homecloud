@@ -42,6 +42,7 @@ const routes: readonly RouteSpec[] = [
     "/external-libraries/:id/folders/:folder/nfs-append",
     { id: uuid, folder: hex64 },
   ],
+  ["POST", "/external-libraries/:id/manage/replace", { id: uuid }],
   ["POST", "/external-library-guest/:token/upload", { token: hex64 }],
   [
     "POST",

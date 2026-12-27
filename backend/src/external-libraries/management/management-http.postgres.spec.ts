@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { INestApplication, ExecutionContext } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { Test } from "@nestjs/testing";
@@ -65,12 +65,19 @@ pg(
       tls: ReturnType<typeof makeManagementTlsFixture>;
     let active = true,
       mismatchRoot = false,
-      mode: "lost" | "unknown" | "normal" = "normal",
+      mode: "lost" | "unknown" | "normal" | "revoke" | "stage-lost" = "normal",
       executeHits = 0,
       inspectHits = 0,
       sealHits = 0,
-      bindHits = 0;
+      bindHits = 0,
+      replacementAvailable = false,
+      replacementHits = 0;
     let records = new Map<string, AuthorityReceipt>();
+    let staged = new Map<
+      string,
+      { body: Record<string, unknown>; size: number }
+    >();
+    let commitHits = 0;
     let snapshot: LibrarySnapshot = { sourceIdentity: identity, entries: [] };
     const base = "/external-libraries/",
       path = base + id;
@@ -132,6 +139,103 @@ pg(
       tls = makeManagementTlsFixture();
       const endpoint = await tls.listen((req, res) => {
         void (async () => {
+          if (req.url === "/v1/capabilities") {
+            fixtureReply(
+              res,
+              replacementAvailable
+                ? {
+                    sourceIdentity: identity,
+                    replacement: "staged-atomic-exchange-v2",
+                  }
+                : {},
+              replacementAvailable ? 200 : 404,
+            );
+            return;
+          }
+          if (req.url === "/v1/replace") {
+            replacementHits++;
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) chunks.push(Buffer.from(chunk));
+            const frame = Buffer.concat(chunks),
+              n = frame.readUInt32BE();
+            const body = JSON.parse(
+                frame.subarray(4, n + 4).toString(),
+              ) as Record<string, unknown>,
+              data = frame.subarray(4 + n);
+            const op = body.operationId as string;
+            const current = snapshot.entries.find(
+              (e) =>
+                e.kind === "file" &&
+                JSON.stringify(e.path) === JSON.stringify(body.source),
+            );
+            if (
+              !current ||
+              body.expectedSource !== childNative ||
+              body.contentBytes !== data.length ||
+              body.contentSha256 !==
+                createHash("sha256").update(data).digest("hex")
+            ) {
+              const receipt: AuthorityReceipt = {
+                operationId: op,
+                state: "rejected",
+                identity: null,
+              };
+              records.set(op, receipt);
+              fixtureReply(res, receipt);
+              return;
+            }
+            staged.set(op, { body, size: data.length });
+            if (mode === "revoke")
+              await db.query('UPDATE users SET "sessionVersion"=2 WHERE id=1');
+            if (mode === "stage-lost") {
+              res.destroy();
+              return;
+            }
+            fixtureReply(res, {
+              operationId: op,
+              state: "staged",
+              identity: "native-v1:8:2:29:12345",
+            });
+            return;
+          }
+          if (req.url === "/v1/replace-commit") {
+            commitHits++;
+            const input = await readFixtureJson(req),
+              body = input.request as Record<string, unknown>,
+              op = body.operationId as string,
+              stage = staged.get(op);
+            if (!stage || input.stageIdentity !== "native-v1:8:2:29:12345") {
+              fixtureReply(res, {
+                operationId: op,
+                state: "rejected",
+                identity: null,
+              });
+              return;
+            }
+            const current = snapshot.entries.find(
+              (e) =>
+                e.kind === "file" &&
+                JSON.stringify(e.path) === JSON.stringify(body.source),
+            );
+            snapshot = {
+              sourceIdentity: identity,
+              entries: snapshot.entries.map((e) =>
+                e === current
+                  ? { ...e, identity: "replacement", size: stage.size }
+                  : e,
+              ),
+            };
+            const receipt: AuthorityReceipt = {
+              operationId: op,
+              state: "done",
+              identity: "native-v1:8:2:29:12345",
+            };
+            records.set(op, receipt);
+            staged.delete(op);
+            if (mode === "lost") res.destroy();
+            else fixtureReply(res, receipt);
+            return;
+          }
           if (req.url === "/v1/bind") {
             bindHits++;
             const body = await readFixtureJson(req),
@@ -168,7 +272,11 @@ pg(
                 fixtureReply(res, {}, 409);
                 return;
               }
-              ids.push(childNative);
+              ids.push(
+                node.catalogueIdentity === "replacement"
+                  ? "native-v1:8:2:29:12345"
+                  : childNative,
+              );
             }
             fixtureReply(res, { sourceIdentity: identity, identities: ids });
             return;
@@ -233,6 +341,7 @@ pg(
               identity: null,
             };
             records.set(op, receipt);
+            staged.delete(op);
             fixtureReply(res, receipt);
             return;
           }
@@ -287,6 +396,10 @@ pg(
       inspectHits = 0;
       sealHits = 0;
       bindHits = 0;
+      replacementAvailable = false;
+      replacementHits = 0;
+      commitHits = 0;
+      staged = new Map();
       records = new Map();
       snapshot = { sourceIdentity: identity, entries: [] };
       await db.query(
@@ -406,6 +519,121 @@ pg(
       expect(executeHits).toBe(0);
     });
 
+    it("streams explicit replacement only to a negotiated authority, reconciles lost ACK, and refuses stale or unauthorized writes", async () => {
+      const [row] = await db.query(
+        "SELECT generation,revision::text FROM external_libraries WHERE id=$1",
+        [id],
+      );
+      snapshot = {
+        sourceIdentity: identity,
+        entries: [
+          { path: ["target"], kind: "file", identity: "file", size: 3 },
+        ],
+      };
+      await new SqlLibrarySnapshotStore(db, {
+        id,
+        generation: row.generation,
+        revision: row.revision,
+      }).publish(id, snapshot);
+      let view = await enable();
+      const generation = view.generation,
+        source = libraryPathKey(["target"]),
+        data = Buffer.from("new bytes"),
+        sha = createHash("sha256").update(data).digest("hex");
+      const upload = (operationId: string, user = 1, digest = sha) =>
+        auth("post", path + "/manage/replace", user)
+          .set("Content-Type", "application/octet-stream")
+          .set("X-Replacement-Operation", operationId)
+          .set("X-Replacement-Generation", generation)
+          .set("X-Replacement-Source", source)
+          .set("X-Replacement-Sha256", digest)
+          .send(data);
+      expect(view.replacementAvailable).toBe(false);
+      await upload(randomUUID()).expect(503);
+      expect(replacementHits).toBe(0);
+      replacementAvailable = true;
+      view = (await auth("get", path + "/entries?parent=" + root).expect(200))
+        .body;
+      expect(view.replacementAvailable).toBe(true);
+      await upload(randomUUID(), 2).expect(404);
+      expect(replacementHits).toBe(0);
+      await auth("post", path + "/manage")
+        .send({
+          operation: "replace",
+          operationId: randomUUID(),
+          expectedGeneration: generation,
+          sourceId: source,
+          contentBytes: data.length,
+          contentSha256: sha,
+        })
+        .expect(400);
+      mode = "lost";
+      const op = randomUUID();
+      expect((await upload(op).expect(200)).body.state).toBe("reconciled");
+      expect(replacementHits).toBe(1);
+      expect(commitHits).toBe(1);
+      expect((await upload(op).expect(200)).body.state).toBe("reconciled");
+      expect(replacementHits).toBe(1);
+      expect(
+        (await auth("get", path + "/trash").expect(200)).body.entries,
+      ).toEqual([expect.objectContaining({ trashId: op, name: "target" })]);
+      await upload(randomUUID()).expect(409);
+      expect(replacementHits).toBe(1);
+    });
+    it.each(["revoke", "stage-lost"] as const)(
+      "never commits unacknowledged or revoked staged bytes: %s",
+      async (failure) => {
+        const [row] = await db.query(
+          "SELECT generation,revision::text FROM external_libraries WHERE id=$1",
+          [id],
+        );
+        snapshot = {
+          sourceIdentity: identity,
+          entries: [
+            { path: ["target"], kind: "file", identity: "file", size: 3 },
+          ],
+        };
+        await new SqlLibrarySnapshotStore(db, {
+          id,
+          generation: row.generation,
+          revision: row.revision,
+        }).publish(id, snapshot);
+        const view = await enable();
+        replacementAvailable = true;
+        mode = failure;
+        const op = randomUUID(),
+          data = Buffer.from("new bytes");
+        const result = await auth("post", path + "/manage/replace")
+          .set("Content-Type", "application/octet-stream")
+          .set("X-Replacement-Operation", op)
+          .set("X-Replacement-Generation", view.generation)
+          .set("X-Replacement-Source", libraryPathKey(["target"]))
+          .set(
+            "X-Replacement-Sha256",
+            createHash("sha256").update(data).digest("hex"),
+          )
+          .send(data)
+          .expect(failure === "revoke" ? 404 : 200);
+        expect(result.body.state).toBe(failure === "stage-lost" ? "rejected" : undefined);
+        expect(replacementHits).toBe(1);
+        expect(commitHits).toBe(0);
+        expect(staged.size).toBe(0);
+        expect(snapshot.entries[0].identity).toBe("file");
+        expect(
+          (
+            await db.query("SELECT management_pending FROM external_libraries")
+          )[0].management_pending,
+        ).toBeNull();
+        expect(
+          (
+            await db.query(
+              "SELECT phase FROM external_library_management_operations WHERE operation_id=$1",
+              [op],
+            )
+          )[0].phase,
+        ).toBe("rejected");
+      },
+    );
     it("lost response inspects only, then reconciles through a fresh scan and preserves idempotence", async () => {
       const current = await enable(),
         op = {

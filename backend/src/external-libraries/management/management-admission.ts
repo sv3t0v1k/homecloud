@@ -19,7 +19,7 @@ import {
 } from "../library-store";
 import type { LibrarySnapshot } from "../library-index";
 
-export type Operation = "mkdir" | "move" | "trash" | "restore";
+export type Operation = "mkdir" | "move" | "trash" | "restore" | "replace";
 export interface ManagementInput {
   operationId: string;
   operation: Operation;
@@ -28,6 +28,8 @@ export interface ManagementInput {
   destinationFolderId?: string;
   name?: string;
   trashId?: string;
+  contentBytes?: number;
+  contentSha256?: string;
 }
 export interface AuthorityRequest {
   operationId: string;
@@ -40,6 +42,8 @@ export interface AuthorityRequest {
   generation: string;
   revision: string;
   trashId: string | null;
+  contentBytes?: number;
+  contentSha256?: string;
 }
 export interface AuthorityReceipt {
   operationId: string;
@@ -57,6 +61,7 @@ export interface VerifiedManagementCapability {
   generation: string;
   verifiedAt: number;
   exclusive: true;
+  replacementSupported?: true;
   nativeIdentity(
     path: readonly string[],
     catalogueIdentity: string,
@@ -170,6 +175,7 @@ function parse(input: unknown): ManagementInput {
     move: ["sourceId", "destinationFolderId", "name"],
     trash: ["sourceId"],
     restore: ["trashId", "destinationFolderId", "name"],
+    replace: ["sourceId", "contentBytes", "contentSha256"],
   };
   if (typeof op !== "string" || !Object.hasOwn(fields, op))
     throw new BadRequestException();
@@ -196,6 +202,13 @@ function parse(input: unknown): ManagementInput {
     (o.trashId !== undefined &&
       (typeof o.trashId !== "string" || !uuid.test(o.trashId))) ||
     (o.name !== undefined && !validName(o.name)) ||
+    (op === "replace" &&
+      (typeof o.contentBytes !== "number" ||
+        !Number.isSafeInteger(o.contentBytes) ||
+        o.contentBytes < 0 ||
+        o.contentBytes > 1024 ** 3 ||
+        typeof o.contentSha256 !== "string" ||
+        !key.test(o.contentSha256))) ||
     fields[op as Operation].some((k) => o[k] === undefined || o[k] === null)
   )
     throw new BadRequestException();
@@ -323,6 +336,11 @@ async function refusal(m: EntityManager, operationId: string) {
     )
   )[0];
 }
+function trashIdentity(op: Journal): string | null {
+  return op.operation === "replace"
+    ? op.request.expectedSource
+    : op.result_identity;
+}
 function canonical(o: ManagementInput) {
   return JSON.stringify([
     o.operationId,
@@ -332,6 +350,8 @@ function canonical(o: ManagementInput) {
     o.destinationFolderId ?? null,
     o.name ?? null,
     o.trashId ?? null,
+    o.contentBytes ?? null,
+    o.contentSha256 ?? null,
   ]);
 }
 
@@ -377,6 +397,10 @@ export class ManagementAdmission {
       )
         denied();
     }
+    if (data.operation === "replace") {
+      if (!src || src.kind !== "file" || !parent) denied();
+      dest = parent;
+    }
     if (data.destinationFolderId) {
       dest = folder(nodes, data.destinationFolderId);
       if (!acl.canManage(dest.key, user)) denied();
@@ -387,10 +411,10 @@ export class ManagementAdmission {
         !oldTrash ||
         oldTrash.library_id !== id ||
         oldTrash.source_identity !== row.source_identity ||
-        oldTrash.operation !== "trash" ||
+        !["trash", "replace"].includes(oldTrash.operation) ||
         oldTrash.phase !== "reconciled" ||
-        !oldTrash.result_identity ||
-        !native.test(oldTrash.result_identity) ||
+        !trashIdentity(oldTrash) ||
+        !native.test(trashIdentity(oldTrash)!) ||
         !oldTrash.request.source ||
         !oldTrash.source_catalogue_snapshot?.length ||
         !dest ||
@@ -414,10 +438,17 @@ export class ManagementAdmission {
           !acl.canManageSubtree(src.key, dest.key, user)))
     )
       denied();
-    const destination = dest ? [...dest.path, data.name!] : null;
+    const destination =
+      data.operation === "replace"
+        ? src!.path
+        : dest
+          ? [...dest.path, data.name!]
+          : null;
     if (
       destination &&
-      (!safePath(destination) || nodes.has(libraryPathKey(destination)))
+      (!safePath(destination) ||
+        (data.operation !== "replace" &&
+          nodes.has(libraryPathKey(destination))))
     )
       throw new ConflictException({
         code: "NAME_EXISTS",
@@ -630,6 +661,19 @@ export class ManagementAdmission {
       if (row.management_pending) busy();
       if (row.generation !== data.expectedGeneration) changed();
       const cap = verifyCapability(row, capability);
+      if (data.operation === "replace") {
+        if (cap.replacementSupported !== true) denied();
+        const [budget] = await m.query<{ n: number; bytes: string }[]>(
+          `SELECT count(*)::int AS n,coalesce(sum((request->>'contentBytes')::bigint),0)::text AS bytes FROM external_library_management_operations WHERE library_id=$1 AND owner_id=$2 AND operation='replace' AND created_at>now()-interval '24 hours'`,
+          [id, actor.userId],
+        );
+        if (
+          !budget ||
+          budget.n >= 100 ||
+          BigInt(budget.bytes) + BigInt(data.contentBytes!) > 10n * 1024n ** 3n
+        )
+          busy();
+      }
       const { src, parent, dest, oldTrash, subtree, destination } =
         await this.prepare(m, row, actor, data);
       if (
@@ -644,12 +688,20 @@ export class ManagementAdmission {
         destination,
         expectedSource: src
           ? nativeOf(cap, src)
-          : (oldTrash?.result_identity ?? null),
+          : oldTrash
+            ? trashIdentity(oldTrash)
+            : null,
         expectedSourceParent: parent ? nativeOf(cap, parent) : null,
         expectedDestinationParent: dest ? nativeOf(cap, dest) : null,
         generation: row.generation!,
         revision: row.revision,
         trashId: data.trashId ?? null,
+        ...(data.operation === "replace"
+          ? {
+              contentBytes: data.contentBytes!,
+              contentSha256: data.contentSha256!,
+            }
+          : {}),
       };
       const recorded =
         oldTrash?.source_catalogue_snapshot ??
@@ -685,6 +737,73 @@ export class ManagementAdmission {
         [id, data.operationId],
       );
       return { request, operation: await journal(m, data.operationId) };
+    });
+  }
+
+  /** Reauthorize after all bytes are staged. Only the bounded native commit
+   * runs while the fresh owner/library locks are held; never a body upload. */
+  async commitReplacement(
+    actor: UserInfo,
+    id: string,
+    request: AuthorityRequest,
+    commit: () => Promise<AuthorityReceipt>,
+  ) {
+    if (
+      request.operation !== "replace" ||
+      !uuid.test(request.operationId) ||
+      !externalLibraryId.test(id)
+    )
+      denied();
+    return this.db.transaction(async (m) => {
+      await assertNfsActor(m, actor);
+      await requireSsdUpdateAdmission(m);
+      const row = await lockLibrary(m, id);
+      await lockOperation(m, request.operationId);
+      const op = await journal(m, request.operationId);
+      if (
+        !op ||
+        op.phase !== "reserved" ||
+        op.operation !== "replace" ||
+        op.owner_id !== actor.userId ||
+        op.library_id !== id ||
+        op.source_identity !== row.source_identity ||
+        row.management_pending !== op.operation_id ||
+        row.generation !== op.generation ||
+        row.revision !== op.revision ||
+        !row.enabled ||
+        !row.management_enabled
+      )
+        denied();
+      const exact = await m.query(
+        "SELECT 1 FROM external_library_management_operations WHERE operation_id=$1 AND request=$2::jsonb",
+        [request.operationId, JSON.stringify(request)],
+      );
+      if (
+        !exact.length ||
+        !request.source ||
+        !request.destination ||
+        !samePath(request.source, request.destination)
+      )
+        denied();
+      const access = await readLibraryAccess(m, id, request.operationId);
+      if (
+        !access?.canManage(
+          libraryPathKey(request.source.slice(0, -1)),
+          String(actor.userId),
+        )
+      )
+        denied();
+      const [current] = await m.query<{ identity: string; kind: string }[]>(
+        "SELECT identity,kind FROM external_library_nodes WHERE library_id=$1 AND generation=$2 AND path_key=decode($3,'hex')",
+        [id, row.generation, libraryPathKey(request.source)],
+      );
+      if (
+        !current ||
+        current.kind !== "file" ||
+        current.identity !== op.source_catalogue_identity
+      )
+        changed();
+      return commit();
     });
   }
 
@@ -958,7 +1077,7 @@ export class ManagementAdmission {
       `SELECT t.* FROM external_library_management_operations t
        JOIN jsonb_to_recordset($2::jsonb) AS p(path jsonb,identity text)
          ON p.path=(t.request->'source') - (-1) AND p.identity=t.source_parent_catalogue_identity
-       WHERE t.library_id=$1 AND t.operation='trash' AND t.phase='reconciled'
+       WHERE t.library_id=$1 AND t.operation IN ('trash','replace') AND t.phase='reconciled'
          AND t.source_identity=$4 AND jsonb_typeof(t.request->'source')='array'
          AND NOT EXISTS(SELECT 1 FROM external_library_management_operations r WHERE r.library_id=t.library_id AND r.operation='restore' AND r.phase='reconciled' AND r.request->>'trashId'=t.operation_id::text)
        ORDER BY t.completed_at DESC,t.operation_id LIMIT 101 OFFSET $3`,
@@ -1279,7 +1398,9 @@ export class ManagementAdmission {
           changed();
         if (
           request.expectedSource &&
-          receipt.identity !== request.expectedSource
+          (op.operation === "replace"
+            ? receipt.identity === request.expectedSource
+            : receipt.identity !== request.expectedSource)
         )
           changed();
         if (request.source)
@@ -1288,7 +1409,17 @@ export class ManagementAdmission {
         if (request.destination) {
           const dst = actual.get(libraryPathKey(request.destination));
           if (!dst || nativeOf(cap, dst) !== receipt.identity) changed();
-          if (op.operation === "mkdir") {
+          if (op.operation === "replace") {
+            if (
+              dst.kind !== "file" ||
+              dst.bytes !== String(request.contentBytes) ||
+              dst.identity === op.source_catalogue_identity ||
+              !request.source ||
+              !samePath(request.source, request.destination)
+            )
+              changed();
+            expected.set(dst.key, dst);
+          } else if (op.operation === "mkdir") {
             if (dst.kind !== "folder") changed();
             expected.set(dst.key, dst);
           } else {

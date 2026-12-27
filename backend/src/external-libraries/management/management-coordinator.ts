@@ -13,7 +13,13 @@ import type { ManagementAuthorityClient } from "./management-client";
 type Client = Pick<
   ManagementAuthorityClient,
   "fingerprint" | "bind" | "execute" | "inspect" | "seal"
->;
+> &
+  Partial<
+    Pick<
+      ManagementAuthorityClient,
+      "replacementSupported" | "stageReplacement" | "commitReplacement"
+    >
+  >;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const revision = /^(?:0|[1-9][0-9]{0,18})$/;
 const unavailable = () =>
@@ -46,13 +52,35 @@ export class ManagementCoordinator {
   private same(sourceIdentity: string, client: Client): boolean {
     return this.find(sourceIdentity)?.fingerprint === client.fingerprint;
   }
-  async manage(actor: UserInfo, id: string, input: unknown) {
+  async manage(
+    actor: UserInfo,
+    id: string,
+    input: unknown,
+    body?: AsyncIterable<unknown>,
+  ) {
+    const replacing =
+      !!input &&
+      typeof input === "object" &&
+      (input as { operation?: unknown }).operation === "replace";
+    if (replacing !== (body !== undefined))
+      throw new BadRequestException("Replacement stream required");
     const preflight = await this.admission.preflight(actor, id, input);
     const operationId = (input as { operationId: string }).operationId; // parsed strictly in preflight
     if (preflight.alreadyReserved) return this.status(actor, id, operationId);
     const client = this.client(preflight.sourceIdentity);
     await this.verifyReader(preflight.sourceIdentity);
-    const capability = await client.bind(preflight);
+    if (
+      replacing &&
+      (!client.stageReplacement ||
+        !client.commitReplacement ||
+        !client.replacementSupported ||
+        !(await client.replacementSupported()))
+    )
+      throw unavailable();
+    const proof = await client.bind(preflight);
+    const capability = replacing
+      ? { ...proof, replacementSupported: true as const }
+      : proof;
     if (!this.same(preflight.sourceIdentity, client)) throw unavailable();
     const { request } = await this.admission.reserve(
       actor,
@@ -70,12 +98,33 @@ export class ManagementCoordinator {
     try {
       let receipt: AuthorityReceipt;
       try {
-        receipt = await client.execute(request);
+        if (replacing) {
+          const stage = await client.stageReplacement!(request, body!);
+          if (stage.state !== "staged") receipt = stage;
+          else {
+            await this.verifyReader(preflight.sourceIdentity);
+            receipt = await this.admission.commitReplacement(
+              actor,
+              id,
+              request,
+              () => {
+                if (!this.same(preflight.sourceIdentity, client))
+                  throw unavailable();
+                return client.commitReplacement!(request, stage.identity);
+              },
+            );
+          }
+        } else receipt = await client.execute(request);
       } catch {
         if (!this.same(preflight.sourceIdentity, client))
           return this.admission.status(actor, id, operationId);
         try {
-          receipt = await client.inspect(operationId);
+          // If the stage ACK or fresh authority was lost, seal cancels the
+          // private stage. If commit actually won, the same seal inspects the
+          // durable exchanged identities. A commit is never replayed.
+          receipt = replacing
+            ? await client.seal(request)
+            : await client.inspect(operationId);
         } catch {
           return this.admission.status(actor, id, operationId);
         }

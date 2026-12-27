@@ -6,6 +6,7 @@ import { ApiError } from '../api/errors'
 import { AdminLibraries, ExternalLibrariesPage } from './ExternalLibrariesPage'
 
 vi.mock('../api/client',()=>({apiRequest:vi.fn()}))
+vi.mock('../files/wholeSha256',()=>({hashFileSha256:vi.fn().mockResolvedValue('a'.repeat(64))}))
 vi.mock('../auth/SessionContext',()=>({useSession:()=>({user:{id:42,role:'USER'}})}))
 vi.mock('./LibraryPreviewDialog',()=>({LibraryPreviewDialog:()=>null}))
 
@@ -58,6 +59,23 @@ it('renames in place, does not overwrite on rejection, and permits only explicit
   expect(mutation()[0][0].data).toEqual({operationId:expect.any(String),operation:'move',expectedGeneration:generation,sourceId:file,destinationFolderId:root,name:'Другой.pdf'})
   expect(mutation()).toHaveLength(1)
   expect(screen.queryByRole('button',{name:/Заменить|Перезаписать/})).toBeNull()
+})
+it('explicit replacement needs a file, confirmation and verified capability; sends only opaque identity and bytes',async()=>{
+  const replacement=()=>vi.mocked(apiRequest).mock.calls.filter(([cfg])=>cfg.url===base+'/manage/replace')
+  mock(cfg=>cfg.url===base+'/entries'?dir({replacementAvailable:true}):cfg.url===base+'/manage/replace'?{operationId:cfg.headers?.['X-Replacement-Operation'],state:'reconciled'}:undefined)
+  mount();await menu('Документ.pdf','Заменить файл');const dialog=screen.getByRole('dialog',{name:'Заменить файл'})
+  expect(within(dialog).getByText(/корзину/)).toBeVisible()
+  const chosen=new File(['new'],'other.pdf',{type:'application/pdf'})
+  fireEvent.change(within(dialog).getByLabelText('Новый файл'),{target:{files:[chosen]}})
+  expect(within(dialog).getByRole('button',{name:'Заменить файл'})).toBeDisabled()
+  fireEvent.click(within(dialog).getByRole('checkbox',{name:/Подтверждаю/}))
+  fireEvent.click(within(dialog).getByRole('button',{name:'Заменить файл'}))
+  await waitFor(()=>expect(replacement()).toHaveLength(1))
+  expect(replacement()[0][0]).toMatchObject({method:'POST',data:chosen,skipRefresh:true,headers:{'Content-Type':'application/octet-stream','X-Replacement-Operation':expect.any(String),'X-Replacement-Source':file,'X-Replacement-Generation':generation,'X-Replacement-Sha256':'a'.repeat(64)}})
+  expect(mutation()).toHaveLength(0)
+})
+it('does not expose replacement on older authorities or folders',async()=>{
+  mock();mount();fireEvent.click(await screen.findByRole('button',{name:'Действия: Документ.pdf'}));expect(screen.queryByRole('menuitem',{name:'Заменить файл'})).toBeNull()
 })
 it('only enables move to a freshly authorized destination from same library',async()=>{
   mock(cfg=>cfg.url===base+'/entries'&&cfg.params?.parent===folder?dir({folderName:'Проекты',entries:[]}):cfg.url===base+'/entries'&&cfg.params?.parent===denied?dir({folderName:'Только чтение',entries:[],canManage:false}):undefined)

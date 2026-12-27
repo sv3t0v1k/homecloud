@@ -250,6 +250,37 @@ postgres("external library original download over HTTP", () => {
     expect(denied.text).not.toContain(contents.toString().trim());
     await prepare().expect(404);
   });
+  it("expires an ordinary local ticket rather than serve replacement bytes at same path", async () => {
+    await writePolicy("users");
+    const ticket = await prepareTicket(),
+      file = join(directory!, fixtureName),
+      replacement = Buffer.alloc(contents.length, 99);
+    try {
+      await writeFile(file, replacement);
+      await db!.query(
+        "UPDATE external_library_nodes SET identity=$1 WHERE library_id=$2 AND kind='file'",
+        [
+          libraryDescriptorIdentity(statSync(file, { bigint: true }), "file"),
+          libraryId,
+        ],
+      );
+      await http().get(ticket.path).set("Cookie", ticket.cookie).expect(404);
+      const fresh = await prepareTicket();
+      expect(
+        (await http().get(fresh.path).set("Cookie", fresh.cookie).expect(200))
+          .body,
+      ).toEqual(replacement);
+    } finally {
+      await writeFile(file, contents);
+      await db!.query(
+        "UPDATE external_library_nodes SET identity=$1 WHERE library_id=$2 AND kind='file'",
+        [
+          libraryDescriptorIdentity(statSync(file, { bigint: true }), "file"),
+          libraryId,
+        ],
+      );
+    }
+  });
   it("refuses a favorite ticket from a legacy session after bulk revocation", async () => {
     await writePolicy("users");
     const file = join(directory!, fixtureName);

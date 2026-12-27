@@ -78,7 +78,7 @@ describe("host management overlay", () => {
   });
 });
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   makeManagementTlsFixture,
   readFixtureJson,
@@ -106,10 +106,75 @@ describe("real TLS1.3 transport to a disposable loopback peer", () => {
   };
   const nativeIdentity = "native-v1:8:1:17:12345";
   let mode: "ok" | "redirect" | "malformed" = "ok";
+  let captured:
+    { metadata: Record<string, unknown>; content: Buffer } | undefined;
+  it("negotiates replacement support before streaming exact bytes and rejects digest mismatch", async () => {
+    const client = endpoint.client(s);
+    const data = Buffer.from("fixture replacement");
+    const input = {
+      operationId: randomUUID(),
+      operation: "replace" as const,
+      source: ["a"],
+      destination: ["a"],
+      expectedSource: nativeIdentity,
+      expectedSourceParent: nativeIdentity,
+      expectedDestinationParent: nativeIdentity,
+      generation: randomUUID(),
+      revision: "2",
+      trashId: null,
+      contentBytes: data.length,
+      contentSha256: createHash("sha256").update(data).digest("hex"),
+    };
+    expect(await client.replacementSupported()).toBe(true);
+    async function* chunks() {
+      yield data.subarray(0, 4);
+      yield data.subarray(4);
+    }
+    const stage = await client.stageReplacement(input, chunks());
+    expect(stage.state).toBe("staged");
+    expect((await client.commitReplacement(input, stage.identity!)).state).toBe(
+      "done",
+    );
+    expect(captured?.metadata).toEqual(input);
+    expect(captured?.content.equals(data)).toBe(true);
+  });
   beforeAll(async () => {
     tls = makeManagementTlsFixture();
     endpoint = await tls.listen((req, res) => {
       void (async () => {
+        if (req.url === "/v1/capabilities") {
+          fixtureReply(res, {
+            sourceIdentity: s,
+            replacement: "staged-atomic-exchange-v2",
+          });
+          return;
+        }
+        if (req.url === "/v1/replace") {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const frame = Buffer.concat(chunks);
+          const n = frame.readUInt32BE();
+          const metadata = JSON.parse(
+            frame.subarray(4, 4 + n).toString(),
+          ) as Record<string, unknown>;
+          captured = { metadata, content: frame.subarray(4 + n) };
+          fixtureReply(res, {
+            operationId: metadata.operationId,
+            state: "staged",
+            identity: nativeIdentity,
+          });
+          return;
+        }
+        if (req.url === "/v1/replace-commit") {
+          const command = await readFixtureJson(req);
+          const input = command.request as Record<string, unknown>;
+          fixtureReply(res, {
+            operationId: input.operationId,
+            state: "done",
+            identity: nativeIdentity,
+          });
+          return;
+        }
         const body =
           req.method === "POST" ? await readFixtureJson(req) : undefined;
         calls.push({ path: req.url!, body });

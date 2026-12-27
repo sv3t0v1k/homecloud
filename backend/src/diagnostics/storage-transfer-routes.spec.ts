@@ -46,6 +46,7 @@ describe("bounded static transfer template classifier", () => {
       "/external-libraries/:id/folders/:folder/nfs-append",
       "/external-libraries/" + uuid + "/folders/" + hash + "/nfs-append",
     ],
+    ["POST", "/external-libraries/:id/manage/replace", "/external-libraries/" + uuid + "/manage/replace"],
     [
       "POST",
       "/external-library-guest/:token/upload",

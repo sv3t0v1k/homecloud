@@ -6,6 +6,7 @@ import type { LibrarySnapshot, LibrarySnapshotStore } from "./library-index";
 import { createExternalLibrarySchema } from "./library-schema-v1";
 import { ExternalLibraryEnabled1792833900000 } from "../migrations/1792833900000-ExternalLibraryEnabled";
 import { ExternalLibraryManagement1792834000000 } from "../migrations/1792834000000-ExternalLibraryManagement";
+import { ExternalLibraryReplacement1792834100000 } from "../migrations/1792834100000-ExternalLibraryReplacement";
 import type { QueryRunner } from "typeorm";
 
 // Current-schema test fixture; immutable historical migration remains unchanged.
@@ -13,6 +14,7 @@ export async function createLibraryTables(db: Pick<EntityManager, "query">) {
   await createExternalLibrarySchema(db);
   await new ExternalLibraryEnabled1792833900000().up(db as QueryRunner);
   await new ExternalLibraryManagement1792834000000().up(db as QueryRunner);
+  await new ExternalLibraryReplacement1792834100000().up(db as QueryRunner);
 }
 
 export interface LibraryScanBaseline {

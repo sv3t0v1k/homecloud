@@ -14557,6 +14557,96 @@ def create_marker(identity, archive_name):
             os.unlink(temporary)
 
 
+def archive_path_proven_absent(path):
+    """Only ENOENT below a verified existing ancestor proves no owned work.
+
+    Do not let lexists()/exists() turn an inaccessible or symlinked parent
+    into a positive absence proof for the timer shortcut.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        parent = path.parent
+        while True:
+            try:
+                verify_deployment_directory(parent)
+            except FileNotFoundError:
+                require(parent != parent.parent, 'archive state root missing')
+                parent = parent.parent
+                continue
+            verify_deployment_parents(parent)
+            return True
+    # Retention pairs can be incomplete, but a present unsafe member is
+    # still ambiguous rather than evidence for the shortcut.
+    verify_deployment_parents(path)
+    require(info.st_uid == ROOT_UID and not stat.S_IMODE(info.st_mode) & 0o7022,
+            'unsafe present archive state')
+    if stat.S_ISDIR(info.st_mode):
+        verify_deployment_directory(path)
+    else:
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                'unsafe present archive state')
+    return False
+
+
+def ssd_archive_no_work(config, descriptors, identity):
+    """Read-only fast path: no receipt rotation or eligible retention work.
+
+    This is not a runtime qualification, does not cache authority, and may
+    not authorize any repair, deletion, or publication. Uncertain observations
+    retain the normal qualified archive path. The caller still reconciles the
+    NFS writer, site edge, and separately qualified release discovery.
+    """
+    try:
+        # The request directory is intentionally group-writable by the
+        # backend. Validate its exact installer contract instead of treating
+        # an inaccessible parent as an absent request.
+        for directory in (BASE_DIR, BASE_DIR / 'status'):
+            verify_deployment_parents(directory)
+            verify_deployment_directory(directory)
+        inbox = BASE_DIR / 'inbox'
+        info = inbox.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == ROOT_UID
+                and info.st_gid == GID and stat.S_IMODE(info.st_mode) == 0o770
+                and inbox.resolve(strict=True) == inbox, 'unsafe archive inbox')
+        if hasattr(os, 'listxattr'):
+            require(not any(attr in ('system.posix_acl_access', 'system.posix_acl_default')
+                            for attr in os.listxattr(inbox, follow_symlinks=False)),
+                    'unsafe archive inbox ACL')
+        pending = (journal_path(), checkpoint_intent(), BASE_DIR / 'status/current.json',
+                   BASE_DIR / 'status/archiving.json', ssd_retention_path(),
+                   failed_retention_path(), retention_registry_path(), site_edge_pending_path(),
+                   nas_pending_state())
+        if not all(archive_path_proven_absent(path) for path in pending):
+            return False
+        try:
+            (inbox / 'request.json').lstat()
+            return False
+        except FileNotFoundError:
+            require(os.path.samestat(info, inbox.lstat()), 'archive inbox changed')
+        verify_ssd_retention_idle(descriptors)
+
+        def missing_pair(candidate):
+            paths = (*ssd_retention_roots(config, candidate).values(),
+                     ssd_terminal_receipt_path({'candidate': candidate}),
+                     ssd_retired_journal_path({'candidate': candidate}))
+            return any([archive_path_proven_absent(path) for path in paths])
+
+        # Mirror cleanup_ssd_retention's no-registry/no-predecessor decision.
+        # A present retired journal is still validated exactly; if it is
+        # invalid/uncertain the normal qualification/retry path handles it.
+        if not missing_pair(identity):
+            entry, _ = read_ssd_retired_entry(identity)
+            if not missing_pair(entry['previous']):
+                return False
+        # A backend can submit a request without taking the host's locks.
+        # Recheck the idle barrier after retention discovery as well.
+        verify_ssd_retention_idle(descriptors)
+        return True
+    except (Refusal, OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def archive(deps, *, ssd_channel=None):
     """Rotate a terminal receipt so the next self-service request is admitted.
 
@@ -14605,7 +14695,13 @@ def archive(deps, *, ssd_channel=None):
             installed, installed_payload = read_installed_lock()
             key = load_public_key()
             deployment, payload = verify_local_deployment(config, deps, key)
-            require(payload == installed_payload, 'SSD installed signature differs from deployment')
+            require((deployment, payload) == (installed, installed_payload),
+                    'SSD installed signature differs from deployment')
+            if ssd_archive_no_work(config, lock_fds, installed['manifest_sha256']):
+                # No receipt/retention action can follow this branch. Site
+                # edge recovery retains its full signed/healthy boot checks.
+                maybe_reconcile_site_edge_after_archive(deps,lock_fds)
+                return
             project, _ = verify_recovery_runtime(config, key, signed_updates=True)
             upload = require_qualified_ssd_update_source(config, deps, installed, deployment, project)
         else:
@@ -15334,6 +15430,21 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
     identities = set()
     evidence = {}
 
+    def compose_hash_snapshot():
+        hashes = {}
+        for line in readonly('config', '--hash', '*').splitlines():
+            fields = line.split()
+            require(len(fields) == 2 and fields[0] in services and fields[0] not in hashes
+                    and re.fullmatch(r'[a-f0-9]{64}', fields[1]), 'invalid recovery Compose hash snapshot')
+            hashes[fields[0]] = fields[1]
+        require(set(hashes) == set(services), 'incomplete recovery Compose hash snapshot')
+        return hashes
+
+    # Compose --hash renders the same complete project for each role. Batch
+    # multiple roles in two fresh, independently checked snapshots instead of
+    # rendering the complete project twice per role. No persisted cache and
+    # no change to single-role forward/recovery validation.
+    initial_hashes = compose_hash_snapshot() if upload_receipt is not None and len(roles) > 1 else None
     for role in roles:
         service = services[role]
 
@@ -15423,7 +15534,8 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
                 + role + ': ' + key,
             )
 
-        config_hash = readonly('config', '--hash', role).split()
+        config_hash = ([role, initial_hashes[role]] if initial_hashes is not None
+                       else readonly('config', '--hash', role).split())
 
         require(
             len(config_hash) == 2
@@ -15503,8 +15615,12 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
         for role, proof in evidence.items():
             require(readonly('ps', '--all', '-q', role) == proof['container_id'],
                     'upload runtime container changed during inspection: ' + role)
-            require(readonly('config', '--hash', role).split() == [role, proof['config_hash']],
-                    'upload runtime config changed during inspection: ' + role)
+            if initial_hashes is None:
+                require(readonly('config', '--hash', role).split() == [role, proof['config_hash']],
+                        'upload runtime config changed during inspection: ' + role)
+        if initial_hashes is not None:
+            require(compose_hash_snapshot() == initial_hashes,
+                    'upload runtime config changed during inspection')
         if forward_database:
             after = verify_ssd_forward_db_state(
                 config, deps, docker, evidence['db']['container_id'],

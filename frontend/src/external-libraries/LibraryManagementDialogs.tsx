@@ -3,19 +3,19 @@ import { apiRequest } from '../api/client'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { Icon } from '../ui/Icon'
-import { managementUuid, opaqueFolder, readyManagement, validManagementName, type ManagementCapability, type ManagementCommand } from './libraryManagement'
+import { managementUuid, opaqueFolder, readyManagement, validManagementName, type ManagementCapability, type ManagementCommand, type ReplacementProgress } from './libraryManagement'
 import './library-management.css'
 
 export type ManagementEntry={id:string;name:string;kind:'folder'|'file';canManage?:boolean}
 export type ManagementFolder={id:string;name:string}
 export type TrashEntry={trashId:string;name:string;path:string[];destinationFolderId:string;kind:'file'|'folder';trashedAt:string}
-export type ManagementDialogKind='mkdir'|'rename'|'move'|'trash'|'restore'
+export type ManagementDialogKind='mkdir'|'rename'|'move'|'trash'|'restore'|'replace'
 export type ManagementDialogTarget=
   | {kind:'mkdir';folder:ManagementFolder}
-  | {kind:'rename'|'move'|'trash';folder:ManagementFolder;entry:ManagementEntry}
+  | {kind:'rename'|'move'|'trash'|'replace';folder:ManagementFolder;entry:ManagementEntry}
   | {kind:'restore';trash:TrashEntry}
-const titles:Record<ManagementDialogKind,string>={mkdir:'Новая папка',rename:'Переименовать',move:'Переместить',trash:'Переместить в корзину?',restore:'Восстановить'}
-const actions:Record<ManagementDialogKind,string>={mkdir:'Создать',rename:'Переименовать',move:'Переместить',trash:'В корзину',restore:'Восстановить'}
+const titles:Record<ManagementDialogKind,string>={mkdir:'Новая папка',rename:'Переименовать',move:'Переместить',trash:'Переместить в корзину?',restore:'Восстановить',replace:'Заменить файл'}
+const actions:Record<ManagementDialogKind,string>={mkdir:'Создать',rename:'Переименовать',move:'Переместить',trash:'В корзину',restore:'Восстановить',replace:'Заменить файл'}
 type DestinationPage=ManagementCapability & {entries:ManagementEntry[];nextOffset:number|null;folderName?:string;openRoot?:string}
 function ManagementDialogShell({title,busy,close,children}:{title:string;busy:boolean;close():void;children:ReactNode}){
   const id=useId(),closeRef=useRef<HTMLButtonElement>(null)
@@ -26,18 +26,20 @@ function ManagementDialogShell({title,busy,close,children}:{title:string;busy:bo
   </div></div>
 }
 
-export function LibraryManagementDialog({libraryId,target,generation,revision,busy,current,submit,close,rejected}:{libraryId:string;target:ManagementDialogTarget;generation:string;revision:string;busy:boolean;current:boolean;submit(command:ManagementCommand):void;close():void;rejected:boolean}){
+export function LibraryManagementDialog({libraryId,target,generation,revision,busy,current,submit,close,rejected,replacementProgress}:{libraryId:string;target:ManagementDialogTarget;generation:string;revision:string;busy:boolean;current:boolean;submit(command:ManagementCommand):void;close():void;rejected:boolean;replacementProgress?:ReplacementProgress}){
   const {kind}=target
   const [name,setName]=useState(target.kind==='restore'?target.trash.name:'entry' in target?target.entry.name:'')
   const [destination,setDestination]=useState<ManagementFolder|null>(kind==='move'?null:kind==='restore'?{id:target.trash.destinationFolderId,name:target.trash.path.slice(0,-1).join(' / ')}:target.folder)
   const initial='entry' in target?target.entry.name:undefined
-  const permitted=current&&!busy&&(kind==='trash'||validManagementName(name)&&Boolean(destination)&&
+  const [picked,setPicked]=useState<File|null>(null),[confirmed,setConfirmed]=useState(false)
+  const permitted=current&&!busy&&(kind==='replace'?Boolean(picked&&picked.size<=1024**3&&confirmed&&target.entry.kind==='file'):kind==='trash'||validManagementName(name)&&Boolean(destination)&&
     (kind!=='rename'||name!==initial)&&
     (kind!=='move'||destination?.id!==target.folder.id||name!==initial))
   const send=(event:FormEvent)=>{
     event.preventDefault()
     if(!permitted)return
-    if(target.kind==='trash')submit({operation:'trash',sourceId:target.entry.id})
+    if(target.kind==='replace'){if(picked)submit({operation:'replace',sourceId:target.entry.id,file:picked})}
+    else if(target.kind==='trash')submit({operation:'trash',sourceId:target.entry.id})
     else if(destination){
       if(target.kind==='mkdir')submit({operation:'mkdir',destinationFolderId:destination.id,name})
       else if(target.kind==='restore')submit({operation:'restore',trashId:target.trash.trashId,destinationFolderId:target.trash.destinationFolderId,name})
@@ -47,7 +49,13 @@ export function LibraryManagementDialog({libraryId,target,generation,revision,bu
   return <ManagementDialogShell title={titles[kind]} busy={busy} close={close}>
     <form className="library-management-form" onSubmit={send} noValidate>
       {'entry' in target&&<p className="library-management-name"><Icon name={target.entry.kind==='folder'?'folder':'file'}/><strong>{target.entry.name}</strong></p>}
-      {kind==='trash'?<><p>Объект будет перемещён в закрытую корзину библиотеки. Восстановление возможно, окончательное удаление недоступно.</p>
+      {kind==='replace'?<><p>Новый файл займёт место исходного с прежним именем. Исходный файл переместится в закрытую корзину библиотеки.</p>
+        <p className="library-management-warning">Ссылки, привязанные к идентичности исходного файла, могут стать недоступны. История версий не ведётся.</p>
+        <label className="field">Новый файл<input type="file" disabled={busy||!current} onChange={event=>{setPicked(event.currentTarget.files?.[0]??null);setConfirmed(false)}}/></label>
+        {picked&&picked.size>1024**3&&<p role="alert" className="inline-alert">Максимальный размер файла: 1 ГиБ.</p>}
+        <label><input type="checkbox" disabled={!picked||busy||!current||picked.size>1024**3} checked={confirmed} onChange={event=>setConfirmed(event.currentTarget.checked)}/> Подтверждаю замену исходного файла</label>
+        {busy&&<div role="status"><p>{replacementProgress?.phase==='uploading'?'Передаём файл…':replacementProgress?.phase==='saving'?'Проверяем и сохраняем файл…':'Вычисляем SHA-256…'}{replacementProgress?.percent!==undefined&&` ${replacementProgress.percent}%`}</p>{replacementProgress?.percent!==undefined&&<progress max={100} value={replacementProgress.percent} aria-label="Ход замены файла"/>}</div>}
+      </>:kind==='trash'?<><p>Объект будет перемещён в закрытую корзину библиотеки. Восстановление возможно, окончательное удаление недоступно.</p>
         <p className="library-management-warning">Публичные ссылки на объект временно станут недоступны; после восстановления доступ возможен только при подтверждённой идентичности и действующих правах.</p></>:<>
         <label className="field">Название<input className="input" value={name} onChange={event=>{setName(event.currentTarget.value)}} disabled={busy||!current} maxLength={255} aria-invalid={Boolean(name)&&!validManagementName(name)}/></label>
         {name&&!validManagementName(name)&&<p className="inline-alert" role="alert">Введите допустимое имя без пути, служебных символов и префиксов.</p>}
@@ -58,7 +66,7 @@ export function LibraryManagementDialog({libraryId,target,generation,revision,bu
       {!current&&<p className="inline-alert" role="alert">Права или индекс изменились. Закройте окно и откройте папку заново.</p>}
       {rejected&&<p className="inline-alert" role="alert">Операция отклонена. Объект не изменён. Проверьте права, состояние диска и наличие имени.</p>}
       <div className="library-management-actions"><button type="button" className="button button--ghost" disabled={busy} onClick={close}>Отмена</button>
-       <button type="submit" className={kind==='trash'?'button button--danger':'button button--primary'} disabled={!permitted}>{busy?'Проверяем…':actions[kind]}</button></div>
+       <button type="submit" className={kind==='trash'||kind==='replace'?'button button--danger':'button button--primary'} disabled={!permitted}>{busy?'Проверяем…':actions[kind]}</button></div>
     </form>
   </ManagementDialogShell>
 }

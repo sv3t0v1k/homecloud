@@ -1,6 +1,7 @@
 """Private, pinned mutual TLS protocol for the namespace authority.
 
-No discovery, arbitrary URL, file transport, shell, or public-facing route.
+No discovery, arbitrary URL, generic file transport, shell, or public-facing route.
+Only an explicitly admitted bounded verified replacement stream is accepted.
 The server is launched with a single enrolled source and client identity.
 """
 from __future__ import annotations
@@ -15,12 +16,12 @@ import ssl
 import stat
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from authority import (Authority, Rejected, below, statx, identity,
-    user_path, valid_uuid)
+    user_path, valid_uuid, validate, MAX_REPLACEMENT_BYTES)
 
 MAX_BODY = 64 * 1024
 MAX_BATCH = 128
 SHA = re.compile(r"[0-9a-f]{64}\Z")
-ROUTES = {"/v1/execute", "/v1/bind", "/v1/seal"}
+ROUTES = {"/v1/execute", "/v1/bind", "/v1/seal", "/v1/replace", "/v1/replace-commit"}
 
 def local_catalogue(info, kind):
     items=[info.ino,info.btime.sec*1_000_000_000+info.btime.nsec]
@@ -167,15 +168,52 @@ class ManagementHandler(BaseHTTPRequestHandler):
         except (ValueError,UnicodeError,RecursionError):
             self._reply(400,{"error":"invalid JSON"})
             return None
+    def _read_replacement(self):
+        lengths=self.headers.get_all("Content-Length",[])
+        types=self.headers.get_all("Content-Type",[])
+        if (self.headers.get("Transfer-Encoding") is not None or len(lengths)!=1 or
+            not re.fullmatch(r"[1-9][0-9]{0,9}",lengths[0]) or len(types)!=1 or
+            types[0].lower()!="application/octet-stream"):
+            self._reply(400,{"error":"invalid request"}); return None
+        length=int(lengths[0])
+        if length>4+MAX_BODY+MAX_REPLACEMENT_BYTES:
+            self._reply(413,{"error":"request too large"}); return None
+        try:
+            prefix=self.rfile.read(4)
+            if len(prefix)!=4: raise ValueError()
+            size=int.from_bytes(prefix,"big")
+            if not 1<=size<=MAX_BODY or 4+size>length: raise ValueError()
+            data=self.rfile.read(size)
+            if len(data)!=size: raise ValueError()
+            body=json.loads(data.decode("utf-8"),object_pairs_hook=json_unique,
+                parse_constant=lambda value: (_ for _ in ()).throw(ValueError()))
+            validate(body)
+            if body["operation"]!="replace" or 4+size+body["contentBytes"]!=length:
+                raise ValueError()
+            return body
+        except (ValueError,Rejected,UnicodeError,RecursionError):
+            self._reply(400,{"error":"invalid replacement frame"}); return None
     def do_POST(self):
         if not self._authenticated(): return
         if self.path not in ROUTES:
             self._reply(404,{"error":"not found"})
             return
-        body=self._read_json()
+        body=self._read_replacement() if self.path=="/v1/replace" else self._read_json()
         if body is None: return
         try:
-            if self.path=="/v1/execute":
+            if self.path=="/v1/replace":
+                verify=getattr(self.server.binding,"verify_source",None)
+                if verify is not None: verify()
+                result=self.server.authority.stage_replacement(body,self.rfile)
+            elif self.path=="/v1/replace-commit":
+                if set(body)!={"request","stageIdentity"}:
+                    self._reply(400,{"error":"invalid commit"}); return
+                verify=getattr(self.server.binding,"verify_source",None)
+                if verify is not None: verify()
+                result=self.server.authority.commit_replacement(body["request"],body["stageIdentity"])
+            elif self.path=="/v1/execute":
+                if body.get("operation")=="replace":
+                    self._reply(400,{"error":"replacement stream required"}); return
                 verify=getattr(self.server.binding,"verify_source",None)
                 if verify is not None: verify()
                 result=self.server.authority.execute(body)
@@ -188,6 +226,10 @@ class ManagementHandler(BaseHTTPRequestHandler):
             self._reply(409,{"error":"source changed or unavailable"})
     def do_GET(self):
         if not self._authenticated(): return
+        if self.path=="/v1/capabilities":
+            if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
+                self._reply(400,{"error":"unexpected body"}); return
+            self._reply(200,{"sourceIdentity":self.server.binding.source_identity,"replacement":"staged-atomic-exchange-v2"}); return
         prefix="/v1/operations/"
         if not self.path.startswith(prefix) or not valid_uuid(self.path[len(prefix):]):
             self._reply(404,{"error":"not found"})
