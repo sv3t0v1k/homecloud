@@ -46,7 +46,7 @@ function fixture(large = false) {
     calls.push(config)
     if (config.url === '/uploads/limits') return large ? { effectiveMaxFileBytes: 300 * mib, maxChunkBytes: 50 * mib, maxChunks: 1000 } : { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000 }
     if (config.url === '/uploads/sessions') { const captured: unknown = JSON.parse(JSON.stringify([...sessions.values()])); await onDiscovery?.(); return captured }
-    if (config.url === '/uploads/session' || config.url === '/uploads/version-session') {
+    if (config.url === '/uploads/session' || config.url === '/uploads/session/version-admit/complete') {
       const data = config.data as { filename: string; totalSize: number; chunkSize: number; parentId?: number }
       const session: TestSession = { uploadId: `u${++sequence}`, ...data, totalChunks: Math.ceil(data.totalSize / data.chunkSize),
         uploadedSize: 0, status: 'pending', expiresAt: '2030-01-01T00:00:00Z', chunks: [] }
@@ -88,7 +88,7 @@ function fixture(large = false) {
     set onDetail(value: typeof onDetail) { onDetail = value },
     set onDiscovery(value: typeof onDiscovery) { onDiscovery = value },
     chunkIndexes: () => calls.filter((call) => call.url?.endsWith('/chunk')).map((call) => Number((call.data as FormData).get('chunkIndex'))),
-    creates: () => calls.filter((call) => call.url === '/uploads/session'||call.url==='/uploads/version-session').length }
+    creates: () => calls.filter((call) => call.url === '/uploads/session'||call.url==='/uploads/session/version-admit/complete').length }
 }
 function queue(storage: Storage | null = null) { const result = new UploadQueue(42, storage); queues.push(result); return result }
 function file(name = 'artifact.bin', size = 10) { return new File([Uint8Array.from({ length: size }, (_, index) => index)], name, { type: 'application/octet-stream', lastModified: 1234 }) }
@@ -120,7 +120,7 @@ describe('UploadQueue', () => {
     const q=queue(window.localStorage);
     const id=q.enqueueReplacement(ssdFile('different-name.bin',3),{fileId:7,name:'original.bin',generation:null,parentId:2});
     await vi.waitFor(()=>expect(state(q,id).state).toBe('completed'));
-    const admission=server.calls.find(call=>call.url==='/uploads/version-session')!.data;
+    const admission=server.calls.find(call=>call.url==='/uploads/session/version-admit/complete')!.data;
     expect(admission).toMatchObject({filename:'original.bin',replacementFileId:7,replacementGeneration:null,parentId:2,requestKey:expect.stringMatching(/^\d{13}\./),expectedSha256:expect.stringMatching(/^[a-f0-9]{64}$/)});
     expect(state(q,id)).toMatchObject({name:'original.bin',replacement:true});
     expect(server.creates()).toBe(1);
@@ -146,7 +146,7 @@ describe('UploadQueue', () => {
     const laterRefusal=deferred();
     request.mockImplementation(async cfg=>{
       if(cfg.url==='/uploads/limits')return {effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}
-      if(cfg.url==='/uploads/version-session'){
+      if(cfg.url==='/uploads/session/version-admit/complete'){
         expect(cfg.timeout).toBe(900_000)
         const stored=JSON.parse(window.localStorage.getItem('homecloud.uploads.v1.owner.42')!)
         expect(stored[0]).toMatchObject({creationUncertain:true,admissionPayload:cfg.data})

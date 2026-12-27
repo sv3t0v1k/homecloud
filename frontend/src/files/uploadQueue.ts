@@ -985,7 +985,7 @@ export class UploadQueue {
         job.creationUncertain = true
         if(replacementPayload)this.checkpointReplacementAdmission(job,previousUncertainty)
         try {
-          return await this.request<Session>({ method: 'POST', url: replacementPayload?'/uploads/version-session':'/uploads/session',
+          return await this.request<Session>({ method: 'POST', url: replacementPayload?'/uploads/session/version-admit/complete':'/uploads/session',
             ...(job.createKey ? { headers: { 'Idempotency-Key': job.createKey } } : {}),
             data: replacementPayload??{ filename:file.name, totalSize: file.size, chunkSize,
               ...(job.ownerKey ? { requestKey: job.ownerKey } : {}),
