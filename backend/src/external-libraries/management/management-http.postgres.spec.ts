@@ -25,7 +25,10 @@ import {
   readFixtureJson,
   fixtureReply,
 } from "./management-tls.fixture";
-import type { AuthorityReceipt } from "./management-admission";
+import {
+  ManagementAdmission,
+  type AuthorityReceipt,
+} from "./management-admission";
 
 const url = process.env.HOMECLOUD_TEST_DATABASE_URL;
 const pg = url ? describe : describe.skip;
@@ -65,6 +68,7 @@ pg(
       mode: "lost" | "unknown" | "normal" = "normal",
       executeHits = 0,
       inspectHits = 0,
+      sealHits = 0,
       bindHits = 0;
     let records = new Map<string, AuthorityReceipt>();
     let snapshot: LibrarySnapshot = { sourceIdentity: identity, entries: [] };
@@ -174,6 +178,11 @@ pg(
             const body = await readFixtureJson(req),
               op = body.operationId as string;
             if (mode === "unknown") {
+              records.set(op, {
+                operationId: op,
+                state: "pending",
+                identity: null,
+              });
               res.destroy();
               return;
             }
@@ -211,6 +220,19 @@ pg(
               res.destroy();
               return;
             }
+            fixtureReply(res, receipt);
+            return;
+          }
+          if (req.url === "/v1/seal") {
+            sealHits++;
+            const body = await readFixtureJson(req),
+              op = body.operationId as string;
+            const receipt = records.get(op) ?? {
+              operationId: op,
+              state: "rejected",
+              identity: null,
+            };
+            records.set(op, receipt);
             fixtureReply(res, receipt);
             return;
           }
@@ -263,6 +285,7 @@ pg(
       mode = "normal";
       executeHits = 0;
       inspectHits = 0;
+      sealHits = 0;
       bindHits = 0;
       records = new Map();
       snapshot = { sourceIdentity: identity, entries: [] };
@@ -270,7 +293,7 @@ pg(
         "TRUNCATE external_library_management_operations,external_libraries CASCADE",
       );
       await db.query(
-        'UPDATE users SET "sessionVersion"=1,"legacyAccessRevoked"=false',
+        `UPDATE users SET "sessionVersion"=1,"legacyAccessRevoked"=false,"isActive"=true,role=CASE WHEN id=1 THEN 'ADMIN' ELSE 'USER' END`,
       );
       await db.query(
         "INSERT INTO external_libraries(id,name,source_identity) VALUES($1,'Archive',$2)",
@@ -483,6 +506,57 @@ pg(
         (await auth("get", path + "/entries?parent=" + root).expect(200)).body
           .entries[0].name,
       ).toBe("Late");
+    });
+    it("seals a crash before dispatch and allows fresh admin-only recovery after owner revoke", async () => {
+      const current = await enable(),
+        op = {
+          operationId: randomUUID(),
+          operation: "mkdir" as const,
+          expectedGeneration: current.generation,
+          destinationFolderId: root,
+          name: "Never dispatched",
+        };
+      const admission = new ManagementAdmission(db);
+      const pre = await admission.preflight(actor(), id, op);
+      await admission.reserve(actor(), id, op, {
+        libraryId: id,
+        sourceIdentity: identity,
+        generation: pre.generation,
+        revision: pre.revision,
+        exclusive: true,
+        verifiedAt: Date.now(),
+        nativeIdentity: () => rootNative,
+      });
+      const route = base + "admin/" + id + "/management/recover";
+      expect(
+        (await auth("get", base + "admin").expect(200)).body.libraries[0],
+      ).toMatchObject({
+        managementPending: true,
+        managementOperationId: op.operationId,
+      });
+      await auth("post", route, 2)
+        .send({ operationId: op.operationId })
+        .expect(404);
+      expect(sealHits).toBe(0);
+      await db.query(
+        `UPDATE users SET "isActive"=false WHERE id=1;UPDATE users SET role='ADMIN' WHERE id=2`,
+      );
+      await auth("get", path + "/manage/" + op.operationId).expect(404);
+      expect(sealHits).toBe(0);
+      expect(
+        (
+          await auth("post", route, 2)
+            .send({ operationId: op.operationId })
+            .expect(200)
+        ).body,
+      ).toEqual({ operationId: op.operationId, state: "rejected" });
+      expect(sealHits).toBe(1);
+      expect(executeHits).toBe(0);
+      expect(snapshot.entries).toEqual([]);
+      expect(
+        (await auth("get", base + "admin", 2).expect(200)).body.libraries[0]
+          .managementPending,
+      ).toBe(false);
     });
   },
 );

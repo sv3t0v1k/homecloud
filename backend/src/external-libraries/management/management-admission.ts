@@ -692,9 +692,40 @@ export class ManagementAdmission {
       return {
         operationId,
         state: op.phase,
+        request: op.request,
         sourceIdentity: op.source_identity,
         generation: row.generation!,
         revision: row.revision,
+      };
+    });
+  }
+  async adminRecoveryOperation(
+    actor: UserInfo,
+    id: string,
+    operationId: string,
+    requirePending = true,
+  ) {
+    if (!externalLibraryId.test(id) || !uuid.test(operationId)) denied();
+    return this.db.transaction(async (m) => {
+      await assertNfsActor(m, actor, true);
+      const row = await lockLibrary(m, id),
+        op = await journal(m, operationId);
+      if (
+        !op ||
+        op.library_id !== id ||
+        op.source_identity !== row.source_identity ||
+        (requirePending && row.management_pending !== operationId) ||
+        (!requirePending &&
+          row.management_pending !== operationId &&
+          op.phase !== "reconciled" &&
+          op.phase !== "rejected")
+      )
+        denied();
+      return {
+        operationId,
+        state: op.phase,
+        request: op.request,
+        sourceIdentity: op.source_identity,
       };
     });
   }
@@ -816,49 +847,84 @@ export class ManagementAdmission {
       denied();
     return current;
   }
-  private async trashRecords(m: EntityManager, row: Library, actor: UserInfo) {
+  private async trashRecords(
+    m: EntityManager,
+    row: Library,
+    actor: UserInfo,
+    offset: number,
+  ) {
     if (!row.enabled || !row.management_enabled || row.management_pending)
       denied();
     const acl = await readLibraryAccess(m, row.id);
     if (!acl) denied();
     const nodes = await catalogue(m, row);
-    const records = await m.query<(Journal & { completed_at: Date })[]>(
-      `SELECT t.* FROM external_library_management_operations t WHERE t.library_id=$1 AND t.operation='trash' AND t.phase='reconciled'
-       AND NOT EXISTS(SELECT 1 FROM external_library_management_operations r WHERE r.library_id=t.library_id AND r.operation='restore' AND r.phase='reconciled' AND r.request->>'trashId'=t.operation_id::text)
-       ORDER BY t.completed_at DESC,t.operation_id LIMIT 100`,
-      [row.id],
+    const user = String(actor.userId);
+    // Apply the current ACL and catalogue identity before paging. Do not expose
+    // offsets/counts based on inaccessible journal records.
+    const parents = [...nodes.values()].filter(
+      (parent) =>
+        parent.kind === "folder" &&
+        acl.canManage(parent.key, user) &&
+        parent.path.every((_, i) =>
+          acl.canRead(libraryPathKey(parent.path.slice(0, i)), user),
+        ),
     );
-    return records.flatMap((op) => {
-      const path = op.request.source;
-      if (!path?.length || !safePath(path)) return [];
-      const parent = nodes.get(libraryPathKey(path.slice(0, -1)));
-      if (
-        !parent ||
-        parent.kind !== "folder" ||
-        parent.identity !== op.source_parent_catalogue_identity ||
-        !acl.canManage(parent.key, String(actor.userId)) ||
-        !parent.path.every((_, i) =>
-          acl.canRead(
-            libraryPathKey(parent.path.slice(0, i)),
-            String(actor.userId),
-          ),
+    const records = await m.query<(Journal & { completed_at: Date })[]>(
+      `SELECT t.* FROM external_library_management_operations t
+       JOIN jsonb_to_recordset($2::jsonb) AS p(path jsonb,identity text)
+         ON p.path=(t.request->'source') - (-1) AND p.identity=t.source_parent_catalogue_identity
+       WHERE t.library_id=$1 AND t.operation='trash' AND t.phase='reconciled'
+         AND t.source_identity=$4 AND jsonb_typeof(t.request->'source')='array'
+         AND NOT EXISTS(SELECT 1 FROM external_library_management_operations r WHERE r.library_id=t.library_id AND r.operation='restore' AND r.phase='reconciled' AND r.request->>'trashId'=t.operation_id::text)
+       ORDER BY t.completed_at DESC,t.operation_id LIMIT 101 OFFSET $3`,
+      [
+        row.id,
+        JSON.stringify(
+          parents.map((parent) => ({
+            path: parent.path,
+            identity: parent.identity,
+          })),
+        ),
+        offset,
+        row.source_identity,
+      ],
+    );
+    const nextOffset = records.length > 100 ? offset + 100 : null;
+    return {
+      nextOffset,
+      records: records.slice(0, 100).flatMap((op) => {
+        const path = op.request.source;
+        if (!path?.length || !safePath(path)) return [];
+        const parent = nodes.get(libraryPathKey(path.slice(0, -1)));
+        if (
+          !parent ||
+          parent.kind !== "folder" ||
+          parent.identity !== op.source_parent_catalogue_identity ||
+          !acl.canManage(parent.key, user) ||
+          !parent.path.every((_, i) =>
+            acl.canRead(libraryPathKey(parent.path.slice(0, i)), user),
+          )
         )
-      )
-        return [];
-      return [{ op, parent, path }];
-    });
+          return [];
+        return [{ op, parent, path }];
+      }),
+    };
   }
   async trashCandidates(
     actor: UserInfo,
     id: string,
+    offset = 0,
   ): Promise<ManagementBindingContext> {
     if (!externalLibraryId.test(id)) denied();
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 2147483500)
+      throw new BadRequestException("Invalid offset");
     return this.db.transaction(async (m) => {
       await assertNfsActor(m, actor);
       const row = await lockLibrary(m, id);
+      const page = await this.trashRecords(m, row, actor, offset);
       return this.context(
         row,
-        (await this.trashRecords(m, row, actor)).map((r) => r.parent),
+        page.records.map((r) => r.parent),
       );
     });
   }
@@ -866,14 +932,19 @@ export class ManagementAdmission {
     actor: UserInfo,
     id: string,
     capability?: VerifiedManagementCapability,
+    offset = 0,
   ) {
     if (!externalLibraryId.test(id)) denied();
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 2147483500)
+      throw new BadRequestException("Invalid offset");
     return this.db.transaction(async (m) => {
       await assertNfsActor(m, actor);
       const row = await lockLibrary(m, id),
         cap = verifyCapability(row, capability);
-      return (await this.trashRecords(m, row, actor)).flatMap(
-        ({ op, parent, path }) =>
+      const page = await this.trashRecords(m, row, actor, offset);
+      return {
+        nextOffset: page.nextOffset,
+        entries: page.records.flatMap(({ op, parent, path }) =>
           cap.nativeIdentity(parent.path, parent.identity, "folder") ===
           op.request.expectedSourceParent
             ? [
@@ -887,7 +958,8 @@ export class ManagementAdmission {
                 },
               ]
             : [],
-      );
+        ),
+      };
     });
   }
 

@@ -262,6 +262,7 @@ export class ExternalLibrariesService {
       fingerprint: client.fingerprint,
       execute: client.execute.bind(client),
       inspect: client.inspect.bind(client),
+      seal: client.seal.bind(client),
       bind: async (context: Parameters<typeof client.bind>[0]) => {
         const proof = await client.bind(context);
         const root = proof.nativeIdentity([], identity, "folder");
@@ -284,8 +285,11 @@ export class ExternalLibrariesService {
   managementStatus(actor: UserInfo, id: string, operationId: string) {
     return this.management.status(actor, id, operationId);
   }
-  managementTrash(actor: UserInfo, id: string) {
-    return this.management.trash(actor, id);
+  adminRecoverManagement(actor: UserInfo, id: string, input: unknown) {
+    return this.management.adminRecover(actor, id, input);
+  }
+  managementTrash(actor: UserInfo, id: string, offset = 0) {
+    return this.management.trash(actor, id, offset);
   }
   configureManagement(actor: UserInfo, id: string, input: unknown) {
     return this.management.configure(actor, id, input);
@@ -1117,6 +1121,9 @@ export class ExternalLibrariesService {
             management_pending == null,
           generation,
           managementPending: management_pending != null,
+          ...(management_pending
+            ? { managementOperationId: management_pending }
+            : {}),
           available:
             sources.find((source) =>
               this.allSources.some(

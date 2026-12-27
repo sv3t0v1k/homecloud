@@ -12,7 +12,7 @@ import type { ManagementAuthorityClient } from "./management-client";
 
 type Client = Pick<
   ManagementAuthorityClient,
-  "fingerprint" | "bind" | "execute" | "inspect"
+  "fingerprint" | "bind" | "execute" | "inspect" | "seal"
 >;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const revision = /^(?:0|[1-9][0-9]{0,18})$/;
@@ -23,7 +23,7 @@ const unavailable = () =>
   });
 
 /** No new mutation may be dispatched except once, immediately after a new
- * durable DB reservation. Repeated request or status uses inspect only. */
+ * durable DB reservation. Repeated request or status uses native seal only: never dispatch mutation. */
 export class ManagementCoordinator {
   private readonly working = new Set<string>();
   constructor(
@@ -94,21 +94,60 @@ export class ManagementCoordinator {
   }
   async status(actor: UserInfo, id: string, operationId: string) {
     const current = await this.admission.ownerOperation(actor, id, operationId);
+    await this.recover(id, current);
+    return this.admission.status(actor, id, operationId);
+  }
+  async adminRecover(actor: UserInfo, id: string, input: unknown) {
+    if (
+      !input ||
+      typeof input !== "object" ||
+      Array.isArray(input) ||
+      Object.keys(input).length !== 1 ||
+      !Object.prototype.hasOwnProperty.call(input, "operationId") ||
+      typeof (input as { operationId?: unknown }).operationId !== "string" ||
+      !uuid.test((input as { operationId: string }).operationId)
+    )
+      throw new BadRequestException();
+    const operationId = (input as { operationId: string }).operationId;
+    const current = await this.admission.adminRecoveryOperation(
+      actor,
+      id,
+      operationId,
+    );
+    await this.recover(id, current);
+    const latest = await this.admission.adminRecoveryOperation(
+      actor,
+      id,
+      operationId,
+      false,
+    );
+    return { operationId, state: latest.state };
+  }
+  private async recover(
+    id: string,
+    current:
+      | Awaited<ReturnType<ManagementAdmission["ownerOperation"]>>
+      | Awaited<ReturnType<ManagementAdmission["adminRecoveryOperation"]>>,
+  ) {
+    const { operationId } = current;
     if (
       current.state === "reconciled" ||
       current.state === "rejected" ||
       this.working.has(operationId)
     )
-      return { operationId, state: current.state };
+      return;
     const client = this.find(current.sourceIdentity);
-    if (!client) return { operationId, state: current.state };
+    if (!client) return;
     this.working.add(operationId);
     try {
       let receipt: AuthorityReceipt;
       try {
-        receipt = await client.inspect(operationId);
+        // Seal is an atomic no-mutation tombstone exactly correlated to the
+        // durable authenticated request. A delayed original execute cannot
+        // create a new record after the authority has sealed the UUID.
+        receipt = await client.seal(current.request);
       } catch {
-        return this.admission.status(actor, id, operationId);
+        return;
       }
       await this.settle(
         id,
@@ -120,7 +159,6 @@ export class ManagementCoordinator {
     } finally {
       this.working.delete(operationId);
     }
-    return this.admission.status(actor, id, operationId);
   }
   private async settle(
     id: string,
@@ -156,15 +194,15 @@ export class ManagementCoordinator {
       // reconcile; neither blindly replay nor hide the original journal.
     }
   }
-  async trash(actor: UserInfo, id: string) {
-    const context = await this.admission.trashCandidates(actor, id),
+  async trash(actor: UserInfo, id: string, offset = 0) {
+    const context = await this.admission.trashCandidates(actor, id, offset),
       client = this.client(context.sourceIdentity);
     await this.verifyReader(context.sourceIdentity);
     const proof = await client.bind(context);
     if (!this.same(context.sourceIdentity, client)) throw unavailable();
-    const entries = await this.admission.listTrash(actor, id, proof);
+    const page = await this.admission.listTrash(actor, id, proof, offset);
     return {
-      entries,
+      ...page,
       generation: context.generation,
       revision: context.revision,
     };

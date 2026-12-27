@@ -30,7 +30,11 @@ import { once } from "node:events";
 import { NFS_READ_LIMIT } from "./nfs/nfs-worker-core";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { JwtGuard } from "../auth/guards/jwt.guard";
-import { captureLibraryOffice, officePreviews, recheckLibraryOffice } from "../previews/office-preview";
+import {
+  captureLibraryOffice,
+  officePreviews,
+  recheckLibraryOffice,
+} from "../previews/office-preview";
 import {
   ExternalLibraryGuestService,
   externalGuestToken,
@@ -98,29 +102,71 @@ export class ExternalLibrariesController {
 
   @Put("admin/:id/management")
   @Header("Cache-Control", "private, no-store")
-  configureManagement(@Req() req:AccountRequest,@Param("id") id:string,@Body() input:unknown) {
-    return this.libraries.configureManagement(req.user,id,input);
+  configureManagement(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.configureManagement(req.user, id, input);
   }
   @Put("admin/:id/folders/:folder/management")
   @Header("Cache-Control", "private, no-store")
-  managementPolicy(@Req() req:AccountRequest,@Param("id") id:string,@Param("folder") folder:string,@Body() input:unknown) {
-    return this.libraries.setManagementPolicy(req.user,id,folder,input);
+  managementPolicy(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.setManagementPolicy(req.user, id, folder, input);
+  }
+  @Post("admin/:id/management/recover")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  managementRecover(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.adminRecoverManagement(req.user, id, input);
   }
   @Post(":id/manage")
   @HttpCode(200)
   @Header("Cache-Control", "private, no-store")
-  manage(@Req() req:AccountRequest,@Param("id") id:string,@Body() input:unknown) {
-    return this.libraries.manage(req.user,id,input);
+  manage(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.manage(req.user, id, input);
   }
   @Get(":id/manage/:operationId")
   @Header("Cache-Control", "private, no-store")
-  managementStatus(@Req() req:AccountRequest,@Param("id") id:string,@Param("operationId") operationId:string) {
-    return this.libraries.managementStatus(req.user,id,operationId);
+  managementStatus(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("operationId") operationId: string,
+  ) {
+    return this.libraries.managementStatus(req.user, id, operationId);
   }
   @Get(":id/trash")
   @Header("Cache-Control", "private, no-store")
-  managementTrash(@Req() req:AccountRequest,@Param("id") id:string) {
-    return this.libraries.managementTrash(req.user,id);
+  managementTrash(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Query("offset") raw: unknown,
+  ) {
+    if (
+      raw !== undefined &&
+      (typeof raw !== "string" ||
+        !/^(0|[1-9][0-9]{0,9})$/.test(raw) ||
+        Number(raw) > 2147483500)
+    )
+      throw new BadRequestException("Invalid offset");
+    return this.libraries.managementTrash(
+      req.user,
+      id,
+      raw === undefined ? 0 : Number(raw),
+    );
   }
 
   @Post("admin/:id/scan")
@@ -250,25 +296,56 @@ export class ExternalLibraryDownloadsController {
   @Header("Cache-Control", "private, no-store")
   @Header("Vary", "Authorization")
   @Header("X-Content-Type-Options", "nosniff")
-  async office(@Req() req: AccountRequest, @Res() res: Response, @Param("id") id: string,
-    @Param("file") file: string, @Query("favoriteVersion") version?: unknown) {
-    if (!req.user.authFamilyId) throw new UnauthorizedException("Office preview requires an active login");
-    if (version !== undefined && (typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version)))
+  async office(
+    @Req() req: AccountRequest,
+    @Res() res: Response,
+    @Param("id") id: string,
+    @Param("file") file: string,
+    @Query("favoriteVersion") version?: unknown,
+  ) {
+    if (!req.user.authFamilyId)
+      throw new UnauthorizedException(
+        "Office preview requires an active login",
+      );
+    if (
+      version !== undefined &&
+      (typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version))
+    )
       throw new BadRequestException("Invalid favorite version");
     const favoriteVersion = typeof version === "string" ? version : undefined;
     const controller = new AbortController();
     const close = () => controller.abort();
     res.once("close", close);
     if (res.destroyed) close();
-    const open = () => this.libraries.openDownload(req.user, id, file, favoriteVersion);
-    const scope = ["library", req.user.userId, id, file, favoriteVersion ?? null];
+    const open = () =>
+      this.libraries.openDownload(req.user, id, file, favoriteVersion);
+    const scope = [
+      "library",
+      req.user.userId,
+      id,
+      file,
+      favoriteVersion ?? null,
+    ];
     try {
-      const pdf = await officePreviews.get(signal => captureLibraryOffice(open, scope, signal),
-        (source, signal) => recheckLibraryOffice(source, open, scope, signal), controller.signal);
-      if (!controller.signal.aborted && !res.destroyed) res.set({ "Content-Type": "application/pdf", "Content-Length": String(pdf.length),
-        "Content-Security-Policy": "sandbox; default-src 'none'", "Content-Disposition": "inline" }).send(pdf);
-    } catch (error) { if (!controller.signal.aborted) throw error; }
-    finally { res.off("close", close); }
+      const pdf = await officePreviews.get(
+        (signal) => captureLibraryOffice(open, scope, signal),
+        (source, signal) => recheckLibraryOffice(source, open, scope, signal),
+        controller.signal,
+      );
+      if (!controller.signal.aborted && !res.destroyed)
+        res
+          .set({
+            "Content-Type": "application/pdf",
+            "Content-Length": String(pdf.length),
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "Content-Disposition": "inline",
+          })
+          .send(pdf);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      res.off("close", close);
+    }
   }
 
   @Post(":id/:file/prepare")

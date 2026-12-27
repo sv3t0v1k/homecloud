@@ -567,6 +567,13 @@ export class ManagementAuthorityClient {
       input.operationId,
     );
   }
+  async seal(input: AuthorityRequest): Promise<AuthorityReceipt> {
+    if (!uuid.test(input.operationId)) throw unavailable();
+    return this.receipt(
+      await this.wire("/v1/seal", input, AbortSignal.timeout(8_000)),
+      input.operationId,
+    );
+  }
   async inspect(operationId: string): Promise<AuthorityReceipt> {
     if (!uuid.test(operationId)) throw unavailable();
     return this.receipt(

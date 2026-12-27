@@ -232,10 +232,17 @@ describe("real TLS1.3 transport to a disposable loopback peer", () => {
       state: "done",
       identity: nativeIdentity,
     });
+    expect(await client.seal(command)).toEqual({
+      operationId,
+      state: "done",
+      identity: nativeIdentity,
+    });
+    expect(calls.at(-1)?.body).toEqual(command);
     await expect(client.inspect("../../anything")).rejects.toThrow();
     expect(calls.map((x) => x.path)).toEqual([
       "/v1/execute",
       "/v1/operations/" + operationId,
+      "/v1/seal",
     ]);
   });
 });

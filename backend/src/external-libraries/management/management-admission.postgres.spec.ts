@@ -382,9 +382,10 @@ pg("actual PostgreSQL management admission/fence", () => {
         (x) => x.path,
       ),
     ).toEqual([[]]);
-    expect(await admission.listTrash(actor, id, c)).toEqual([
-      expect.objectContaining({ trashId, name: "a", path: ["a"] }),
-    ]);
+    expect(await admission.listTrash(actor, id, c)).toEqual({
+      nextOffset: null,
+      entries: [expect.objectContaining({ trashId, name: "a", path: ["a"] })],
+    });
     const restoreId = randomUUID();
     const input = {
       operationId: restoreId,
@@ -422,5 +423,42 @@ pg("actual PostgreSQL management admission/fence", () => {
         c,
       ),
     ).rejects.toThrow();
+  });
+  it("pages only authorized journal rows, including older entries behind 101+ inaccessible records", async () => {
+    await configure();
+    const c = await cap();
+    const b = libraryPathKey(["b"]);
+    await admission.setManagePolicy(
+      actor,
+      id,
+      b,
+      {
+        expectedIdentity: "b",
+        expectedRevision: c.revision,
+        expectedGeneration: c.generation,
+        manageUsers: [],
+      },
+      c,
+    );
+    const current = await cap();
+    await db.query(
+      `INSERT INTO external_library_management_operations(operation_id,library_id,source_identity,owner_id,generation,revision,operation,request,client_input,source_parent_catalogue_identity,phase,result_identity,receipt,completed_at)
+      SELECT gen_random_uuid(),$1,$2,1,$3,$4,'trash',jsonb_build_object('source',jsonb_build_array('visible-'||i),'expectedSourceParent',$5::text),'{}',$2,'reconciled',$5,'{}',now()-i*interval '1 second' FROM generate_series(1,105)i`,
+      [id, identity, current.generation, current.revision, nativeOf(identity)],
+    );
+    await db.query(
+      `INSERT INTO external_library_management_operations(operation_id,library_id,source_identity,owner_id,generation,revision,operation,request,client_input,source_parent_catalogue_identity,phase,result_identity,receipt,completed_at)
+      SELECT gen_random_uuid(),$1,$2,1,$3,$4,'trash',jsonb_build_object('source',jsonb_build_array('b','hidden-'||i),'expectedSourceParent',$5::text),'{}','b','reconciled',$5,'{}',now()+i*interval '1 second' FROM generate_series(1,120)i`,
+      [id, identity, current.generation, current.revision, nativeOf("b")],
+    );
+    const first = await admission.listTrash(actor, id, current, 0),
+      second = await admission.listTrash(actor, id, current, 100);
+    expect(first.entries).toHaveLength(100);
+    expect(first.nextOffset).toBe(100);
+    expect(second.entries).toHaveLength(5);
+    expect(second.nextOffset).toBeNull();
+    expect([...first.entries, ...second.entries].map((e) => e.name)).toEqual(
+      Array.from({ length: 105 }, (_, i) => `visible-${i + 1}`),
+    );
   });
 });
