@@ -56,7 +56,7 @@ Quick Look, Office DOCX/XLSX/PPTX только для чтения, PWA без �
 
 История версий, умный поиск, недавние файлы и история действий, анализатор
 хранилища и ускорение обновлений. Кандидат пока не опубликован.
-[Описание изменений](CHANGELOG.md).
+[Описание изменений](CHANGELOG.md) · [история версий и безопасная замена](docs/runbooks/file-versions.md).
 
 [Компактные инструменты на телефоне](docs/screenshots/111-mobile-toolbar.png) ·
 [Корзина](docs/screenshots/111-mobile-trash.png) ·
