@@ -319,9 +319,26 @@ postgres("File version persistence boundaries", () => {
     const version=await history("1/old",5,oldSha,5);await db.query(`UPDATE users SET "storageUsed"=17 WHERE id=1`);
     const storage={resolveFilePath:(value:{storagePath?:string|null})=>value.storagePath!,openReadOnlyFileSecure:(value:string)=>fs.openSync(value,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)} as unknown as StorageService;
     const service=new FileVersionsService(db,storage,new FileVersionCleanupService(db,storage));
-    await expect(service.list(2,1)).rejects.toMatchObject({status:404});
-    const listed=await service.list(1,1);expect(listed.versions[0]).toMatchObject({id:version,verified:true,size:5});expect(JSON.stringify(listed)).not.toContain(root);expect(JSON.stringify(listed)).not.toContain(oldSha);
-    const request={requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:listed.generation,versionId:version};
+    const [owner]=await db.query(`SELECT email,"sessionVersion" FROM users WHERE id=1`);
+    const [foreign]=await db.query(`INSERT INTO users(id,email,password,"storageQuota","storageUsed") VALUES(2,'foreign-service@example.test','hash',1000,0) RETURNING email,"sessionVersion"`);
+    const actor={userId:1,...owner};
+    await expect(service.list({userId:2,...foreign},1)).rejects.toMatchObject({status:404});
+    const listed=await service.list(actor,1);expect(listed.versions[0]).toMatchObject({id:version,verified:true,size:5});expect(JSON.stringify(listed)).not.toContain(root);expect(JSON.stringify(listed)).not.toContain(oldSha);
+    // Real byte proof still must not authorize a revoked auth family. Pause at
+    // the proof boundary, revoke it, then let the transaction attempt restore.
+    const family=randomUUID();
+    await db.query(`INSERT INTO refresh_tokens(token_hash,user_id,"authFamilyId",expires_at,revoked) VALUES($1,1,$2,now()+interval '1 hour',false)`,[randomUUID(),family]);
+    const internals=service as unknown as {proof:(placement:import('./file-version-proof').VersionObjectPlacement,expected?:string)=>Promise<import('./file-version-proof').VersionProofLease>};
+    const proof=internals.proof.bind(internals);
+    const spy=jest.spyOn(internals,'proof').mockImplementation(async (placement,expected)=>{
+      const lease=await proof(placement,expected);
+      await db.query(`UPDATE refresh_tokens SET revoked=true WHERE "authFamilyId"=$1`,[family]);
+      return lease;
+    });
+    const request={requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:listed.generation,versionId:version,actor};
+    try{await expect(service.restore({...request,actor:{...actor,authFamilyId:family}})).rejects.toMatchObject({status:401});}
+    finally{spy.mockRestore();}
+    expect(await db.query(`SELECT count(*)::int AS count FROM file_version_operations`)).toEqual([{count:0}]);
     const restored=await service.restore(request);expect(restored.generation).not.toBe(listed.generation);
     expect(await service.restore(request)).toEqual(restored);
     expect(fs.readFileSync(path.join(root,"1/current"))).toEqual(currentBytes);
