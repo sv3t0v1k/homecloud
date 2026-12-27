@@ -98,6 +98,16 @@ type Node = {
   key: string;
   nativeIdentity?: string;
 };
+export type Capture = {
+  operation_id: string;
+  library_id: string;
+  owner_id: number;
+  source_identity: string;
+  client_input: ManagementInput;
+  request: AuthorityRequest;
+  authority_fingerprint: string;
+  phase: "active" | "cancelled" | "finished";
+};
 type Journal = {
   operation_id: string;
   library_id: string;
@@ -206,7 +216,6 @@ function parse(input: unknown): ManagementInput {
       (typeof o.contentBytes !== "number" ||
         !Number.isSafeInteger(o.contentBytes) ||
         o.contentBytes < 0 ||
-        o.contentBytes > 1024 ** 3 ||
         typeof o.contentSha256 !== "string" ||
         !key.test(o.contentSha256))) ||
     fields[op as Operation].some((k) => o[k] === undefined || o[k] === null)
@@ -627,11 +636,134 @@ export class ManagementAdmission {
       return this.context(row, nodes);
     });
   }
+  async captureForActor(actor: UserInfo, id: string, operationId: string) {
+    if (!externalLibraryId.test(id) || !uuid.test(operationId)) denied();
+    return this.db.transaction(async (m) => {
+      await assertNfsActor(m, actor);
+      const row = await lockLibrary(m, id);
+      await lockOperation(m, operationId);
+      const [capture] = await m.query<Capture[]>(
+        "SELECT * FROM external_library_replacement_captures WHERE operation_id=$1 AND library_id=$2 AND owner_id=$3",
+        [operationId, id, actor.userId],
+      );
+      if (!capture || capture.source_identity !== row.source_identity) denied();
+      return {
+        capture,
+        generation: row.generation,
+        enabled: row.enabled && row.management_enabled,
+        operation: await journal(m, operationId),
+      };
+    });
+  }
+  async openCapture(
+    actor: UserInfo,
+    id: string,
+    input: unknown,
+    capability: VerifiedManagementCapability,
+    fingerprint: string,
+  ) {
+    if (!externalLibraryId.test(id) || !key.test(fingerprint)) denied();
+    const data = parse(input);
+    if (data.operation !== "replace") denied();
+    return this.db.transaction(async (m) => {
+      await assertNfsActor(m, actor);
+      await requireSsdUpdateAdmission(m);
+      // Serialize owner capture admission across different libraries.
+      await m.query("SELECT pg_advisory_xact_lock(194721, $1::integer)", [
+        actor.userId,
+      ]);
+      const row = await lockLibrary(m, id);
+      await lockOperation(m, data.operationId);
+      const [prior] = await m.query<Capture[]>(
+        "SELECT * FROM external_library_replacement_captures WHERE operation_id=$1",
+        [data.operationId],
+      );
+      if (prior) {
+        if (
+          prior.library_id !== id ||
+          prior.owner_id !== actor.userId ||
+          prior.authority_fingerprint !== fingerprint ||
+          prior.source_identity !== row.source_identity ||
+          canonical(prior.client_input) !== canonical(data)
+        )
+          denied();
+        return prior;
+      }
+      if (
+        (await journal(m, data.operationId)) ||
+        (await refusal(m, data.operationId))
+      )
+        denied();
+      if (
+        !row.enabled ||
+        !row.management_enabled ||
+        row.generation !== data.expectedGeneration
+      )
+        changed();
+      const cap = verifyCapability(row, capability);
+      if (cap.replacementSupported !== true) denied();
+      const { src, parent, dest, destination } = await this.prepare(
+        m,
+        row,
+        actor,
+        data,
+      );
+      if (!src || !parent || !dest) denied();
+      const [counts] = await m.query<{ owner: number; source: number }[]>(
+        `SELECT count(*) FILTER(WHERE owner_id=$1)::int owner,count(*) FILTER(WHERE source_identity=$2)::int source FROM external_library_replacement_captures WHERE phase='active'`,
+        [actor.userId, row.source_identity],
+      );
+      if (!counts || counts.owner >= 2 || counts.source >= 8) busy();
+      const request: AuthorityRequest = {
+        operationId: data.operationId,
+        operation: "replace",
+        source: src.path,
+        destination,
+        expectedSource: nativeOf(cap, src),
+        expectedSourceParent: nativeOf(cap, parent),
+        expectedDestinationParent: nativeOf(cap, dest),
+        generation: row.generation!,
+        revision: row.revision,
+        trashId: null,
+        contentBytes: data.contentBytes!,
+        contentSha256: data.contentSha256!,
+      };
+      const [record] = await m.query<Capture[]>(
+        `INSERT INTO external_library_replacement_captures(operation_id,library_id,owner_id,source_identity,client_input,request,authority_fingerprint) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7) RETURNING *`,
+        [
+          data.operationId,
+          id,
+          actor.userId,
+          row.source_identity,
+          JSON.stringify(data),
+          JSON.stringify(request),
+          fingerprint,
+        ],
+      );
+      return record;
+    });
+  }
+  async touchCapture(
+    capture: Capture,
+    phase: "active" | "cancelled" | "finished" = "active",
+  ) {
+    await this.db.query(
+      "UPDATE external_library_replacement_captures SET phase=$2,updated_at=now() WHERE operation_id=$1 AND phase='active' AND authority_fingerprint=$3",
+      [capture.operation_id, phase, capture.authority_fingerprint],
+    );
+  }
+  async expiredCaptures(): Promise<Capture[]> {
+    return this.db.query(
+      "SELECT c.* FROM external_library_replacement_captures c WHERE c.phase='active' AND (c.updated_at<now()-interval '24 hours' OR EXISTS(SELECT 1 FROM external_library_management_operations o WHERE o.operation_id=c.operation_id AND o.phase IN ('reconciled','rejected'))) AND NOT EXISTS(SELECT 1 FROM external_library_management_operations o WHERE o.operation_id=c.operation_id AND o.phase IN ('reserved','ambiguous')) ORDER BY c.updated_at LIMIT 32",
+    );
+  }
+
   async reserve(
     actor: UserInfo,
     id: string,
     input: unknown,
     capability?: VerifiedManagementCapability,
+    capture?: Capture,
   ) {
     if (!externalLibraryId.test(id)) denied();
     const data = parse(input);
@@ -661,19 +793,27 @@ export class ManagementAdmission {
       if (row.management_pending) busy();
       if (row.generation !== data.expectedGeneration) changed();
       const cap = verifyCapability(row, capability);
-      if (data.operation === "replace") {
-        if (cap.replacementSupported !== true) denied();
-        const [budget] = await m.query<{ n: number; bytes: string }[]>(
-          `SELECT count(*)::int AS n,coalesce(sum((request->>'contentBytes')::bigint),0)::text AS bytes FROM external_library_management_operations WHERE library_id=$1 AND owner_id=$2 AND operation='replace' AND created_at>now()-interval '24 hours'`,
-          [id, actor.userId],
-        );
+      const [session] = await m.query<Capture[]>(
+        "SELECT * FROM external_library_replacement_captures WHERE operation_id=$1 FOR UPDATE",
+        [data.operationId],
+      );
+      if (capture) {
         if (
-          !budget ||
-          budget.n >= 100 ||
-          BigInt(budget.bytes) + BigInt(data.contentBytes!) > 10n * 1024n ** 3n
+          data.operation !== "replace" ||
+          cap.replacementSupported !== true ||
+          !session ||
+          session.phase !== "active" ||
+          session.library_id !== id ||
+          session.owner_id !== actor.userId ||
+          session.authority_fingerprint !== capture.authority_fingerprint ||
+          session.source_identity !== row.source_identity
         )
-          busy();
-      }
+          denied();
+      } else if (
+        session ||
+        (data.operation === "replace" && cap.replacementSupported !== true)
+      )
+        denied();
       const { src, parent, dest, oldTrash, subtree, destination } =
         await this.prepare(m, row, actor, data);
       if (
@@ -703,6 +843,20 @@ export class ManagementAdmission {
             }
           : {}),
       };
+      if (capture) {
+        if (data.operation !== "replace") denied();
+        // Compare every immutable native field. Generation/revision are
+        // refreshed because unrelated index/namespace changes are allowed.
+        const immutable = (value: AuthorityRequest) =>
+          Object.entries(value)
+            .filter(([field]) => field !== "generation" && field !== "revision")
+            .sort(([a], [b]) => a.localeCompare(b));
+        if (
+          JSON.stringify(immutable(capture.request)) !==
+          JSON.stringify(immutable(request))
+        )
+          changed();
+      }
       const recorded =
         oldTrash?.source_catalogue_snapshot ??
         subtree.map((n) => ({ ...n, nativeIdentity: nativeOf(cap, n) }));

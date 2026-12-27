@@ -78,6 +78,11 @@ pg(
       { body: Record<string, unknown>; size: number }
     >();
     let commitHits = 0;
+    let captures = new Map<
+      string,
+      { request: Record<string, unknown>; data: Buffer; state: string }
+    >();
+
     let snapshot: LibrarySnapshot = { sourceIdentity: identity, entries: [] };
     const base = "/external-libraries/",
       path = base + id;
@@ -145,11 +150,89 @@ pg(
               replacementAvailable
                 ? {
                     sourceIdentity: identity,
-                    replacement: "staged-atomic-exchange-v2",
+                    replacement: "resumable-atomic-exchange-v3",
                   }
                 : {},
               replacementAvailable ? 200 : 404,
             );
+            return;
+          }
+          if (
+            req.url?.startsWith("/v1/capture-") &&
+            req.url !== "/v1/capture-commit"
+          ) {
+            const action = req.url.slice("/v1/capture-".length);
+            let input: Record<string, unknown>, part: Buffer | undefined;
+            if (action === "chunk") {
+              const chunks: Buffer[] = [];
+              for await (const chunk of req) chunks.push(Buffer.from(chunk));
+              const frame = Buffer.concat(chunks),
+                n = frame.readUInt32BE();
+              input = JSON.parse(frame.subarray(4, n + 4).toString());
+              part = frame.subarray(4 + n);
+            } else input = await readFixtureJson(req);
+            const op = String(input.operationId);
+            let capture = captures.get(op);
+            if (action === "begin" && !capture) {
+              capture = {
+                request: input,
+                data: Buffer.alloc(0),
+                state: "receiving",
+              };
+              captures.set(op, capture);
+            }
+            if (
+              action === "chunk" &&
+              capture &&
+              part &&
+              capture.state === "receiving"
+            ) {
+              if (
+                input.offset === capture.data.length &&
+                input.sha256 === createHash("sha256").update(part).digest("hex")
+              )
+                capture.data = Buffer.concat([capture.data, part]);
+              else if (
+                input.offset !== capture.data.length - part.length ||
+                !capture.data.subarray(-part.length).equals(part)
+              ) {
+                fixtureReply(res, {
+                  operationId: op,
+                  state: "conflict",
+                  offset: capture.data.length,
+                  identity: null,
+                });
+                return;
+              }
+            }
+            if (action === "verify" && capture) {
+              if (
+                capture.data.length === capture.request.contentBytes &&
+                createHash("sha256").update(capture.data).digest("hex") ===
+                  capture.request.contentSha256
+              ) {
+                capture.state = "captured";
+                staged.set(op, {
+                  body: capture.request,
+                  size: capture.data.length,
+                });
+              } else capture.state = "cancelled";
+            }
+            if (action === "cancel") {
+              if (capture)
+                capture.state =
+                  records.get(op)?.state === "done" ? "finished" : "cancelled";
+              staged.delete(op);
+            }
+            fixtureReply(res, {
+              operationId: op,
+              state:
+                capture?.state ??
+                (action === "cancel" ? "cancelled" : "missing"),
+              offset: capture?.data.length ?? 0,
+              identity:
+                capture?.state === "captured" ? "native-v1:8:2:29:12345" : null,
+            });
             return;
           }
           if (req.url === "/v1/replace") {
@@ -198,7 +281,10 @@ pg(
             });
             return;
           }
-          if (req.url === "/v1/replace-commit") {
+          if (
+            req.url === "/v1/replace-commit" ||
+            req.url === "/v1/capture-commit"
+          ) {
             commitHits++;
             const input = await readFixtureJson(req),
               body = input.request as Record<string, unknown>,
@@ -400,6 +486,7 @@ pg(
       replacementHits = 0;
       commitHits = 0;
       staged = new Map();
+      captures = new Map();
       records = new Map();
       snapshot = { sourceIdentity: identity, entries: [] };
       await db.query(
@@ -580,6 +667,153 @@ pg(
       await upload(randomUUID()).expect(409);
       expect(replacementHits).toBe(1);
     });
+    it("resumes owner-bound chunks without a library fence and rejects unrelated actors", async () => {
+      const [row] = await db.query(
+        "SELECT generation,revision::text FROM external_libraries WHERE id=$1",
+        [id],
+      );
+      snapshot = {
+        sourceIdentity: identity,
+        entries: [
+          { path: ["target"], kind: "file", identity: "file", size: 3 },
+        ],
+      };
+      await new SqlLibrarySnapshotStore(db, {
+        id,
+        generation: row.generation,
+        revision: row.revision,
+      }).publish(id, snapshot);
+      const view = await enable();
+      replacementAvailable = true;
+      const operationId = randomUUID(),
+        data = Buffer.from("abcdef"),
+        sourceId = libraryPathKey(["target"]),
+        p = path + "/manage/captures",
+        session = p + "/" + operationId;
+      const input = {
+        operationId,
+        operation: "replace",
+        sourceId,
+        expectedGeneration: view.generation,
+        contentBytes: data.length,
+        contentSha256: createHash("sha256").update(data).digest("hex"),
+      };
+      await auth("post", p, 2).send(input).expect(404);
+      expect((await auth("post", p).send(input).expect(200)).body.state).toBe(
+        "receiving",
+      );
+      expect(
+        (
+          await db.query(
+            "SELECT management_pending FROM external_libraries WHERE id=$1",
+            [id],
+          )
+        )[0].management_pending,
+      ).toBeNull();
+      await auth("get", session, 2).expect(404);
+      const chunk = (offset: number, part: Buffer, user = 1) =>
+        auth("post", session + "/chunk", user)
+          .set("Content-Type", "application/octet-stream")
+          .set("X-Replacement-Offset", String(offset))
+          .set(
+            "X-Replacement-Sha256",
+            createHash("sha256").update(part).digest("hex"),
+          )
+          .send(part);
+      await chunk(0, Buffer.from("abc"), 2).expect(404);
+      expect((await chunk(0, Buffer.from("abc")).expect(200)).body.offset).toBe(
+        3,
+      );
+      expect((await auth("get", session).expect(200)).body.offset).toBe(3);
+      expect((await chunk(0, Buffer.from("abc")).expect(200)).body.offset).toBe(
+        3,
+      );
+      expect((await chunk(3, Buffer.from("def")).expect(200)).body.offset).toBe(
+        6,
+      );
+      expect(
+        (
+          await auth("post", session + "/verify")
+            .send({})
+            .expect(200)
+        ).body.state,
+      ).toBe("captured");
+      expect(snapshot.entries[0].identity).toBe("file");
+      mode = "lost";
+      expect(
+        (
+          await auth("post", session + "/finish")
+            .send({})
+            .expect(200)
+        ).body.state,
+      ).toBe("reconciled");
+      expect(commitHits).toBe(1);
+      expect((await auth("get", session).expect(200)).body.state).toBe(
+        "reconciled",
+      );
+      expect(commitHits).toBe(1);
+      expect(snapshot.entries[0].identity).toBe("replacement");
+      expect(
+        (
+          await db.query(
+            "SELECT phase FROM external_library_replacement_captures WHERE operation_id=$1",
+            [operationId],
+          )
+        )[0].phase,
+      ).toBe("finished");
+    });
+    it("revocation before the resumable commit leaves the original intact", async () => {
+      const [row] = await db.query(
+        "SELECT generation,revision::text FROM external_libraries WHERE id=$1",
+        [id],
+      );
+      snapshot = {
+        sourceIdentity: identity,
+        entries: [
+          { path: ["target"], kind: "file", identity: "file", size: 3 },
+        ],
+      };
+      await new SqlLibrarySnapshotStore(db, {
+        id,
+        generation: row.generation,
+        revision: row.revision,
+      }).publish(id, snapshot);
+      const view = await enable();
+      replacementAvailable = true;
+      const operationId = randomUUID(),
+        data = Buffer.from("abc"),
+        sourceId = libraryPathKey(["target"]),
+        p = path + "/manage/captures",
+        session = p + "/" + operationId;
+      await auth("post", p)
+        .send({
+          operationId,
+          operation: "replace",
+          sourceId,
+          expectedGeneration: view.generation,
+          contentBytes: data.length,
+          contentSha256: createHash("sha256").update(data).digest("hex"),
+        })
+        .expect(200);
+      await auth("post", session + "/chunk")
+        .set("Content-Type", "application/octet-stream")
+        .set("X-Replacement-Offset", "0")
+        .set(
+          "X-Replacement-Sha256",
+          createHash("sha256").update(data).digest("hex"),
+        )
+        .send(data)
+        .expect(200);
+      await auth("post", session + "/verify")
+        .send({})
+        .expect(200);
+      await db.query('UPDATE users SET "sessionVersion"=2 WHERE id=1');
+      await auth("post", session + "/finish")
+        .send({})
+        .expect(404);
+      expect(commitHits).toBe(0);
+      expect(snapshot.entries[0].identity).toBe("file");
+    });
     it.each(["revoke", "stage-lost"] as const)(
       "never commits unacknowledged or revoked staged bytes: %s",
       async (failure) => {
@@ -614,7 +848,9 @@ pg(
           )
           .send(data)
           .expect(failure === "revoke" ? 404 : 200);
-        expect(result.body.state).toBe(failure === "stage-lost" ? "rejected" : undefined);
+        expect(result.body.state).toBe(
+          failure === "stage-lost" ? "rejected" : undefined,
+        );
         expect(replacementHits).toBe(1);
         expect(commitHits).toBe(0);
         expect(staged.size).toBe(0);

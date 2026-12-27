@@ -43,6 +43,11 @@ FIELDS = frozenset(("operationId", "operation", "source", "destination",
     "generation", "revision", "trashId"))
 REPLACE_FIELDS = FIELDS | {"contentBytes", "contentSha256"}
 MAX_REPLACEMENT_BYTES = 1024**3
+MAX_RESUMABLE_BYTES = 2**53-1
+REPLACEMENT_CHUNK_BYTES = 8*1024**2
+REPLACEMENT_IDLE_SECONDS = 24*60*60
+MAX_ACTIVE_REPLACEMENTS = 8
+CAPTURE_METADATA_RESERVE = 64*1024**2
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 
 class Rejected(Exception):
@@ -148,7 +153,7 @@ def user_path(value):
         raise Rejected("path exceeds limit")
     return tuple(value)
 
-def validate(req):
+def validate(req, resumable=False):
     if not isinstance(req, dict) or set(req) != (REPLACE_FIELDS if req.get("operation") == "replace" else FIELDS):
         raise Rejected("invalid request")
     if not valid_uuid(req["operationId"]) or not valid_uuid(req["generation"]):
@@ -183,7 +188,7 @@ def validate(req):
             raise Rejected("unexpected destination")
     if kind == "replace":
         if (src != dst or req["expectedSourceParent"] != req["expectedDestinationParent"] or
-            type(req["contentBytes"]) is not int or not 0 <= req["contentBytes"] <= MAX_REPLACEMENT_BYTES or
+            type(req["contentBytes"]) is not int or not 0 <= req["contentBytes"] <= (MAX_RESUMABLE_BYTES if resumable else MAX_REPLACEMENT_BYTES) or
             not isinstance(req["contentSha256"],str) or not SHA.fullmatch(req["contentSha256"])):
             raise Rejected("invalid explicit replacement")
     elif src is not None and dst is not None and dst[:len(src)] == src:
@@ -202,6 +207,8 @@ class Authority:
         self.trash_id = pinned_trash_identity
         self._lock = threading.RLock()
         self._closed = False
+        self._active_capture = set()
+        self._allocation_lock = threading.Lock()
         with self._verified():
             pass
         jfd = root_fd(self.journal)
@@ -221,6 +228,10 @@ class Authority:
                 self.db.execute("CREATE TABLE IF NOT EXISTS operations("
                     "id TEXT PRIMARY KEY, request TEXT NOT NULL, state TEXT NOT NULL,"
                     "prepared TEXT, identity TEXT)")
+                self.db.execute("CREATE TABLE IF NOT EXISTS captures("
+                    "id TEXT PRIMARY KEY, request TEXT NOT NULL, state TEXT NOT NULL,"
+                    "prepared TEXT, offset INTEGER NOT NULL, last_sha TEXT,"
+                    "last_offset INTEGER, last_size INTEGER, updated INTEGER NOT NULL)")
                 self.db.execute("CREATE TABLE IF NOT EXISTS binding(root TEXT NOT NULL, trash TEXT NOT NULL)")
                 bind = self.db.execute("SELECT root,trash FROM binding").fetchall()
                 if not bind:
@@ -449,7 +460,7 @@ class Authority:
         """
         operation_id=req.get("operationId") if isinstance(req,dict) else None
         try:
-            validate(req)
+            validate(req,resumable=True)
             encoded=json.dumps(req,sort_keys=True,ensure_ascii=True,separators=(",",":"))
         except (Rejected,UnicodeError,TypeError):
             return self._response(operation_id,"ambiguous")
@@ -469,7 +480,7 @@ class Authority:
                 value.ctime.sec,value.ctime.nsec,value.mtime.sec,value.mtime.nsec]
 
     @classmethod
-    def _open_replacement_file(cls, parent, name, mount, expected):
+    def _open_replacement_file(cls, parent, name, mount, expected, writable=False):
         # Prove a regular isolated inode with O_PATH before opening for data;
         # never open a possibly substituted FIFO/device for read effects.
         reference=below(parent,(name,),os.O_PATH)
@@ -478,7 +489,7 @@ class Authority:
             cls._exclusive_object(info,mount)
             if not stat.S_ISREG(info.mode) or identity(info)!=expected:
                 raise Rejected("replacement file identity changed")
-            opened=os.open(f"/proc/self/fd/{reference}",os.O_RDONLY|os.O_NONBLOCK|os.O_CLOEXEC)
+            opened=os.open(f"/proc/self/fd/{reference}",(os.O_RDWR if writable else os.O_RDONLY)|os.O_NONBLOCK|os.O_CLOEXEC)
             try:
                 verified=statx(opened);cls._exclusive_object(verified,mount)
                 if identity(verified)!=expected or not stat.S_ISREG(verified.mode):
@@ -497,6 +508,234 @@ class Authority:
             C.c_char_p(os.fsencode(f"/proc/self/fd/{output}")),C.c_int(tp),
             C.c_char_p(os.fsencode(operation_id)),C.c_int(AT_SYMLINK_FOLLOW)))
 
+    @staticmethod
+    def _capture_response(operation_id,state,offset=0,value=None):
+        return dict(operationId=operation_id,state=state,offset=offset,identity=value)
+
+    def _capture(self, operation_id):
+        return self.db.execute("SELECT request,state,prepared,offset,last_sha,last_offset,last_size,updated FROM captures WHERE id=?", (operation_id,)).fetchone()
+
+    @staticmethod
+    def _encode(req):
+        return json.dumps(req,sort_keys=True,ensure_ascii=True,separators=(",",":"))
+
+    def _capture_state(self, operation_id,row):
+        if not row: return self._capture_response(operation_id,"missing")
+        return self._capture_response(operation_id,row[1],row[3],
+            json.loads(row[2])["identity"] if row[2] and row[1]=="captured" else None)
+
+    def _discard_capture(self, operation_id,row):
+        # The capture record is never eligible for publication itself. The
+        # operation journal, if present, owns reconciliation instead.
+        journal=self._get(operation_id)
+        if journal and journal[1]=="done":
+            # Never remove the old user inode now stored in protected trash.
+            self.db.execute("UPDATE captures SET state='finished' WHERE id=?",(operation_id,))
+            return self._capture_response(operation_id,"finished")
+        if journal and journal[1]!="rejected":
+            return self._capture_response(operation_id,"pending")
+        try:
+            if row[2]:
+                prepared=json.loads(row[2])
+                with self._verified() as (fd,mount), ExitStack() as stack:
+                    tp=self._parent(stack,fd,mount,[TRASH],self.trash_id)
+                    found=self._entry(tp,operation_id,mount)
+                    if found is not None:
+                        if found!=prepared["identity"]: raise Rejected("capture identity changed")
+                        os.unlink(operation_id,dir_fd=tp);os.fsync(tp)
+            self.db.execute("UPDATE captures SET state='cancelled',updated=? WHERE id=?",(int(time.time()),operation_id))
+            return self._capture_response(operation_id,"cancelled")
+        except (OSError,Rejected):
+            self.db.execute("UPDATE captures SET state='blocked' WHERE id=?",(operation_id,))
+            return self._capture_response(operation_id,"blocked")
+
+    def _expire_captures(self):
+        for (operation_id,) in self.db.execute("SELECT id FROM captures WHERE state IN ('allocating','receiving','captured','blocked') AND updated<?",(int(time.time())-REPLACEMENT_IDLE_SECONDS,)).fetchall():
+            if operation_id not in self._active_capture:
+                self._discard_capture(operation_id,self._capture(operation_id))
+
+    def replacement_status(self, operation_id):
+        with self._lock:
+            self._expire_captures()
+            if not valid_uuid(operation_id): return self._capture_response(operation_id,"missing")
+            row=self._capture(operation_id)
+            if row and row[1]=="allocating" and operation_id not in self._active_capture:
+                return self._discard_capture(operation_id,row)
+            if self._get(operation_id): return self._capture_response(operation_id,"pending")
+            return self._capture_state(operation_id,row)
+
+    def begin_replacement(self, req):
+        operation_id=req.get("operationId") if isinstance(req,dict) else None
+        try:
+            src,_=validate(req,resumable=True)
+            if req["operation"]!="replace": raise Rejected("invalid capture")
+            encoded=self._encode(req)
+        except (Rejected,UnicodeError,TypeError):
+            return self._capture_response(operation_id,"rejected")
+        with self._lock:
+            self._expire_captures()
+            if self._get(operation_id): return self._capture_response(operation_id,"pending")
+            prior=self._capture(operation_id)
+            if prior:
+                if prior[0]!=encoded: return self._capture_response(operation_id,"rejected")
+                return self.replacement_status(operation_id)
+            active=self.db.execute("SELECT request FROM captures WHERE state IN ('allocating','receiving','captured','blocked')").fetchall()
+            if len(active)>=MAX_ACTIVE_REPLACEMENTS or any(json.loads(r[0])["expectedSource"]==req["expectedSource"] for r in active):
+                return self._capture_response(operation_id,"busy")
+            self.db.execute("INSERT INTO captures VALUES(?,?,'allocating',NULL,0,NULL,NULL,NULL,?)",(operation_id,encoded,int(time.time())))
+            self._active_capture.add(operation_id)
+        try:
+            with self._verified() as (fd,mount), ExitStack() as stack:
+                sp=self._parent(stack,fd,mount,src[:-1],req["expectedSourceParent"])
+                tp=self._parent(stack,fd,mount,[TRASH],self.trash_id)
+                original=self._open_replacement_file(sp,src[-1],mount,req["expectedSource"]);stack.callback(os.close,original)
+                old=statx(original)
+                if old.mode & 0o7000 or os.listxattr(original): raise Rejected("unsupported metadata")
+                if self._entry(tp,operation_id,mount) is not None: raise Rejected("private stage conflict")
+                output=os.open(".",os.O_RDWR|os.O_TMPFILE|os.O_CLOEXEC,0o600,dir_fd=tp);stack.callback(os.close,output)
+                created=statx(output)
+                if created.mnt_id!=mount or created.uid!=os.geteuid() or created.nlink!=0 or not stat.S_ISREG(created.mode) or os.listxattr(output): raise Rejected("unverified capture")
+                value=identity(created); size=req["contentBytes"]
+                # Serialize only physical reservation, not namespace operations
+                # or capture chunks. Never consume the last metadata headroom.
+                with self._allocation_lock:
+                    fs=os.fstatvfs(output)
+                    if size+CAPTURE_METADATA_RESERVE>fs.f_bavail*fs.f_frsize: raise Rejected("insufficient free space")
+                    if size: os.posix_fallocate(output,0,size)
+                    os.fsync(output)
+                allocated=statx(output)
+                if allocated.size!=size or allocated.blocks*512<size: raise Rejected("capture not physically reserved")
+                prepared=dict(src=src,sp=req["expectedSourceParent"],original=identity(old),identity=value,originalMetadata=self._replacement_metadata(old),replacementPhase="staging")
+                self._check_root(fd,mount)
+                with self._lock:
+                    self.db.execute("UPDATE captures SET prepared=? WHERE id=?",(self._encode(prepared),operation_id))
+                    self._link_stage(output,tp,operation_id)
+                    if self._entry(tp,operation_id,mount,value)!=value: raise Rejected("capture identity changed")
+                    os.fsync(tp)
+                    self.db.execute("UPDATE captures SET state='receiving',updated=? WHERE id=?",(int(time.time()),operation_id))
+                    return self._capture_response(operation_id,"receiving")
+        except (OSError,Rejected,UnicodeError):
+            with self._lock:return self._discard_capture(operation_id,self._capture(operation_id))
+        finally:
+            with self._lock:self._active_capture.discard(operation_id)
+
+    def append_replacement(self,operation_id,offset,sha,data):
+        if not valid_uuid(operation_id) or type(offset) is not int or offset<0 or not isinstance(sha,str) or not SHA.fullmatch(sha) or not isinstance(data,bytes) or not 1<=len(data)<=REPLACEMENT_CHUNK_BYTES or not hmac.compare_digest(hashlib.sha256(data).hexdigest(),sha):
+            return self._capture_response(operation_id,"rejected")
+        with self._lock:
+            self._expire_captures()
+            row=self._capture(operation_id)
+            if not row or row[1]!="receiving": return self._capture_state(operation_id,row)
+            if operation_id in self._active_capture: return self._capture_response(operation_id,"busy",row[3])
+            if (offset,sha,len(data))==(row[5],row[4],row[6]):
+                return self._capture_response(operation_id,"receiving",row[3])
+            if offset!=row[3] or offset+len(data)>json.loads(row[0])["contentBytes"]:
+                return self._capture_response(operation_id,"conflict",row[3])
+            self._active_capture.add(operation_id)
+        try:
+            prepared=json.loads(row[2])
+            with self._verified() as (fd,mount), ExitStack() as stack:
+                tp=self._parent(stack,fd,mount,[TRASH],self.trash_id)
+                output=self._open_replacement_file(tp,operation_id,mount,prepared["identity"],writable=True);stack.callback(os.close,output)
+                si=statx(output);size=json.loads(row[0])["contentBytes"]
+                if si.size!=size or si.blocks*512<size or si.mode & 0o777!=0o600 or os.listxattr(output): raise Rejected("capture changed")
+                written=0
+                while written<len(data):
+                    n=os.pwrite(output,data[written:],offset+written)
+                    if n<=0:raise Rejected("capture write failed")
+                    written+=n
+                os.fsync(output)
+                self._check_root(fd,mount)
+                with self._lock:
+                    self.db.execute("UPDATE captures SET offset=?,last_sha=?,last_offset=?,last_size=?,updated=? WHERE id=?",(offset+len(data),sha,offset,len(data),int(time.time()),operation_id))
+                    return self._capture_response(operation_id,"receiving",offset+len(data))
+        except (OSError,Rejected):
+            with self._lock:return self._capture_response(operation_id,"conflict",row[3])
+        finally:
+            with self._lock:self._active_capture.discard(operation_id)
+
+    def verify_replacement(self, operation_id):
+        with self._lock:
+            self._expire_captures()
+            row=self._capture(operation_id)
+            if not row or row[1]!="receiving":return self._capture_state(operation_id,row)
+            if operation_id in self._active_capture:return self._capture_response(operation_id,"busy",row[3])
+            req=json.loads(row[0]);prepared=json.loads(row[2]);size=req["contentBytes"]
+            if row[3]!=size:return self._capture_response(operation_id,"conflict",row[3])
+            self._active_capture.add(operation_id)
+        try:
+            with self._verified() as (fd,mount), ExitStack() as stack:
+                tp=self._parent(stack,fd,mount,[TRASH],self.trash_id)
+                output=self._open_replacement_file(tp,operation_id,mount,prepared["identity"],writable=True);stack.callback(os.close,output)
+                si=statx(output)
+                if si.size!=size or si.blocks*512<size or os.listxattr(output):raise Rejected("capture changed")
+                checksum=hashlib.sha256();remaining=size
+                while remaining:
+                    data=os.read(output,min(remaining,1024**2))
+                    if not data:raise Rejected("capture incomplete")
+                    checksum.update(data);remaining-=len(data)
+                if not hmac.compare_digest(checksum.hexdigest(),req["contentSha256"]):raise Rejected("capture hash mismatch")
+                self._check_root(fd,mount)
+                prepared["stageMetadata"]=self._replacement_metadata(statx(output))
+                with self._lock:
+                    self.db.execute("UPDATE captures SET prepared=?,state='captured',updated=? WHERE id=?",(self._encode(prepared),int(time.time()),operation_id))
+                    return self._capture_response(operation_id,"captured",size,prepared["identity"])
+        except (OSError,Rejected):
+            with self._lock:return self._discard_capture(operation_id,row)
+        finally:
+            with self._lock:self._active_capture.discard(operation_id)
+
+    def cancel_replacement(self,operation_id):
+        with self._lock:
+            row=self._capture(operation_id)
+            if not row:
+                if not valid_uuid(operation_id):return self._capture_response(operation_id,"missing")
+                if self._get(operation_id):return self._capture_response(operation_id,"pending")
+                self.db.execute("INSERT INTO captures VALUES(?,'{}','cancelled',NULL,0,NULL,NULL,NULL,?)",(operation_id,int(time.time())))
+                return self._capture_response(operation_id,"cancelled")
+            if operation_id in self._active_capture:return self._capture_response(operation_id,"busy",row[3])
+            return self._discard_capture(operation_id,row)
+
+    def commit_resumable_replacement(self,req,stage_identity):
+        operation_id=req.get("operationId") if isinstance(req,dict) else None
+        try:
+            validate(req,resumable=True)
+            if req["operation"]!="replace" or not known_id(stage_identity):raise Rejected("invalid commit")
+        except (Rejected,UnicodeError,TypeError):return self._response(operation_id,"rejected")
+        with self._lock:
+            prior=self._get(operation_id)
+            if prior:
+                if prior[0]!=self._encode(req):return self._response(operation_id,"ambiguous")
+                return self.inspect(operation_id)
+            row=self._capture(operation_id)
+            if not row or row[1]!="captured" or operation_id in self._active_capture:return self._response(operation_id,"pending")
+            stored=json.loads(row[0]);prepared=json.loads(row[2])
+            # Revision may advance for unrelated operations; the original path,
+            # exact source identity, parent, generation and digest cannot.
+            if any(stored[k]!=req[k] for k in stored if k not in ("revision","generation")) or prepared["identity"]!=stage_identity:return self._response(operation_id,"rejected")
+            if self.db.execute("SELECT 1 FROM operations WHERE state IN ('pending','ambiguous','staged') LIMIT 1").fetchone():return self._response(operation_id,"pending")
+            try:
+                with self._verified() as (fd,mount), ExitStack() as stack:
+                    tp=self._parent(stack,fd,mount,[TRASH],self.trash_id)
+                    stage=self._open_replacement_file(tp,operation_id,mount,stage_identity,writable=True);stack.callback(os.close,stage)
+                    if self._replacement_metadata(statx(stage))!=prepared["stageMetadata"] or os.listxattr(stage):raise Rejected("capture changed")
+                    os.fchown(stage,-1,prepared["originalMetadata"][3]);os.fchmod(stage,prepared["originalMetadata"][1]&0o777)
+                    if os.listxattr(stage):raise Rejected("unhandled staged metadata")
+                    os.fsync(stage)
+                    prepared["stageMetadata"]=self._replacement_metadata(statx(stage));prepared["replacementPhase"]="staged"
+                    self.db.execute("BEGIN IMMEDIATE")
+                    try:
+                        self.db.execute("INSERT INTO operations VALUES(?,?,'staged',?,NULL)",(operation_id,self._encode(req),self._encode(prepared)))
+                        self.db.execute("UPDATE captures SET state='committing' WHERE id=?",(operation_id,))
+                        self.db.execute("COMMIT")
+                    except BaseException:self.db.execute("ROLLBACK");raise
+                result=self.commit_replacement(req,stage_identity,resumable=True)
+                self.db.execute("UPDATE captures SET state='finished' WHERE id=?",(operation_id,))
+                return result
+            except (OSError,Rejected):
+                self._discard_capture(operation_id,row)
+                return self._response(operation_id,"rejected")
+
     def stage_replacement(self, req, body):
         operation_id=req.get("operationId") if isinstance(req,dict) else None
         try:
@@ -507,6 +746,7 @@ class Authority:
             return self._response(operation_id,"rejected")
         with self._lock:
             prior=self._get(operation_id)
+            if self._capture(operation_id):return self._response(operation_id,"rejected")
             if prior:
                 if prior[0]!=encoded: return self._response(operation_id,"rejected")
                 if prior[1]=="staged": return self._response(operation_id,"staged",json.loads(prior[2])["identity"])
@@ -589,10 +829,10 @@ class Authority:
             if prior and prior[2]: return self._settle(operation_id,json.loads(prior[2]))
             return self._initial_finish(operation_id,encoded,"rejected")
 
-    def commit_replacement(self, req, stage_identity):
+    def commit_replacement(self, req, stage_identity, resumable=False):
         operation_id=req.get("operationId") if isinstance(req,dict) else None
         try:
-            src,_=validate(req)
+            src,_=validate(req,resumable=resumable)
             if req["operation"]!="replace" or not known_id(stage_identity): raise Rejected("invalid commit")
             encoded=json.dumps(req,sort_keys=True,ensure_ascii=True,separators=(",",":"))
         except (Rejected,UnicodeError,TypeError): return self._response(operation_id,"rejected")
@@ -639,6 +879,7 @@ class Authority:
             return self._response(operation_id,"rejected")
         with self._lock:
             prior = self._get(operation_id)
+            if self._capture(operation_id):return self._response(operation_id,"rejected")
             if prior:
                 if prior[0] != encoded:
                     return self._response(operation_id,"rejected")

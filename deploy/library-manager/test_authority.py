@@ -82,6 +82,67 @@ class AuthorityTest(unittest.TestCase):
     def _replace(self,req,data):
         staged=self.a.stage_replacement(req,data)
         return self.a.commit_replacement(req,staged['identity']) if staged['state']=='staged' else staged
+    def test_resumable_replacement_reopens_durable_cursor_without_namespace_fence(self):
+        original=self.file('a',b'first')
+        self.file('b',b'unrelated')
+        req=self.replacement('a',b'abcdef')
+        self.assertEqual(self.a.begin_replacement(req)['state'],'receiving')
+        self.assertEqual(self.a.append_replacement(req['operationId'],0,hashlib.sha256(b'abc').hexdigest(),b'abc')['offset'],3)
+        self.tear_open()
+        self.assertEqual(self.a.replacement_status(req['operationId'])['offset'],3)
+        self.assertEqual(self.a.append_replacement(req['operationId'],0,hashlib.sha256(b'abc').hexdigest(),b'abc')['offset'],3)
+        self.assertEqual(self.a.execute(self.move('b','c'))['state'],'done')
+        self.assertEqual(identity_at(self.root/'a'),original)
+        self.assertEqual(self.a.append_replacement(req['operationId'],3,hashlib.sha256(b'def').hexdigest(),b'def')['offset'],6)
+        staged=self.a.verify_replacement(req['operationId'])
+        self.assertEqual(staged['state'],'captured')
+        self.assertEqual(self.a.commit_resumable_replacement(req,staged['identity'])['state'],'done')
+        self.assertEqual((self.root/'a').read_bytes(),b'abcdef')
+        self.assertEqual((self.root/TRASH/req['operationId']).read_bytes(),b'first')
+
+    def test_resumable_capture_rejects_bad_digest_and_preserves_original(self):
+        original=self.file('a',b'first');req=self.replacement('a',b'abc')
+        self.assertEqual(self.a.begin_replacement(req)['state'],'receiving')
+        self.assertEqual(self.a.append_replacement(req['operationId'],0,'0'*64,b'abc')['state'],'rejected')
+        self.assertEqual(self.a.replacement_status(req['operationId'])['offset'],0)
+        self.assertEqual(self.a.append_replacement(req['operationId'],0,hashlib.sha256(b'bad').hexdigest(),b'bad')['offset'],3)
+        self.assertEqual(self.a.verify_replacement(req['operationId'])['state'],'cancelled')
+        self.assertEqual(identity_at(self.root/'a'),original)
+        self.assertFalse((self.root/TRASH/req['operationId']).exists())
+    def test_resumable_capture_capacity_and_same_inode_concurrency(self):
+        self.file('a');req=self.replacement('a',b'abc')
+        denied=dict(req,contentBytes=2**53-1)
+        self.assertEqual(self.a.begin_replacement(denied)['state'],'cancelled')
+        req['operationId']=str(uuid.uuid4())
+        self.assertEqual(self.a.begin_replacement(req)['state'],'receiving')
+        other=dict(req,operationId=str(uuid.uuid4()))
+        self.assertEqual(self.a.begin_replacement(other)['state'],'busy')
+        self.assertEqual(self.a.cancel_replacement(req['operationId'])['state'],'cancelled')
+        self.assertEqual(self.a.begin_replacement(other)['state'],'receiving')
+    def test_resumable_capture_cancel_before_delayed_begin(self):
+        self.file('a');req=self.replacement('a',b'abc')
+        self.assertEqual(self.a.cancel_replacement(req['operationId'])['state'],'cancelled')
+        self.assertEqual(self.a.begin_replacement(req)['state'],'rejected')
+        self.assertEqual((self.root/'a').read_bytes(),b'original')
+    def test_resumable_capture_large_reservation_and_restart(self):
+        # Actual >1 GiB allocation, not sparse fixture. Opt in on dedicated ext4.
+        if not os.environ.get('HC_TEST_LARGE_CAPTURE'):self.skipTest('large disk qualification opt-in')
+        original=self.file('a',b'original');part=b'x'*(8*1024**2);count=129
+        digest=hashlib.sha256()
+        for _ in range(count):digest.update(part)
+        req=self.replacement('a',b'');req.update(contentBytes=len(part)*count,contentSha256=digest.hexdigest())
+        operation=req['operationId'];sha=hashlib.sha256(part).hexdigest()
+        self.assertEqual(self.a.begin_replacement(req)['state'],'receiving')
+        self.assertGreaterEqual((self.root/TRASH/operation).stat().st_blocks*512, req['contentBytes'])
+        for n in range(count):
+            if n==64:self.tear_open()
+            self.assertEqual(self.a.append_replacement(operation,n*len(part),sha,part)['offset'],(n+1)*len(part))
+        self.assertEqual(identity_at(self.root/'a'),original)
+        stage=self.a.verify_replacement(operation)
+        self.assertEqual(stage['state'],'captured')
+        self.assertEqual(self.a.commit_resumable_replacement(req,stage['identity'])['state'],'done')
+        with open(self.root/'a','rb') as f:self.assertEqual(hashlib.file_digest(f,'sha256').hexdigest(),digest.hexdigest())
+        self.assertEqual((self.root/TRASH/operation).read_bytes(),b'original')
     def test_explicit_replacement_atomic_preserves_original_in_trash(self):
         original=self.file('a',b'first')
         data=b'replacement'; req=self.replacement('a',data)

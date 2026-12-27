@@ -5,6 +5,8 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  OnModuleInit,
+  OnModuleDestroy,
   NotFoundException,
   ServiceUnavailableException,
 } from "@nestjs/common";
@@ -190,7 +192,26 @@ function parseFolderPolicy(input: unknown): FolderPolicyInput {
 }
 
 @Injectable()
-export class ExternalLibrariesService {
+export class ExternalLibrariesService implements OnModuleInit, OnModuleDestroy {
+  private captureTimer?: ReturnType<typeof setInterval>;
+  private captureReaping = false;
+  onModuleInit() {
+    this.captureTimer = setInterval(() => {
+      if (this.captureReaping) return;
+      this.captureReaping = true;
+      void this.management
+        .expireCaptures()
+        .catch(() => {})
+        .finally(() => {
+          this.captureReaping = false;
+        });
+    }, 60_000);
+    this.captureTimer.unref();
+  }
+  onModuleDestroy() {
+    if (this.captureTimer) clearInterval(this.captureTimer);
+  }
+
   private readonly sources: ReadonlyMap<string, RegisteredLibrarySource>;
   private readonly scanning = new Set<string>();
   private readonly nfsRegistry: NfsLibraryRegistry;
@@ -264,6 +285,8 @@ export class ExternalLibrariesService {
       replacementSupported: client.replacementSupported.bind(client),
       stageReplacement: client.stageReplacement.bind(client),
       commitReplacement: client.commitReplacement.bind(client),
+      capture: client.capture.bind(client),
+      commitCapture: client.commitCapture.bind(client),
       inspect: client.inspect.bind(client),
       seal: client.seal.bind(client),
       bind: async (context: Parameters<typeof client.bind>[0]) => {
@@ -292,6 +315,26 @@ export class ExternalLibrariesService {
     body: AsyncIterable<unknown>,
   ) {
     return this.management.manage(actor, id, input, body);
+  }
+  beginReplacementCapture(actor: UserInfo, id: string, input: unknown) {
+    return this.management.beginCapture(actor, id, input);
+  }
+  replacementCaptureAction(
+    actor: UserInfo,
+    id: string,
+    operationId: string,
+    action: "status" | "verify" | "cancel" | "chunk" | "resume",
+    chunk?: {
+      offset: number;
+      bytes: number;
+      sha256: string;
+      body: AsyncIterable<unknown>;
+    },
+  ) {
+    return this.management.captureAction(actor, id, operationId, action, chunk);
+  }
+  finishReplacementCapture(actor: UserInfo, id: string, operationId: string) {
+    return this.management.finishCapture(actor, id, operationId);
   }
   managementStatus(actor: UserInfo, id: string, operationId: string) {
     return this.management.status(actor, id, operationId);
@@ -798,7 +841,7 @@ export class ExternalLibrariesService {
       )
         throw new NotFoundException();
       const replacementAvailable =
-        context.managementEnabled && (await client.replacementSupported());
+        context.managementEnabled && (await client.replacementSupported(true));
       const proof = await client.bind(context);
       if (
         this.managementClient(context.sourceIdentity)?.fingerprint !==

@@ -45,7 +45,7 @@ export function LibraryFolderDialog({ libraryId, folder, kind, onClose, onUpload
   return <div className="dialog-overlay">
     <div ref={ref} className="dialog-surface library-folder-dialog" role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1}>
       <header className="dialog-header"><div><h2 id={id}>{title}</h2><p className="dialog-item-name">{folder.name}</p></div>
-        <LiquidCloseButton ref={closeButton} aria-label="Закрыть" disabled={busy} onClick={close} />
+        <LiquidCloseButton compact ref={closeButton} aria-label="Закрыть" disabled={busy} onClick={close} />
       </header>
       <div className="dialog-body">
         {access.status === 'loading' ? <p role="status">Проверяем права на папку…</p> : null}

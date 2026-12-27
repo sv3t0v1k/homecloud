@@ -198,3 +198,24 @@
 }
 
 .library-directory .library-directory__hint {letter-spacing:normal;line-height:1.4;}
+
+/* Fixed circular close affordance; no label expansion in library dialogs. */
+.ux-v2 .dialog-surface:is(.library-folder-dialog,.library-management-dialog) > .dialog-header > .liquid-close-button--compact,
+.ux-v2 .dialog-surface:is(.library-folder-dialog,.library-management-dialog) > .dialog-header > .liquid-close-button--compact:is(:hover,:focus-visible) {
+  flex:0 0 var(--liquid-close-size);width:var(--liquid-close-size);min-width:var(--liquid-close-size);max-width:var(--liquid-close-size);height:var(--liquid-close-size);padding:0;gap:0;display:grid;place-items:center;border-radius:50%;
+}
+.library-folder-dialog input[type="file"],.library-management-dialog input[type="file"] {
+  width:100%;min-width:0;max-width:100%;color:var(--text-secondary);font:inherit;
+  border:1px solid var(--border-subtle);border-radius:var(--radius-md);
+  padding:6px;background:var(--surface-secondary);
+}
+.library-folder-dialog input[type="file"]::file-selector-button,.library-management-dialog input[type="file"]::file-selector-button {
+  appearance:none;font:inherit;font-weight:600;color:var(--text-primary);
+  background:var(--surface-elevated);border:1px solid var(--border-subtle);
+  border-radius:var(--radius-md);padding:9px 14px;margin-inline-end:12px;cursor:pointer;
+}
+.library-folder-dialog input[type="file"]:not(:disabled)::file-selector-button:hover,.library-management-dialog input[type="file"]:not(:disabled)::file-selector-button:hover {
+  border-color:var(--border-strong);background:var(--liquid-close-glass),var(--surface-elevated);
+}
+.library-folder-dialog .external-libraries__actions {justify-content:flex-end;align-items:center;}
+.library-folder-dialog .external-libraries__actions>.button {min-height:44px;}

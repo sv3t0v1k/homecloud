@@ -309,6 +309,24 @@ function validCandidate(x: ManagementBindingCandidate) {
 }
 /** One narrowly pinned source. All HTTP paths are constant or a validated
  * operation UUID. No DNS, proxy, redirects, dynamic URL, retries or logging. */
+export type CaptureReceipt = {
+  operationId: string;
+  state:
+    | "missing"
+    | "receiving"
+    | "captured"
+    | "cancelled"
+    | "blocked"
+    | "busy"
+    | "conflict"
+    | "rejected"
+    | "allocating"
+    | "pending"
+    | "committing"
+    | "finished";
+  offset: number;
+  identity: string | null;
+};
 export class ManagementAuthorityClient {
   readonly profile: ManagementProfile;
   readonly #credentials: ManagementTlsMaterial;
@@ -354,7 +372,7 @@ export class ManagementAuthorityClient {
       if (
         stream &&
         (!data ||
-          path !== "/v1/replace" ||
+          !["/v1/replace", "/v1/capture-chunk"].includes(path) ||
           !Number.isSafeInteger(stream.bytes) ||
           stream.bytes < 0 ||
           stream.bytes > externalUploadMaxBytes ||
@@ -603,7 +621,7 @@ export class ManagementAuthorityClient {
       throw unavailable();
     return value as unknown as AuthorityReceipt;
   }
-  async replacementSupported(): Promise<boolean> {
+  async replacementSupported(resumable = false): Promise<boolean> {
     try {
       const raw = await this.wire(
         "/v1/capabilities",
@@ -615,11 +633,108 @@ export class ManagementAuthorityClient {
         exact(value, ["sourceIdentity", "replacement"]) &&
         members(raw) === 2 &&
         value.sourceIdentity === this.profile.sourceIdentity &&
-        value.replacement === "staged-atomic-exchange-v2"
+        (resumable
+          ? value.replacement === "resumable-atomic-exchange-v3"
+          : [
+              "staged-atomic-exchange-v2",
+              "resumable-atomic-exchange-v3",
+            ].includes(String(value.replacement)))
       );
     } catch {
       return false;
     }
+  }
+  async capture(
+    action: "begin" | "status" | "verify" | "cancel" | "chunk",
+    operationId: string,
+    input?: AuthorityRequest,
+    chunk?: {
+      offset: number;
+      bytes: number;
+      sha256: string;
+      body: AsyncIterable<unknown>;
+    },
+  ): Promise<CaptureReceipt> {
+    if (!uuid.test(operationId)) throw unavailable();
+    const data =
+      action === "begin"
+        ? input
+        : action === "chunk" && chunk
+          ? {
+              operationId,
+              offset: chunk.offset,
+              bytes: chunk.bytes,
+              sha256: chunk.sha256,
+            }
+          : { operationId };
+    if (
+      !data ||
+      (action === "chunk" &&
+        (!chunk ||
+          !Number.isSafeInteger(chunk.offset) ||
+          chunk.offset < 0 ||
+          !Number.isSafeInteger(chunk.bytes) ||
+          chunk.bytes < 1 ||
+          chunk.bytes > 8 * 1024 ** 2 ||
+          !hash.test(chunk.sha256)))
+    )
+      throw unavailable();
+    const raw = await this.wire(
+      "/v1/capture-" + action,
+      data,
+      AbortSignal.timeout(
+        action === "begin" || action === "verify" ? 900_000 : 25_000,
+      ),
+      chunk,
+    );
+    const value: unknown = JSON.parse(raw);
+    if (
+      !exact(value, ["operationId", "state", "offset", "identity"]) ||
+      members(raw) !== 4 ||
+      value.operationId !== operationId ||
+      typeof value.state !== "string" ||
+      ![
+        "missing",
+        "receiving",
+        "captured",
+        "cancelled",
+        "blocked",
+        "busy",
+        "conflict",
+        "rejected",
+        "allocating",
+        "pending",
+        "committing",
+        "finished",
+      ].includes(value.state) ||
+      typeof value.offset !== "number" ||
+      !Number.isSafeInteger(value.offset) ||
+      value.offset < 0 ||
+      (value.state === "captured"
+        ? typeof value.identity !== "string" || !native.test(value.identity)
+        : value.identity !== null)
+    )
+      throw unavailable();
+    return value as unknown as CaptureReceipt;
+  }
+  async commitCapture(
+    input: AuthorityRequest,
+    stageIdentity: string,
+  ): Promise<AuthorityReceipt> {
+    if (
+      input.operation !== "replace" ||
+      !uuid.test(input.operationId) ||
+      !native.test(stageIdentity)
+    )
+      throw unavailable();
+    return this.receipt(
+      await this.wire(
+        "/v1/capture-commit",
+        { request: input, stageIdentity },
+        AbortSignal.timeout(8_000),
+      ),
+      input.operationId,
+    );
   }
   async stageReplacement(
     input: AuthorityRequest,

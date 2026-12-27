@@ -51,6 +51,7 @@ export function buildCorsOptions(configService: ConfigService) {
       "X-Replacement-Generation",
       "X-Replacement-Source",
       "X-Replacement-Sha256",
+      "X-Replacement-Offset",
       "Idempotency-Key",
       "Range",
     ],

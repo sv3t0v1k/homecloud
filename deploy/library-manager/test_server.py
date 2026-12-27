@@ -74,6 +74,31 @@ class TransportTest(unittest.TestCase):
             conn.request('POST','/v1/replace',body=frame,headers={'Content-Type':'application/octet-stream'})
             response=conn.getresponse(); return response.status,json.loads(response.read(65536))
         finally: conn.close()
+    def test_resumable_tls_chunks_and_commit(self):
+        req=self.replacement(b'abcdef');operation=req['operationId']
+        self.assertEqual(self.call('GET','/v1/capabilities')[1]['replacement'],'resumable-atomic-exchange-v3')
+        self.assertEqual(self.call('POST','/v1/capture-begin',req)[1]['state'],'receiving')
+        def chunk(offset,data,digest=None):
+            meta=json.dumps(dict(operationId=operation,offset=offset,bytes=len(data),sha256=digest or hashlib.sha256(data).hexdigest())).encode()
+            conn=self.conn()
+            try:
+                conn.request('POST','/v1/capture-chunk',body=len(meta).to_bytes(4,'big')+meta+data,headers={'Content-Type':'application/octet-stream'})
+                response=conn.getresponse();return response.status,json.loads(response.read(65536))
+            finally:conn.close()
+        self.assertEqual(chunk(0,b'abc','0'*64)[1]['state'],'rejected')
+        self.assertEqual(chunk(0,b'abc')[1]['offset'],3)
+        self.assertEqual(chunk(0,b'abc')[1]['offset'],3)
+        self.assertEqual(self.call('POST','/v1/capture-status',dict(operationId=operation))[1]['offset'],3)
+        self.assertEqual(chunk(3,b'def')[1]['offset'],6)
+        stage=self.call('POST','/v1/capture-verify',dict(operationId=operation))[1]
+        self.assertEqual(stage['state'],'captured')
+        self.assertEqual((self.root/'target').read_bytes(),b'old')
+        committed=self.call('POST','/v1/capture-commit',dict(request=req,stageIdentity=stage['identity']))[1]
+        self.assertEqual(committed['state'],'done')
+        self.assertEqual(self.call('POST','/v1/capture-commit',dict(request=req,stageIdentity=stage['identity']))[1],committed)
+        self.assertEqual(self.call('POST','/v1/capture-cancel',dict(operationId=operation))[1]['state'],'finished')
+        self.assertEqual((self.root/'target').read_bytes(),b'abcdef')
+        self.assertEqual((self.root/TRASH/operation).read_bytes(),b'old')
     def test_replacement_stream_only_pinned_client_and_preserves_old(self):
         req=self.replacement()
         try: self.assertEqual(self.stream(req,b'new','other')[0],403)

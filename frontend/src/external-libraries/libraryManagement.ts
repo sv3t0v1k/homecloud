@@ -65,25 +65,107 @@ function definitiveRefusal(error:unknown):boolean{
   return error instanceof ApiError&&(error.status===400||
     error.status===409&&['LIBRARY_CHANGED','LIBRARY_BUSY','NAME_EXISTS'].includes(error.code??''))
 }
+type SavedCapture={operationId:string;generation:string;sourceId:string;sha256:string;bytes:number}
+const captureKey=(ownerId:string,libraryId:string,sourceId:string)=>"homecloud.library-capture:"+ownerId+":"+libraryId+":"+sourceId
+export function readReplacementCapture(ownerId:string,libraryId:string,sourceId:string):SavedCapture|null{
+  try{const item=JSON.parse(localStorage.getItem(captureKey(ownerId,libraryId,sourceId))??'null') as SavedCapture|null
+    return item&&managementUuid.test(item.operationId)&&managementUuid.test(item.generation)&&item.sourceId===sourceId&&opaqueFolder.test(item.sha256)&&Number.isSafeInteger(item.bytes)&&item.bytes>=0?item:null
+  }catch{return null}
+}
+function persistCapture(ownerId:string,libraryId:string,record:SavedCapture){
+  localStorage.setItem(captureKey(ownerId,libraryId,record.sourceId),JSON.stringify(record))
+  if(readReplacementCapture(ownerId,libraryId,record.sourceId)?.operationId!==record.operationId)throw Error('capture storage')
+}
+function clearCapture(ownerId:string,libraryId:string,record:SavedCapture){
+  if(readReplacementCapture(ownerId,libraryId,record.sourceId)?.operationId===record.operationId)localStorage.removeItem(captureKey(ownerId,libraryId,record.sourceId))
+}
+type CaptureReply={operationId:string;state:string;offset?:number}
+function captureReply(value:unknown,operationId:string):CaptureReply{
+  if(!value||typeof value!=='object')throw Error('invalid capture')
+  const result=value as CaptureReply
+  if(result.operationId!==operationId||typeof result.state!=='string'||(result.offset!==undefined&&(!Number.isSafeInteger(result.offset)||result.offset<0)))throw Error('invalid capture')
+  return result
+}
+export async function cancelReplacementCapture(ownerId:string,libraryId:string,sourceId:string,signal:AbortSignal){
+  const record=readReplacementCapture(ownerId,libraryId,sourceId)
+  if(!record)return
+  const owner=tokenStorage.getOwnerGeneration()
+  const result=captureReply(await apiRequest({method:'POST',url:`/external-libraries/${libraryId}/manage/captures/${record.operationId}/cancel`,data:{},signal,ownerGenerationUsed:owner,skipRefresh:true}),record.operationId)
+  if(signal.aborted||owner!==tokenStorage.getOwnerGeneration())throw Error('session changed')
+  if(['cancelled','reconciled','rejected','finished'].includes(result.state)){clearCapture(ownerId,libraryId,record);return result.state}
+  throw Error('capture not cancelled')
+}
+async function resumableReplacement(ownerId:string,libraryId:string,generation:string,command:Extract<ManagementCommand,{operation:'replace'}>,signal:AbortSignal,onProgress?:(progress:ReplacementProgress)=>void):Promise<ManagementResult>{
+  const owner=tokenStorage.getOwnerGeneration()
+  const check=()=>{if(signal.aborted||owner!==tokenStorage.getOwnerGeneration())throw Error('session changed')}
+  if(!Number.isSafeInteger(command.file.size)||command.file.size<0)throw Error('invalid size')
+  onProgress?.({phase:'hashing'})
+  const sha256=await hashFileSha256(command.file,{signal,onProgress:bytes=>{check();onProgress?.({phase:'hashing',percent:command.file.size?Math.min(100,Math.floor(bytes/command.file.size*100)):100})}})
+  check()
+  if(!opaqueFolder.test(sha256))throw Error('invalid replacement')
+  const prior=readReplacementCapture(ownerId,libraryId,command.sourceId)
+  if(prior&&(prior.sha256!==sha256||prior.bytes!==command.file.size))throw Error('different source file')
+  const record=prior??{operationId:crypto.randomUUID(),sourceId:command.sourceId,generation,sha256,bytes:command.file.size}
+  persistCapture(ownerId,libraryId,record)
+  const base=`/external-libraries/${libraryId}/manage/captures`
+  const endpoint=base+'/'+record.operationId
+  const call=async(action:string,data?:unknown,headers?:Record<string,string>)=>{
+    check();const result=captureReply(await apiRequest({method:action==='status'?'GET':'POST',url:action==='begin'?base:action==='status'?endpoint:endpoint+'/'+action,data,headers,signal,timeout:action==='verify'||action==='begin'||action==='resume'?920_000:60_000,ownerGenerationUsed:owner,skipRefresh:true}),record.operationId);check();return result
+  }
+  let receipt:CaptureReply
+  if(prior){
+    try{receipt=await call('status')}catch(error){
+      if(!(error instanceof ApiError&&error.status===404))throw error
+      receipt=await call('begin',{operationId:record.operationId,operation:'replace',expectedGeneration:record.generation,sourceId:record.sourceId,contentBytes:record.bytes,contentSha256:record.sha256})
+    }
+    if(receipt.state==='missing')receipt=await call('resume',{})
+  }else receipt=await call('begin',{operationId:record.operationId,operation:'replace',expectedGeneration:generation,sourceId:record.sourceId,contentBytes:record.bytes,contentSha256:record.sha256})
+  const terminal=(result:CaptureReply):ManagementResult|undefined=>{
+    if(result.state==='reconciled'||result.state==='finished'){clearCapture(ownerId,libraryId,record);return {operationId:record.operationId,state:'reconciled'}}
+    if(result.state==='cancelled'||result.state==='rejected'){clearCapture(ownerId,libraryId,record);return {operationId:record.operationId,state:'rejected'}}
+    if(result.state==='reserved'||result.state==='ambiguous')return {operationId:record.operationId,state:result.state}
+    return undefined
+  }
+  let resolved=terminal(receipt);if(resolved)return resolved
+  if(receipt.state==='receiving'){
+    let offset=receipt.offset??-1
+    if(offset<0||offset>record.bytes)throw Error('invalid capture cursor')
+    onProgress?.({phase:'uploading',percent:record.bytes?Math.floor(offset/record.bytes*100):100})
+    while(offset<record.bytes){
+      check()
+      const part=command.file.slice(offset,Math.min(record.bytes,offset+8*1024**2))
+      const digest=await hashFileSha256(new File([part],'chunk'),{signal})
+      let next:CaptureReply|undefined
+      for(let attempt=0;attempt<3;attempt++){
+        try{next=await call('chunk',part,{'Content-Type':'application/octet-stream','X-Replacement-Offset':String(offset),'X-Replacement-Sha256':digest});break}
+        catch(error){check();if(attempt===2)throw error}
+      }
+      if(next?.state!=='receiving'||next.offset!==offset+part.size)throw Error('capture chunk not confirmed')
+      offset=next.offset
+      onProgress?.({phase:'uploading',percent:record.bytes?Math.floor(offset/record.bytes*100):100})
+    }
+    onProgress?.({phase:'saving'})
+    receipt=await call('verify',{})
+    resolved=terminal(receipt);if(resolved)return resolved
+  }
+  if(receipt.state!=='captured')throw Error('capture not ready')
+  onProgress?.({phase:'saving'})
+  receipt=await call('finish',{})
+  resolved=terminal(receipt)
+  if(!resolved)throw Error('capture not finalized')
+  return resolved
+}
 export async function beginManagement(ownerId:string,libraryId:string,generation:string,command:ManagementCommand,signal:AbortSignal,onProgress?:(progress:ReplacementProgress)=>void):Promise<ManagementResult>{
   if(!managementUuid.test(libraryId)||!managementUuid.test(generation)||signal.aborted)throw Error('invalid target')
   if('sourceId' in command&&!opaqueFolder.test(command.sourceId)||'destinationFolderId' in command&&!opaqueFolder.test(command.destinationFolderId)||'trashId' in command&&!managementUuid.test(command.trashId)||'name' in command&&!validManagementName(command.name))throw Error('invalid target')
   const operationId=crypto.randomUUID(),record={libraryId,operationId}
   const owner=tokenStorage.getOwnerGeneration()
-  const replacing=command.operation==='replace'
-  let replacementHash:string|undefined
-  if(replacing){
-    if(!Number.isSafeInteger(command.file.size)||command.file.size<0||command.file.size>1024**3)throw Error('invalid size')
-    onProgress?.({phase:'hashing'})
-    replacementHash=await hashFileSha256(command.file,{signal,onProgress:bytes=>{if(!signal.aborted)onProgress?.({phase:'hashing',percent:command.file.size?Math.min(100,Math.floor(bytes/command.file.size*100)):100})}})
-    if(!/^[a-f0-9]{64}$/.test(replacementHash)||signal.aborted||owner!==tokenStorage.getOwnerGeneration())throw Error('invalid replacement')
-  }
+  if(command.operation==='replace')return resumableReplacement(ownerId,libraryId,generation,command,signal,onProgress)
   // Persist the opaque receipt pointer BEFORE dispatch; no blind POST replay.
   savePending(ownerId,record)
   let result:ManagementResult
   try{
-    if(replacing)onProgress?.({phase:'uploading'})
-    result=resultOf(await apiRequest(replacing?{method:'POST',url:`/external-libraries/${libraryId}/manage/replace`,data:command.file,signal,timeout:160_000,ownerGenerationUsed:owner,skipRefresh:true,headers:{'Content-Type':'application/octet-stream','X-Replacement-Operation':operationId,'X-Replacement-Generation':generation,'X-Replacement-Source':command.sourceId,'X-Replacement-Sha256':replacementHash},onUploadProgress:event=>{if(!signal.aborted){if(event.loaded>=command.file.size)onProgress?.({phase:'saving'});else if(command.file.size>0)onProgress?.({phase:'uploading',percent:Math.max(0,Math.min(99,Math.floor(event.loaded/command.file.size*100)))})}}}:{method:'POST',url:`/external-libraries/${libraryId}/manage`,data:{operationId,expectedGeneration:generation,...command},signal,ownerGenerationUsed:owner,skipRefresh:true}),operationId)
+    result=resultOf(await apiRequest({method:'POST',url:`/external-libraries/${libraryId}/manage`,data:{operationId,expectedGeneration:generation,...command},signal,ownerGenerationUsed:owner,skipRefresh:true}),operationId)
     if(signal.aborted||owner!==tokenStorage.getOwnerGeneration())throw Error('session changed')
   }catch(error){
     if(signal.aborted||owner!==tokenStorage.getOwnerGeneration())throw error
