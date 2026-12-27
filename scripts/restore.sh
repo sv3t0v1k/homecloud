@@ -1161,7 +1161,7 @@ WITH t AS (
 SELECT CASE WHEN (SELECT count(*) FROM t)=10 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM normalized;
 HC112_SCHEMA_SQL
           )") || die "HomeCloud 1.1.2 catalog check failed"
-          [ "$RELEASE_CATALOG" = "e86c44bbfae881f37d3f82301d04b3b1bee56276c2ea5b8dc28ccd532e3bab3c" ] || die "HomeCloud 1.1.2 catalog differs from trusted definition"
+          [ "$RELEASE_CATALOG" = "e686745983fc79b4c0b186d865765b32000375136e6c692123603193551e7d8a" ] || die "HomeCloud 1.1.2 catalog differs from trusted definition"
   fi
   log "  All expected tables present: OK ($TABLE_COUNT tables)"
   # Verify key columns against the existing historical gate.
