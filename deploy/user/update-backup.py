@@ -31,6 +31,9 @@ SSD_SIGNED_POLICY_HANDOFF = '__homecloud_signed_recovery_config__'
 SSD_CHECKPOINT_TRANSACTION = 'fenced-sql-and-journal-v1'
 SSD_DRAIN_HANDOFF_PROTOCOL = 'ssd-drain-private-fd-v1'
 SSD_DRAIN_FD_ENV = 'HOMECLOUD_SSD_DRAIN_FD'
+# Match the bounded append checkpoint host drain. Ordinary backup/restore and
+# non-append checkpoints retain their existing budgets.
+SSD_APPEND_CHECKPOINT_ACK_TIMEOUT = 120
 SSD_DRAIN_PHASES = (
     (b'I', 'before-intent'), (b'S', 'before-stop'), (b'F', 'writers-fenced'),
 )
@@ -337,12 +340,17 @@ def receive_ssd_drain_channel(raw, inherited_fds, *, ack_timeout=15, append_reco
         def request(phase):
             token, expected = next(phases, (None, None))
             require(token is not None and phase == expected, 'unexpected SSD drain phase')
-            # Before stopping the application, the v3 checkpoint host must
-            # retire the exact writer, prove container/cgroup absence and
-            # durably publish retirement. Its admission drain is bounded at
-            # 60s, so do not abort the child at the legacy 15s ACK boundary.
-            # Other phases and ordinary backup/restore budgets are unchanged.
-            budget = max(ack_timeout, 60) if append_checkpoint and phase == 'before-stop' else ack_timeout
+            # Before intent ACK the host re-proves live SSD/external authority
+            # and durably publishes both intent and append generation. Before
+            # stop ACK it additionally retires the exact writer and proves
+            # container/cgroup absence. Both are part of the same bounded host
+            # drain. A legacy 15s intent ACK can leave durable host intent but
+            # no child capture; do not time out earlier than that host window.
+            # All other phases, ordinary backup/restore and non-append retain
+            # their established budgets.
+            budget = (max(ack_timeout, SSD_APPEND_CHECKPOINT_ACK_TIMEOUT)
+                      if append_checkpoint and phase in ('before-intent', 'before-stop')
+                      else ack_timeout)
             peer.settimeout(budget)
             peer.sendall(token)
             require(peer.recv(1) == token, 'SSD drain permission withheld')

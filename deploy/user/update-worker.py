@@ -9855,6 +9855,7 @@ def complete_ssd_checkpoint_transaction(config, deps, descriptors, installed, de
 
 
 SSD_DRAIN_HANDOFF_PROTOCOL = 'ssd-drain-private-fd-v1'
+SSD_APPEND_CHECKPOINT_DRAIN_TIMEOUT = 120
 SSD_UPDATE_ADMISSION_LOCK_KEY = 1792832600  # backend/src/uploads/ssd-update-admission.ts
 
 
@@ -10152,6 +10153,14 @@ def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase,
         finally:
             active = False
 
+def checkpoint_drain_options(external):
+    # Only signed v3 checkpoints have the extra generation receipt and exact
+    # writer retirement. Keep the existing default for other checkpoints and
+    # for the independent ordinary backup/restore admission path.
+    return ({'timeout': SSD_APPEND_CHECKPOINT_DRAIN_TIMEOUT}
+            if external_binding_has_append(external) else {})
+
+
 
 def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs, *, ssd_forward=False):
     require(
@@ -10251,7 +10260,8 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
                     project, _ = verify_recovery_runtime(config, key, signed_updates=True)
                     factory, confirm_runtime = bind_ssd_drain_session(
                         config, deps, installed, project, upload)
-                    confirm_idle = drain.enter_context(ssd_update_drain(factory, confirm_runtime))
+                    confirm_idle = drain.enter_context(ssd_update_drain(
+                        factory, confirm_runtime, **checkpoint_drain_options(external)))
                 phases = iter(('before-intent', 'before-stop', 'writers-fenced'))
                 seen = []
 

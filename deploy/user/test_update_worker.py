@@ -11725,6 +11725,23 @@ class SSDUpdateDrainAdmissionTests(unittest.TestCase):
             lambda _deadline: self.session, self.runtime, timeout=3, interval=1,
             monotonic=lambda: self.elapsed, sleep=self.sleep)
 
+    def test_only_append_checkpoint_gets_bounded_extended_drain(self):
+        self.assertEqual(worker.checkpoint_drain_options(None), {})
+        self.assertEqual(worker.checkpoint_drain_options({'backend': {}}), {})
+        options = worker.checkpoint_drain_options({'append_writer': {}})
+        self.assertEqual(options, {'timeout': 120})
+        with worker.ssd_update_drain(lambda _deadline: self.session, self.runtime,
+                                     monotonic=lambda: self.elapsed, sleep=self.sleep,
+                                     **options) as confirm:
+            self.elapsed = 61
+            confirm()
+            self.elapsed = 119
+            confirm()
+            self.elapsed = 120
+            with self.assertRaises(worker.SSDUpdateDrainBusy):
+                confirm()
+        self.session.close.assert_called_once()
+
     def test_waits_for_active_work_and_keeps_admission_closed_through_handoff(self):
         self.session.try_acquire.side_effect = [False, True]
         self.session.writer_state.side_effect = ["busy", "idle", "idle"]
