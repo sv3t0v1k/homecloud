@@ -1283,6 +1283,7 @@ class RecoveryDeps(FakeDeps):
         super().__init__()
 
         self.case = case
+        self.hash_queries = []
 
         self.roles = ('db', 'backend', 'frontend', 'ingress')
 
@@ -1456,6 +1457,12 @@ class RecoveryDeps(FakeDeps):
 
             if sub[:2] == ['config', '--hash']:
                 role = sub[2]
+                self.hash_queries.append(role)
+                if role == '*':
+                    snapshot = len(self.hash_queries)
+                    return self.response(args, self.overrides.get(
+                        ('hash_batch', snapshot),
+                        '\n'.join(name + ' ' + self.ids[name] for name in self.roles)))
 
                 return self.response(
                     args, role + ' ' + self.ids[role]
@@ -5407,6 +5414,75 @@ class SSDRetentionTests(WorkerCase):
         verify.assert_not_called()
         self.assert_kept(self.kits[2])
 
+    def test_ssd_idle_archive_does_not_repeat_unneeded_runtime_qualification(self):
+        # First pass does real retention/receipt work; the next timer tick
+        # has no obsolete pair or registry and keeps all retained data intact.
+        self.archive()
+        self.base.chmod(0o750)
+        (self.base / 'status').chmod(0o750)
+        (self.base / 'inbox').chmod(0o770)
+        with mock.patch.object(worker, 'require_qualified_ssd_update_source',
+                               wraps=worker.require_qualified_ssd_update_source) as qualify, \
+                mock.patch.object(worker, 'maybe_reconcile_site_edge_after_archive',
+                                  wraps=worker.maybe_reconcile_site_edge_after_archive) as edge:
+            self.archive()
+        qualify.assert_not_called()
+        edge.assert_called_once()
+        self.assert_kept(self.kits[2])
+
+    def test_idle_optimization_refuses_pending_or_uncertain_state(self):
+        self.archive()
+        self.base.chmod(0o750)
+        (self.base / 'status').chmod(0o750)
+        (self.base / 'inbox').chmod(0o770)
+        identity = self.kits[-1][0]['candidate']
+        descriptors = worker.acquire_operation_locks()
+        self.addCleanup(worker.release_operation_locks, descriptors)
+        def idle():
+            return worker.ssd_archive_no_work(self.config, descriptors, identity)
+        self.assertTrue(idle())
+        for path in (worker.journal_path(), worker.checkpoint_intent(),
+                     self.base / 'status/current.json', self.base / 'status/archiving.json',
+                     worker.ssd_retention_path(), worker.failed_retention_path(),
+                     worker.retention_registry_path(), self.base / 'inbox/request.json',
+                     worker.site_edge_pending_path(), worker.nas_pending_state(),
+                     self.maintenance / 'maintenance.inhibit'):
+            with self.subTest(path=path.name):
+                # Even a dangling symlink is an observation of pending or
+                # ambiguous authority, never a positive absence proof.
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(path.with_name('absent-fixture'))
+                try:
+                    self.assertFalse(idle())
+                finally:
+                    path.unlink()
+        (self.base / 'inbox').chmod(0o777)
+        self.assertFalse(idle())
+        (self.base / 'inbox').chmod(0o770)
+        target = self.base / 'status' / 'archiving.json'
+        original = Path.lstat
+        def unreadable(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError('synthetic inaccessible state')
+            return original(path, *args, **kwargs)
+        with mock.patch.object(Path, 'lstat', unreadable):
+            self.assertFalse(idle())
+
+    def test_idle_optimization_does_not_infer_absence_from_untrusted_retention_path(self):
+        self.archive()
+        self.base.chmod(0o750)
+        (self.base / 'status').chmod(0o750)
+        (self.base / 'inbox').chmod(0o770)
+        identity = self.kits[-1][0]['candidate']
+        predecessor = self.kits[-2][0]['candidate']
+        roots = worker.ssd_retention_roots(self.config, predecessor)
+        # Another pair member is absent. A dangling symlink is nevertheless
+        # ambiguous retention evidence, not a fully trustworthy idle state.
+        roots['checkpoint'].symlink_to(roots['checkpoint'].with_name('missing-fixture'))
+        descriptors = worker.acquire_operation_locks()
+        self.addCleanup(worker.release_operation_locks, descriptors)
+        self.assertFalse(worker.ssd_archive_no_work(self.config, descriptors, identity))
+
     def test_ssd_archive_keeps_old_kits_if_latest_corrupted(self):
         entry, directory, _ = self.kits[-1]
         archive = directory / worker.rollback_names(entry['backup_id'])['storage_archive']
@@ -8569,6 +8645,34 @@ class UploadRuntimeQualificationTests(UploadLifecycleContractFixture):
                 self.worker_config, deps, self.lock, self.values['COMPOSE_PROJECT_NAME'],
                 roles=('backend',), expected_receipt=self.contract(), prepared_backend=True)
         self.assertEqual(deps.compose_calls, [])
+
+    def test_full_runtime_uses_two_complete_compose_hash_snapshots(self):
+        self.prepare_on()
+        deps = UploadRuntimeDeps(self, enabled=True)
+        proof = self.qualify(deps)
+        self.assertEqual(deps.hash_queries, ['*', '*'])
+        self.assertEqual({name: row['config_hash'] for name, row in proof['containers'].items()},
+                         deps.ids)
+
+    def test_full_runtime_refuses_changed_or_ambiguous_second_hash_snapshot(self):
+        self.prepare_on()
+        for change in ('changed', 'missing', 'duplicate', 'foreign', 'invalid'):
+            with self.subTest(change=change):
+                deps = UploadRuntimeDeps(self, enabled=True)
+                lines = [name + ' ' + deps.ids[name] for name in deps.roles]
+                if change == 'changed':
+                    lines[1] = 'backend ' + 'f' * 64
+                elif change == 'missing':
+                    lines.pop()
+                elif change == 'duplicate':
+                    lines.append(lines[0])
+                elif change == 'foreign':
+                    lines.append('foreign ' + 'a' * 64)
+                else:
+                    lines[1] = 'backend bad'
+                deps.overrides['hash_batch', 2] = '\n'.join(lines)
+                with self.assertRaises(worker.Refusal):
+                    self.qualify(deps)
 
     def test_on_returns_bound_readonly_evidence_and_keeps_barrier(self):
         self.prepare_on()
