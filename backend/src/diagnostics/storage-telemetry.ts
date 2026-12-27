@@ -59,6 +59,14 @@ export class StorageTelemetry {
     if(!key||!isStorageTransferRoute(method,route))return;
     const item=this.bucket(Math.floor(this.now()/1000));item.errors[key]=add(item.errors[key],1);
   }
+  historyInterval(fromSecond:number,toSecond:number):{intakeBytes:number;durableBytes:number}|null {
+    if(!Number.isSafeInteger(fromSecond)||!Number.isSafeInteger(toSecond)||fromSecond<this.started||toSecond<=fromSecond||toSecond-fromSecond>ERROR_SECONDS||toSecond!==Math.floor(this.now()/1000))return null;
+    let intakeBytes=0,durableBytes=0;
+    for(const entry of this.buckets){
+      if(entry&&entry.second>=fromSecond&&entry.second<toSecond){intakeBytes=add(intakeBytes,entry.intake);durableBytes=add(durableBytes,entry.durable);}
+    }
+    return {intakeBytes,durableBytes};
+  }
   snapshot(){
     const second=Math.floor(this.now()/1000);let intake=0,durable=0;const errors=emptyErrors();
     for(const entry of this.buckets){

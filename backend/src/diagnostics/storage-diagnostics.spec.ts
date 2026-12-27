@@ -23,6 +23,32 @@ describe('storage diagnostics read boundary',()=>{
     await expect(service.status(actor)).rejects.toBeInstanceOf(UnauthorizedException);
     expect(storage.diagnosticsAuthority).toHaveBeenCalledTimes(1);service.onModuleDestroy();
   });
+  it('rechecks authorization after history read and bounds its query',async()=>{
+    const {service,manager,user}=fixture();
+    user.role=UserRole.USER;
+    await expect(service.history(actor,'1h')).rejects.toBeInstanceOf(ForbiddenException);
+    user.role=UserRole.ADMIN;
+    manager.query.mockImplementation(async(sql:string)=>{if(sql.includes('FROM storage_history_samples')){manager.existsBy.mockResolvedValue(false);return [];}return [];});
+    await expect(service.history(actor,'7d')).rejects.toBeInstanceOf(UnauthorizedException);
+    service.onModuleDestroy();
+  });
+  it('does not queue periodic history writes while storage is busy and stops on shutdown',async()=>{
+    jest.useFakeTimers();
+    const {service,manager}=fixture();
+    let release!:()=>void;
+    const held=new Promise<void>(resolve=>{release=resolve;});
+    manager.query.mockImplementation(async(sql:string)=>{if(sql.startsWith('DELETE FROM storage_history_samples'))await held;return [];});
+    try{
+      service.onModuleInit();
+      await jest.advanceTimersByTimeAsync(60_100);
+      expect(manager.query.mock.calls.filter(([sql])=>sql.startsWith('DELETE FROM storage_history_samples'))).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(180_000);
+      expect(manager.query.mock.calls.filter(([sql])=>sql.startsWith('DELETE FROM storage_history_samples'))).toHaveLength(1);
+      service.onModuleDestroy();release();
+      await jest.advanceTimersByTimeAsync(180_000);
+      expect(manager.query.mock.calls.filter(([sql])=>sql.startsWith('DELETE FROM storage_history_samples'))).toHaveLength(1);
+    }finally{service.onModuleDestroy();release();jest.useRealTimers();}
+  });
   it('coalesces concurrent readers while missing metrics remain unavailable',async()=>{
     const {service,manager,storage}=fixture();manager.query.mockImplementation(async(sql:string)=>{if(sql.includes(' AS personal'))throw Error('SECRET private path');return [];});
     const [a,b]=await Promise.all([service.status(actor),service.status(actor)]);

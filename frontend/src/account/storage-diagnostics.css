@@ -28,3 +28,24 @@
 .storage-diagnostic-completion {display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 8px;font-variant-numeric:tabular-nums;}
 .storage-diagnostic-speed-detail {padding-top:10px;border-top:1px solid var(--divider);}
 .storage-diagnostic-speed-detail dd {flex:none;white-space:nowrap;}
+.storage-history-ranges {display:flex;flex-wrap:wrap;gap:4px;}
+.storage-history-ranges .button {min-height:44px;min-width:44px;padding-inline:12px;}
+.storage-history-ranges [aria-pressed=true] {background:color-mix(in srgb,var(--accent) 22%,var(--surface-secondary));color:var(--text-primary);border-color:var(--accent);}
+.storage-history-stats>div {display:grid;min-width:0;gap:4px;padding:12px;background:var(--surface-primary);border-radius:14px;}
+.storage-history-stats span,.storage-history-stats small {color:var(--text-secondary);font-size:12px;}
+.storage-history-stats strong {font-variant-numeric:tabular-nums;font-size:20px;overflow-wrap:anywhere;}
+.storage-history-chart {display:grid;gap:8px;min-width:0;padding:12px;background:var(--surface-primary);border:1px solid var(--border-subtle);border-radius:14px;}
+.storage-history-chart h5 {margin:0;font-size:13px;font-weight:650;}
+.storage-history-chart svg {display:block;width:100%;height:130px;}
+.storage-history-legend {display:flex;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--text-primary);}
+.storage-history-legend span:before {display:inline-block;width:10px;height:4px;content:"";margin-right:5px;border-radius:4px;background:var(--accent);}
+.storage-history-legend [data-series="1"]:before {background:#d7b87a;}
+.storage-history-chart g[data-series="0"] {stroke:var(--accent);fill:var(--accent);}
+.storage-history-chart g[data-series="1"] {stroke:#d7b87a;fill:#d7b87a;}
+.storage-history-gridline {stroke:var(--divider);stroke-width:1;}
+.storage-history-axis {display:flex;justify-content:space-between;gap:5px;font-size:11px;color:var(--text-secondary);font-variant-numeric:tabular-nums;}
+.storage-history-axis span:last-child{text-align:right;}
+.storage-history-table {overflow:auto;max-height:300px;max-width:100%;}
+.storage-history-table table {border-collapse:collapse;font-size:12px;white-space:nowrap;}
+.storage-history-table td,.storage-history-table th {text-align:left;padding:6px;border-bottom:1px solid var(--divider);}
+.storage-history summary{cursor:pointer;min-height:44px;display:list-item;padding-block:12px;}
