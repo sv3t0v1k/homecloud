@@ -121,7 +121,7 @@ function FileBrowserLayout() {
     return () => { if (frame && modalOpen) frame.inert = false }
   }, [modalOpen])
 
-  function closeTrash() { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }
+  const closeTrash = useCallback(() => { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }, [navigate, trash])
   return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider>
     <div className="app-shell ux-v2">
       {offline ? (
@@ -148,6 +148,28 @@ function FileBrowserLayout() {
 function TrashDialog({ onClose }: { onClose(): void }) {
   const [confirming, setConfirming] = useState(false)
   const ref = useDialogFocus(onClose, undefined, !confirming)
+  const closingAnimation = useRef<Animation | null>(null)
+  const animateClose = useCallback(() => {
+    if (closingAnimation.current) return
+    const overlay = ref.current?.closest<HTMLElement>('.dialog-overlay')
+    if (!overlay || typeof overlay.animate !== 'function' || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      onClose()
+      return
+    }
+    try {
+      const animation = overlay.animate([{ opacity: 1 }, { opacity: 0 }], {
+        duration: 450, easing: 'cubic-bezier(.4,0,.3,1)', fill: 'both',
+      })
+      closingAnimation.current = animation
+      const finish = () => { if (closingAnimation.current === animation) onClose() }
+      void animation.finished.then(finish, finish)
+    } catch { onClose() }
+  }, [onClose, ref])
+  useEffect(() => () => {
+    const animation = closingAnimation.current
+    closingAnimation.current = null
+    animation?.cancel()
+  }, [])
   useEffect(() => {
     const overflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
@@ -155,7 +177,7 @@ function TrashDialog({ onClose }: { onClose(): void }) {
   }, [])
   return <div className="dialog-overlay"><div aria-label="Корзина" aria-modal="true" className="dialog-surface trash-dialog" ref={ref} role="dialog" tabIndex={-1}>
     <div className="dialog-header"><h2 id="trash-dialog-heading">Корзина</h2><LiquidCloseButton aria-label="Закрыть корзину" onClick={onClose} /></div>
-    <TrashPage embedded onConfirmationChange={setConfirming} />
+    <TrashPage embedded onConfirmationChange={setConfirming} onAutoClose={animateClose} />
   </div></div>
 }
 

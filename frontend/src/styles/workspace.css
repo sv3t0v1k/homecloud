@@ -97,6 +97,44 @@
   color: #fff;
 }
 
+/* A 36px visual disc inside the unchanged 44px action target. */
+.action-menu > .icon-button {
+  position: relative;
+  isolation: isolate;
+  border-radius: 999px;
+}
+.action-menu > .icon-button:is(:hover, [aria-expanded="true"]) {
+  background: transparent;
+  border-color: transparent;
+}
+.action-menu > .icon-button::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 36px;
+  height: 36px;
+  transform: translate(-50%, -50%);
+  z-index: -1;
+  border-radius: 50%;
+  background: var(--surface-elevated);
+  opacity: 0;
+  pointer-events: none;
+}
+.action-menu > .icon-button:is(:hover, [aria-expanded="true"])::before { opacity: 1; }
+/* Thumbnail actions keep their deliberately transparent overlay. */
+.files-page .directory-grid .file-actions .action-menu > .icon-button::before { opacity: 0; }
+
+@media (min-width: 701px) {
+  .files-page .directory-list:not(.directory-grid) .file-actions {
+    padding-inline: 8px;
+    text-align: right;
+  }
+}
+@media (min-width: 701px) and (hover: hover) and (pointer: fine) {
+  .files-page .directory-list:not(.directory-grid) .directory-header th:last-child { width: 68px; }
+}
+
 /* Preview only on capable tiles. Fine pointer hover reveals the eye;
    keyboard focus makes it visible even with the pointer elsewhere. */
 @media (hover: hover) and (pointer: fine) {
