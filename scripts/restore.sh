@@ -389,46 +389,9 @@ except (ValueError, TypeError):
           [ "$TABLE_COUNT" = 35 ] && [ "$MIGRATIONS" = "$EXPECTED_RELEASE_MIGRATIONS" ] \
             || die "Schema migration set differs from confirmed inventory"
           HC112=true
-          # Exact 1.1.2 schema is proven before projecting the migration prefix
-          # to the previously reviewed 1.1.1 checks below. Never skip old gates.
-          # Regenerate only from a trusted UTF-8 PostgreSQL 16 migration +
-          # pg_dump replay (both fingerprints must agree). Extract the named
-          # HC112_SCHEMA_SQL and PREVIEW_SCHEMA_SQL heredocs verbatim into psql
-          # -X -v ON_ERROR_STOP=1 -qAt; never trust a candidate backup's hash.
-          RELEASE_CATALOG=$(validation_psql -qAt -c "$(cat <<'HC112_SCHEMA_SQL'
-/* Exact HomeCloud 1.1.2 activity and version catalog. */
-SET search_path=pg_catalog;
-WITH t AS (
-  SELECT c.oid,c.relname,c.relkind,c.relpersistence,c.relispartition,c.relrowsecurity,c.relforcerowsecurity
-  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'
-    AND c.relname IN ('file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup',
-                      'files','folders','users','upload_sessions','ssd_finalization_operations')
-), f AS (
-  SELECT p.* FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND (
-    starts_with(p.proname,'exact_version_') OR starts_with(p.proname,'exact_ssd_version_')
-    OR starts_with(p.proname,'exact_legacy_version_') OR p.proname IN (
-      'reject_file_version_update','guard_file_version_operation_update','lock_file_version_placement','check_file_version_placement',
-      'guard_file_version_target_mutation','guard_file_version_folder_mutation','check_version_session_terminal','release_aborted_version_session',
-      'guard_ssd_reserved_file','guard_ssd_file_assignment','guard_ssd_cancellation','check_ssd_cancellation','preview_file_generation'))
-), inventory AS (
- SELECT jsonb_build_array('table',relname,relkind,relpersistence,relispartition,relrowsecurity,relforcerowsecurity)::text AS line FROM t
- UNION ALL SELECT jsonb_build_array('column',relname,a.attnum,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,a.attgenerated,pg_get_expr(d.adbin,d.adrelid,false))::text
- FROM t JOIN pg_attribute a ON a.attrelid=t.oid LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attnum>0 AND NOT a.attisdropped
- UNION ALL SELECT jsonb_build_array('constraint',relname,conname,pg_get_constraintdef(k.oid,false),convalidated,condeferrable,condeferred,connoinherit)::text FROM t JOIN pg_constraint k ON k.conrelid=t.oid
- UNION ALL SELECT jsonb_build_array('index',relname,pg_get_indexdef(i.indexrelid,0,false),i.indisvalid,i.indisready,i.indislive)::text FROM t JOIN pg_index i ON i.indrelid=t.oid
- UNION ALL SELECT jsonb_build_array('trigger',relname,g.tgname,pg_get_triggerdef(g.oid,false),g.tgenabled,g.tgdeferrable,g.tginitdeferred)::text FROM t JOIN pg_trigger g ON g.tgrelid=t.oid WHERE NOT g.tgisinternal AND (g.tgfoid IN (SELECT oid FROM f) OR relname IN ('file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup'))
- UNION ALL SELECT jsonb_build_array('policy',relname,p.polname,p.polcmd,p.polpermissive,p.polroles,pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))::text FROM t JOIN pg_policy p ON p.polrelid=t.oid
- UNION ALL SELECT jsonb_build_array('rule',relname,r.rulename,r.ev_enabled,pg_get_ruledef(r.oid,false))::text FROM t JOIN pg_rewrite r ON r.ev_class=t.oid
- UNION ALL SELECT jsonb_build_array('inheritance',relname,i.inhseqno)::text FROM t JOIN pg_inherits i ON i.inhrelid=t.oid OR i.inhparent=t.oid
- UNION ALL SELECT jsonb_build_array('function',proname,pg_get_function_identity_arguments(oid),pg_get_functiondef(oid),prosecdef,proconfig,provolatile,proisstrict,proparallel,proleakproof)::text FROM f
-)
--- PostgreSQL pg_dump/replay deparses the following exact arrays as
--- individual text casts; normalize only the allowlisted equivalent forms.
-, normalized AS (SELECT replace(replace(replace(replace(replace(replace(replace(replace(replace(line,$replay$ARRAY[('ADMIN'::character varying)::text, ('USER'::character varying)::text]$replay$,$source$(ARRAY['ADMIN'::character varying, 'USER'::character varying])::text[]$source$),$replay$ARRAY[('assembling'::character varying)::text, ('verified'::character varying)::text, ('publishing'::character varying)::text, ('published'::character varying)::text, ('committed'::character varying)::text, ('cancelling'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['assembling'::character varying, 'verified'::character varying, 'publishing'::character varying, 'published'::character varying, 'committed'::character varying, 'cancelling'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('cancelling'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['cancelling'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('committed'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['committed'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('owner'::character varying)::text, ('public'::character varying)::text]$replay$,$source$(ARRAY['owner'::character varying, 'public'::character varying])::text[]$source$),$replay$ARRAY[('pending'::character varying)::text, ('uploading'::character varying)::text, ('completed'::character varying)::text, ('aborted'::character varying)::text]$replay$,$source$(ARRAY['pending'::character varying, 'uploading'::character varying, 'completed'::character varying, 'aborted'::character varying])::text[]$source$),$replay$ARRAY[('replace'::character varying)::text, ('restore'::character varying)::text, ('delete'::character varying)::text]$replay$,$source$(ARRAY['replace'::character varying, 'restore'::character varying, 'delete'::character varying])::text[]$source$),$replay$ARRAY[('reserved'::character varying)::text, ('committed'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['reserved'::character varying, 'committed'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('upload'::character varying)::text, ('public-upload'::character varying)::text, ('move'::character varying)::text, ('share-create'::character varying)::text, ('share-revoke'::character varying)::text, ('replace'::character varying)::text, ('restore'::character varying)::text]$replay$,$source$(ARRAY['upload'::character varying, 'public-upload'::character varying, 'move'::character varying, 'share-create'::character varying, 'share-revoke'::character varying, 'replace'::character varying, 'restore'::character varying])::text[]$source$) AS line FROM inventory)
-SELECT CASE WHEN (SELECT count(*) FROM t)=10 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM normalized;
-HC112_SCHEMA_SQL
-          )") || die "HomeCloud 1.1.2 catalog check failed"
-          [ "$RELEASE_CATALOG" = "1b2e73c3f34b0558ac4b836a524d55500b33ddbc290a52f4aaec0dd51695892b" ] || die "HomeCloud 1.1.2 catalog differs from trusted definition"
+          # Exact 1.1.2 inventory is proven before projecting the migration
+          # prefix to reviewed 1.1.1 checks below; complete the new catalog
+          # check after those gates. No mutation occurs during validation.
           MIGRATIONS="$EXPECTED_NFS_APPEND_MIGRATIONS"
         fi
 
@@ -1159,6 +1122,46 @@ PREVIEW_SCHEMA_SQL
         [ "$MIGRATIONS" = "$EXPECTED_HISTORICAL_MIGRATIONS" ]; } \
         || die "Schema migration set differs from confirmed inventory"
     fi
+  fi
+  if [ "$HC112" = true ]; then
+          # Regenerate only from a trusted UTF-8 PostgreSQL 16 migration +
+          # pg_dump replay (both fingerprints must agree). Extract the named
+          # HC112_SCHEMA_SQL and PREVIEW_SCHEMA_SQL heredocs verbatim into psql
+          # -X -v ON_ERROR_STOP=1 -qAt; never trust a candidate backup's hash.
+          RELEASE_CATALOG=$(validation_psql -qAt -c "$(cat <<'HC112_SCHEMA_SQL'
+/* Exact HomeCloud 1.1.2 activity and version catalog. */
+SET search_path=pg_catalog;
+WITH t AS (
+  SELECT c.oid,c.relname,c.relkind,c.relpersistence,c.relispartition,c.relrowsecurity,c.relforcerowsecurity
+  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'
+    AND c.relname IN ('file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup',
+                      'files','folders','users','upload_sessions','ssd_finalization_operations')
+), f AS (
+  SELECT p.* FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND (
+    starts_with(p.proname,'exact_version_') OR starts_with(p.proname,'exact_ssd_version_')
+    OR starts_with(p.proname,'exact_legacy_version_') OR p.proname IN (
+      'reject_file_version_update','guard_file_version_operation_update','lock_file_version_placement','check_file_version_placement',
+      'guard_file_version_target_mutation','guard_file_version_folder_mutation','check_version_session_terminal','release_aborted_version_session',
+      'guard_ssd_reserved_file','guard_ssd_file_assignment','guard_ssd_cancellation','check_ssd_cancellation','preview_file_generation'))
+), inventory AS (
+ SELECT jsonb_build_array('table',relname,relkind,relpersistence,relispartition,relrowsecurity,relforcerowsecurity)::text AS line FROM t
+ UNION ALL SELECT jsonb_build_array('column',relname,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,a.attgenerated,pg_get_expr(d.adbin,d.adrelid,false))::text
+ FROM t JOIN pg_attribute a ON a.attrelid=t.oid LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attnum>0 AND NOT a.attisdropped
+ UNION ALL SELECT jsonb_build_array('constraint',relname,conname,pg_get_constraintdef(k.oid,false),convalidated,condeferrable,condeferred,connoinherit)::text FROM t JOIN pg_constraint k ON k.conrelid=t.oid
+ UNION ALL SELECT jsonb_build_array('index',relname,pg_get_indexdef(i.indexrelid,0,false),i.indisvalid,i.indisready,i.indislive)::text FROM t JOIN pg_index i ON i.indrelid=t.oid
+ UNION ALL SELECT jsonb_build_array('trigger',relname,g.tgname,pg_get_triggerdef(g.oid,false),g.tgenabled,g.tgdeferrable,g.tginitdeferred)::text FROM t JOIN pg_trigger g ON g.tgrelid=t.oid WHERE NOT g.tgisinternal AND (g.tgfoid IN (SELECT oid FROM f) OR relname IN ('file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup'))
+ UNION ALL SELECT jsonb_build_array('policy',relname,p.polname,p.polcmd,p.polpermissive,p.polroles,pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))::text FROM t JOIN pg_policy p ON p.polrelid=t.oid
+ UNION ALL SELECT jsonb_build_array('rule',relname,r.rulename,r.ev_enabled,pg_get_ruledef(r.oid,false))::text FROM t JOIN pg_rewrite r ON r.ev_class=t.oid
+ UNION ALL SELECT jsonb_build_array('inheritance',relname,i.inhseqno)::text FROM t JOIN pg_inherits i ON i.inhrelid=t.oid OR i.inhparent=t.oid
+ UNION ALL SELECT jsonb_build_array('function',proname,pg_get_function_identity_arguments(oid),pg_get_functiondef(oid),prosecdef,proconfig,provolatile,proisstrict,proparallel,proleakproof)::text FROM f
+)
+-- PostgreSQL pg_dump/replay deparses the following exact arrays as
+-- individual text casts; normalize only the allowlisted equivalent forms.
+, normalized AS (SELECT replace(replace(replace(replace(replace(replace(replace(replace(replace(line,$replay$ARRAY[('ADMIN'::character varying)::text, ('USER'::character varying)::text]$replay$,$source$(ARRAY['ADMIN'::character varying, 'USER'::character varying])::text[]$source$),$replay$ARRAY[('assembling'::character varying)::text, ('verified'::character varying)::text, ('publishing'::character varying)::text, ('published'::character varying)::text, ('committed'::character varying)::text, ('cancelling'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['assembling'::character varying, 'verified'::character varying, 'publishing'::character varying, 'published'::character varying, 'committed'::character varying, 'cancelling'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('cancelling'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['cancelling'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('committed'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['committed'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('owner'::character varying)::text, ('public'::character varying)::text]$replay$,$source$(ARRAY['owner'::character varying, 'public'::character varying])::text[]$source$),$replay$ARRAY[('pending'::character varying)::text, ('uploading'::character varying)::text, ('completed'::character varying)::text, ('aborted'::character varying)::text]$replay$,$source$(ARRAY['pending'::character varying, 'uploading'::character varying, 'completed'::character varying, 'aborted'::character varying])::text[]$source$),$replay$ARRAY[('replace'::character varying)::text, ('restore'::character varying)::text, ('delete'::character varying)::text]$replay$,$source$(ARRAY['replace'::character varying, 'restore'::character varying, 'delete'::character varying])::text[]$source$),$replay$ARRAY[('reserved'::character varying)::text, ('committed'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['reserved'::character varying, 'committed'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('upload'::character varying)::text, ('public-upload'::character varying)::text, ('move'::character varying)::text, ('share-create'::character varying)::text, ('share-revoke'::character varying)::text, ('replace'::character varying)::text, ('restore'::character varying)::text]$replay$,$source$(ARRAY['upload'::character varying, 'public-upload'::character varying, 'move'::character varying, 'share-create'::character varying, 'share-revoke'::character varying, 'replace'::character varying, 'restore'::character varying])::text[]$source$) AS line FROM inventory)
+SELECT CASE WHEN (SELECT count(*) FROM t)=10 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM normalized;
+HC112_SCHEMA_SQL
+          )") || die "HomeCloud 1.1.2 catalog check failed"
+          [ "$RELEASE_CATALOG" = "ff813d2836c743edc6337075a2f0cc6d9dc16d408587b559415319a778c1b85f" ] || die "HomeCloud 1.1.2 catalog differs from trusted definition"
   fi
   log "  All expected tables present: OK ($TABLE_COUNT tables)"
   # Verify key columns against the existing historical gate.

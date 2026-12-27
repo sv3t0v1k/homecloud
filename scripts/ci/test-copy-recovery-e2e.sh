@@ -930,7 +930,7 @@ validator_sql -c "
 test "$(validator_sql -c \
   "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
 
-echo "=== VALIDATOR CASE 2: CURRENT 29-TABLE SCHEMA ==="
+echo "=== VALIDATOR CASE 2: CURRENT 35-TABLE SCHEMA ==="
 
 validate_restored_database current
 
@@ -1059,14 +1059,14 @@ validator_sql -c '
 echo "=== VALIDATOR PREVIEW: MISSING IDENTITY COLUMN ==="
 
 validator_sql -c '
-  ALTER TABLE files DROP COLUMN "contentSha256";
+  ALTER TABLE files RENAME COLUMN "contentSha256" TO "fixtureMissingContentSha256";
 ' >/dev/null
 
 validator_refuses current \
   "Current schema preview identity columns are missing"
 
 validator_sql -c '
-  ALTER TABLE files ADD COLUMN "contentSha256" varchar(64);
+  ALTER TABLE files RENAME COLUMN "fixtureMissingContentSha256" TO "contentSha256";
 ' >/dev/null
 
 echo "=== VALIDATOR PREVIEW: DISABLED SECURITY TRIGGER ==="
@@ -1329,7 +1329,14 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "CreateNfsAppendOperations1792833400000");
+        assert.equal(row.name, "StorageAnalyzerIndexes1792833800000");
+        for (const migration of ["StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
+          const [current] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+          assert.equal(current.name, migration);
+          await db.undoLastMigration({ transaction: "all" });
+        }
+        const [nfs] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(nfs.name, "CreateNfsAppendOperations1792833400000");
         await db.undoLastMigration({ transaction: "all" });
         const [favorites] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(favorites.name, "CreateUserFavorites1792833300000");
@@ -1489,7 +1496,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_52_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_57_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
