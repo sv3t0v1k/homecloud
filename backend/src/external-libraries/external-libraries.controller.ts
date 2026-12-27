@@ -163,27 +163,16 @@ export class ExternalLibrariesController {
       "status",
     );
   }
-  @Post(":id/manage/captures/:operationId/:action")
+  @Post(":id/manage/captures/:operationId/chunk")
   @HttpCode(200)
   @Header("Cache-Control", "private, no-store")
-  replacementCaptureAction(
+  replacementCaptureChunk(
     @Req() req: AccountRequest,
     @Param("id") id: string,
     @Param("operationId") operationId: string,
-    @Param("action") action: string,
   ) {
     if (Object.keys(req.query ?? {}).length !== 0)
       throw new BadRequestException();
-    if (action === "finish")
-      return this.libraries.finishReplacementCapture(req.user, id, operationId);
-    if (action === "cancel" || action === "resume" || action === "verify")
-      return this.libraries.replacementCaptureAction(
-        req.user,
-        id,
-        operationId,
-        action,
-      );
-    if (action !== "chunk") throw new NotFoundException();
     const occurrences = (name: string) =>
       req.rawHeaders.filter((v, i) => i % 2 === 0 && v.toLowerCase() === name)
         .length;
@@ -228,6 +217,29 @@ export class ExternalLibrariesController {
       { offset: Number(offset), bytes: Number(length), sha256, body: req },
     );
   }
+  @Post(":id/manage/captures/:operationId/:action")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  replacementCaptureAction(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("operationId") operationId: string,
+    @Param("action") action: string,
+  ) {
+    if (Object.keys(req.query ?? {}).length !== 0)
+      throw new BadRequestException();
+    if (action === "finish")
+      return this.libraries.finishReplacementCapture(req.user, id, operationId);
+    if (action === "cancel" || action === "resume" || action === "verify")
+      return this.libraries.replacementCaptureAction(
+        req.user,
+        id,
+        operationId,
+        action,
+      );
+    throw new NotFoundException();
+  }
+
   @Post(":id/manage/replace")
   @HttpCode(200)
   @Header("Cache-Control", "private, no-store")

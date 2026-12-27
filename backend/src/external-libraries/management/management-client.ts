@@ -320,6 +320,7 @@ export type CaptureReceipt = {
     | "busy"
     | "conflict"
     | "rejected"
+    | "verifying"
     | "allocating"
     | "pending"
     | "committing"
@@ -702,6 +703,7 @@ export class ManagementAuthorityClient {
         "busy",
         "conflict",
         "rejected",
+        "verifying",
         "allocating",
         "pending",
         "committing",

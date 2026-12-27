@@ -7,30 +7,26 @@ type LiquidCloseButtonProps = {
   disabled?: boolean
   className?: string
   title?: string
-  compact?: boolean
 }
 
 export const LiquidCloseButton = forwardRef<
   HTMLButtonElement,
   LiquidCloseButtonProps
 >(function LiquidCloseButton(
-  { 'aria-label': ariaLabel, onClick, disabled, className, title, compact=false },
+  { 'aria-label': ariaLabel, onClick, disabled, className, title },
   ref,
 ) {
   return (
     <button
       aria-label={ariaLabel}
-      className={`icon-button liquid-close-button${compact ? " liquid-close-button--compact" : ""}${className ? ` ${className}` : ''}`}
+      className={`icon-button liquid-close-button liquid-close-button--compact${className ? ` ${className}` : ''}`}
       disabled={disabled}
       onClick={onClick}
       ref={ref}
-      title={title}
+      title={title ?? ariaLabel}
       type="button"
     >
       <Icon name="close" />
-      {!compact&&<span className="liquid-close-label" aria-hidden="true">
-        Закрыть
-      </span>}
     </button>
   )
 })

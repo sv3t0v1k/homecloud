@@ -92,7 +92,7 @@
   .ux-v2 .spotlight-launcher-slot > .global-search-launcher,
   .ux-v2 .files-page .directory-toolbar .view-switch,
   .ux-v2 .workspace-dock .trash-launcher,
-  .ux-v2 .dialog-surface .dialog-header > .liquid-close-button,
+  .ux-v2 .dialog-surface .dialog-header > .liquid-close-button:not(.liquid-close-button--compact),
   .ux-v2 .liquid-selection-dock .selection-dock-action {
     background: var(--lg-sheen), var(--lg-control);
     border-color: rgb(244 255 221 / 35%);

@@ -686,7 +686,8 @@ pg(
       const view = await enable();
       replacementAvailable = true;
       const operationId = randomUUID(),
-        data = Buffer.from("abcdef"),
+        first = Buffer.alloc(8 * 1024 ** 2, 97),
+        data = Buffer.concat([first, Buffer.from("def")]),
         sourceId = libraryPathKey(["target"]),
         p = path + "/manage/captures",
         session = p + "/" + operationId;
@@ -711,6 +712,13 @@ pg(
         )[0].management_pending,
       ).toBeNull();
       await auth("get", session, 2).expect(404);
+      await auth("get", path + "/manage/" + operationId).expect(404);
+      expect(
+        await db.query(
+          "SELECT 1 FROM external_library_management_refusals WHERE operation_id=$1",
+          [operationId],
+        ),
+      ).toHaveLength(0);
       const chunk = (offset: number, part: Buffer, user = 1) =>
         auth("post", session + "/chunk", user)
           .set("Content-Type", "application/octet-stream")
@@ -720,17 +728,15 @@ pg(
             createHash("sha256").update(part).digest("hex"),
           )
           .send(part);
-      await chunk(0, Buffer.from("abc"), 2).expect(404);
-      expect((await chunk(0, Buffer.from("abc")).expect(200)).body.offset).toBe(
-        3,
+      await chunk(0, first, 2).expect(404);
+      expect((await chunk(0, first).expect(200)).body.offset).toBe(first.length);
+      expect((await auth("get", session).expect(200)).body.offset).toBe(
+        first.length,
       );
-      expect((await auth("get", session).expect(200)).body.offset).toBe(3);
-      expect((await chunk(0, Buffer.from("abc")).expect(200)).body.offset).toBe(
-        3,
-      );
-      expect((await chunk(3, Buffer.from("def")).expect(200)).body.offset).toBe(
-        6,
-      );
+      expect((await chunk(0, first).expect(200)).body.offset).toBe(first.length);
+      expect(
+        (await chunk(first.length, Buffer.from("def")).expect(200)).body.offset,
+      ).toBe(data.length);
       expect(
         (
           await auth("post", session + "/verify")
@@ -761,6 +767,76 @@ pg(
           )
         )[0].phase,
       ).toBe("finished");
+    });
+    it("revoked folder manage ACL blocks further capture bytes and verify, allows exact cancel", async () => {
+      const [row] = await db.query(
+        "SELECT generation,revision::text FROM external_libraries WHERE id=$1",
+        [id],
+      );
+      snapshot = {
+        sourceIdentity: identity,
+        entries: [
+          { path: ["target"], kind: "file", identity: "file", size: 3 },
+        ],
+      };
+      await new SqlLibrarySnapshotStore(db, {
+        id,
+        generation: row.generation,
+        revision: row.revision,
+      }).publish(id, snapshot);
+      const view = await enable();
+      replacementAvailable = true;
+      const operationId = randomUUID(),
+        data = Buffer.from("abc"),
+        sourceId = libraryPathKey(["target"]),
+        p = path + "/manage/captures",
+        session = p + "/" + operationId;
+      await auth("post", p)
+        .send({
+          operationId,
+          operation: "replace",
+          sourceId,
+          expectedGeneration: view.generation,
+          contentBytes: data.length,
+          contentSha256: createHash("sha256").update(data).digest("hex"),
+        })
+        .expect(200);
+      await db.query(
+        "UPDATE external_library_acl SET manage_users=ARRAY[]::integer[] WHERE library_id=$1",
+        [id],
+      );
+      await auth("post", session + "/resume")
+        .send({})
+        .expect(404);
+      await auth("post", session + "/chunk")
+        .set("Content-Type", "application/octet-stream")
+        .set("X-Replacement-Offset", "0")
+        .set(
+          "X-Replacement-Sha256",
+          createHash("sha256").update(data).digest("hex"),
+        )
+        .send(data)
+        .expect(404);
+      await auth("post", session + "/verify")
+        .send({})
+        .expect(404);
+      expect((await auth("get", session).expect(200)).body.offset).toBe(0);
+      expect(
+        (
+          await auth("post", session + "/cancel")
+            .send({})
+            .expect(200)
+        ).body.state,
+      ).toBe("cancelled");
+      expect(
+        (
+          await db.query(
+            "SELECT phase FROM external_library_replacement_captures WHERE operation_id=$1",
+            [operationId],
+          )
+        )[0].phase,
+      ).toBe("cancelled");
+      expect(snapshot.entries[0].identity).toBe("file");
     });
     it("revocation before the resumable commit leaves the original intact", async () => {
       const [row] = await db.query(

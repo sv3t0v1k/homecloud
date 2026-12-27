@@ -231,7 +231,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 elif set(body)!={"operationId"} or not valid_uuid(body["operationId"]):
                     self._reply(400,{"error":"invalid capture"});return
                 else:
-                    method={"status":a.replacement_status,"verify":a.verify_replacement,"cancel":a.cancel_replacement}[action]
+                    method={"status":a.replacement_status,"verify":a.start_verify_replacement,"cancel":a.cancel_replacement}[action]
                     result=method(body["operationId"])
             elif self.path=="/v1/replace":
                 verify=getattr(self.server.binding,"verify_source",None)

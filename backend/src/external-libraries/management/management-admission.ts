@@ -743,6 +743,49 @@ export class ManagementAdmission {
       return record;
     });
   }
+  async authorizeCapture(
+    actor: UserInfo,
+    id: string,
+    capture: Capture,
+    cap: VerifiedManagementCapability,
+  ) {
+    return this.db.transaction(async (m) => {
+      await assertNfsActor(m, actor);
+      await requireSsdUpdateAdmission(m);
+      const row = await lockLibrary(m, id);
+      await lockOperation(m, capture.operation_id);
+      const [current] = await m.query<Capture[]>(
+        "SELECT * FROM external_library_replacement_captures WHERE operation_id=$1",
+        [capture.operation_id],
+      );
+      if (
+        !current ||
+        current.phase !== "active" ||
+        current.owner_id !== actor.userId ||
+        current.library_id !== id ||
+        current.source_identity !== row.source_identity ||
+        current.authority_fingerprint !== capture.authority_fingerprint ||
+        !row.enabled ||
+        !row.management_enabled
+      )
+        denied();
+      const proof = verifyCapability(row, cap);
+      const { src, parent, dest } = await this.prepare(m, row, actor, {
+        ...current.client_input,
+        expectedGeneration: row.generation!,
+      });
+      if (
+        !src ||
+        !parent ||
+        !dest ||
+        !samePath(src.path, current.request.source ?? []) ||
+        nativeOf(proof, src) !== current.request.expectedSource ||
+        nativeOf(proof, parent) !== current.request.expectedSourceParent ||
+        nativeOf(proof, dest) !== current.request.expectedDestinationParent
+      )
+        changed();
+    });
+  }
   async touchCapture(
     capture: Capture,
     phase: "active" | "cancelled" | "finished" = "active",
@@ -974,6 +1017,14 @@ export class ManagementAdmission {
       const op = await journal(m, operationId);
       const refused = await refusal(m, operationId);
       if (!op) {
+        // A resumable capture is not a namespace operation yet. Its own
+        // status API owns the durable pointer; generic status must never
+        // create a negative tombstone for it (including a guessed UUID).
+        const captures = await m.query(
+          "SELECT 1 FROM external_library_replacement_captures WHERE operation_id=$1",
+          [operationId],
+        );
+        if (captures.length) denied();
         if (
           refused &&
           (refused.library_id !== id || refused.owner_id !== actor.userId)

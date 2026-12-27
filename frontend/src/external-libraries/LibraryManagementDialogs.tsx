@@ -21,7 +21,7 @@ function ManagementDialogShell({title,busy,close,children}:{title:string;busy:bo
   const id=useId(),closeRef=useRef<HTMLButtonElement>(null)
   const ref=useDialogFocus(()=>{if(!busy)close()},closeRef)
   return <div className="dialog-overlay"><div ref={ref} className="dialog-surface liquid-settings-dialog library-management-dialog" role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1}>
-    <header className="dialog-header"><h2 id={id}>{title}</h2><LiquidCloseButton compact ref={closeRef} aria-label="Закрыть" disabled={busy} onClick={close}/></header>
+    <header className="dialog-header"><h2 id={id}>{title}</h2><LiquidCloseButton ref={closeRef} aria-label="Закрыть" disabled={busy} onClick={close}/></header>
     <div className="dialog-body">{children}</div>
   </div></div>
 }

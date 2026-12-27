@@ -4,6 +4,7 @@ import io
 import os
 import pathlib
 import tempfile
+import time
 import unittest
 import uuid
 
@@ -85,19 +86,19 @@ class AuthorityTest(unittest.TestCase):
     def test_resumable_replacement_reopens_durable_cursor_without_namespace_fence(self):
         original=self.file('a',b'first')
         self.file('b',b'unrelated')
-        req=self.replacement('a',b'abcdef')
+        first=b'a'*(8*1024**2);req=self.replacement('a',first+b'def')
         self.assertEqual(self.a.begin_replacement(req)['state'],'receiving')
-        self.assertEqual(self.a.append_replacement(req['operationId'],0,hashlib.sha256(b'abc').hexdigest(),b'abc')['offset'],3)
+        self.assertEqual(self.a.append_replacement(req['operationId'],0,hashlib.sha256(first).hexdigest(),first)['offset'],len(first))
         self.tear_open()
-        self.assertEqual(self.a.replacement_status(req['operationId'])['offset'],3)
-        self.assertEqual(self.a.append_replacement(req['operationId'],0,hashlib.sha256(b'abc').hexdigest(),b'abc')['offset'],3)
+        self.assertEqual(self.a.replacement_status(req['operationId'])['offset'],len(first))
+        self.assertEqual(self.a.append_replacement(req['operationId'],0,hashlib.sha256(first).hexdigest(),first)['offset'],len(first))
         self.assertEqual(self.a.execute(self.move('b','c'))['state'],'done')
         self.assertEqual(identity_at(self.root/'a'),original)
-        self.assertEqual(self.a.append_replacement(req['operationId'],3,hashlib.sha256(b'def').hexdigest(),b'def')['offset'],6)
+        self.assertEqual(self.a.append_replacement(req['operationId'],len(first),hashlib.sha256(b'def').hexdigest(),b'def')['offset'],len(first)+3)
         staged=self.a.verify_replacement(req['operationId'])
         self.assertEqual(staged['state'],'captured')
         self.assertEqual(self.a.commit_resumable_replacement(req,staged['identity'])['state'],'done')
-        self.assertEqual((self.root/'a').read_bytes(),b'abcdef')
+        self.assertEqual((self.root/'a').read_bytes(),first+b'def')
         self.assertEqual((self.root/TRASH/req['operationId']).read_bytes(),b'first')
 
     def test_resumable_capture_rejects_bad_digest_and_preserves_original(self):
@@ -138,7 +139,12 @@ class AuthorityTest(unittest.TestCase):
             if n==64:self.tear_open()
             self.assertEqual(self.a.append_replacement(operation,n*len(part),sha,part)['offset'],(n+1)*len(part))
         self.assertEqual(identity_at(self.root/'a'),original)
-        stage=self.a.verify_replacement(operation)
+        self.assertEqual(self.a.start_verify_replacement(operation)['state'],'verifying')
+        for _ in range(600):
+            stage=self.a.replacement_status(operation)
+            if stage['state']!='verifying':break
+            self.assertLessEqual(stage['offset'],req['contentBytes'])
+            time.sleep(.02)
         self.assertEqual(stage['state'],'captured')
         self.assertEqual(self.a.commit_resumable_replacement(req,stage['identity'])['state'],'done')
         with open(self.root/'a','rb') as f:self.assertEqual(hashlib.file_digest(f,'sha256').hexdigest(),digest.hexdigest())

@@ -601,7 +601,7 @@
 and (min-width: 601px) {
   .ux-v2 .trash-dialog > .dialog-header {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 128px;
+    grid-template-columns: minmax(0, 1fr) var(--liquid-close-size);
     align-items: center;
   }
 
@@ -612,8 +612,8 @@ and (min-width: 601px) {
 
   .ux-v2 .trash-dialog > .dialog-header
   > .liquid-close-button:is(:hover, :focus-visible) {
-    width: var(--liquid-close-expanded-width);
-    gap: 8px;
+    width: var(--liquid-close-size);
+    gap: 0;
 
     background-color: var(--surface-elevated);
 
@@ -720,13 +720,13 @@ and (min-width: 601px) {
 @media (hover: hover) and (pointer: fine)
 and (min-width: 601px) {
   .ux-v2 .preview-dialog > .dialog-header {
-    grid-template-columns: minmax(0, 1fr) 128px;
+    grid-template-columns: minmax(0, 1fr) var(--liquid-close-size);
   }
 
   .ux-v2 .preview-dialog > .dialog-header
   > .liquid-close-button:is(:hover, :focus-visible) {
-    width: var(--liquid-close-expanded-width);
-    gap: 8px;
+    width: var(--liquid-close-size);
+    gap: 0;
 
     background-color: var(--surface-elevated);
 
@@ -1019,14 +1019,14 @@ and (min-width: 601px) {
 @media (hover: hover) and (pointer: fine)
 and (min-width: 601px) {
   .ux-v2 .liquid-operation-dialog > .dialog-header {
-    grid-template-columns: minmax(0, 1fr) 128px;
+    grid-template-columns: minmax(0, 1fr) var(--liquid-close-size);
   }
 
   .ux-v2 .liquid-operation-dialog
   > .dialog-header
   > .liquid-close-button:is(:hover, :focus-visible) {
-    width: var(--liquid-close-expanded-width);
-    gap: 8px;
+    width: var(--liquid-close-size);
+    gap: 0;
 
     background-color: var(--surface-elevated);
 
@@ -1258,15 +1258,15 @@ and (min-width: 601px) {
 @media (hover: hover) and (pointer: fine)
 and (min-width: 601px) {
   .liquid-settings-dialog > .dialog-header {
-    grid-template-columns: minmax(0, 1fr) 128px;
+    grid-template-columns: minmax(0, 1fr) var(--liquid-close-size);
   }
 
   .liquid-settings-dialog > .dialog-header
   > .liquid-close-button:not(:disabled):is(
     :hover, :focus-visible
   ) {
-    width: var(--liquid-close-expanded-width);
-    gap: 8px;
+    width: var(--liquid-close-size);
+    gap: 0;
 
     background-color: var(--surface-elevated);
 
@@ -1620,3 +1620,25 @@ and (min-width: 601px) {
 .version-collision-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
 .version-collision-actions .button--primary { grid-column:1/-1; }
 .version-collision-actions button { min-width:0; white-space:normal; }
+
+/* Shared fixed circular close control, never expands or shifts its icon.
+   Keep the neutral background independent from the tinted glass action pills. */
+.dialog-surface .liquid-close-button--compact,
+.ux-v2 .dialog-surface .liquid-close-button--compact,
+.ux-v2 .dialog-surface .dialog-header > .liquid-close-button--compact,
+.ux-v2 .dialog-surface .liquid-close-button--compact:is(:hover,:focus-visible),
+.liquid-settings-dialog > .dialog-header > .liquid-close-button--compact:not(:disabled):is(:hover,:focus-visible) {
+  display:grid;place-items:center;box-sizing:border-box;
+  width:var(--liquid-close-size);min-width:var(--liquid-close-size);max-width:var(--liquid-close-size);
+  height:var(--liquid-close-size);flex:0 0 var(--liquid-close-size);
+  padding:0;gap:0;border-radius:50%;border:1px solid transparent;
+  background:rgb(128 128 128 / 13%);box-shadow:none;
+  color:var(--text-primary);
+  transition:background-color var(--liquid-close-fade-motion);
+}
+.ux-v2 .dialog-surface .liquid-close-button--compact:not(:disabled):is(:hover,:focus-visible),
+.dialog-surface .liquid-close-button--compact:not(:disabled):is(:hover,:focus-visible) {
+  border-color:transparent;background:rgb(128 128 128 / 24%);box-shadow:none;
+}
+.liquid-close-button--compact > svg {width:var(--liquid-close-icon-size);height:var(--liquid-close-icon-size);}
+@media (prefers-reduced-motion:reduce){.dialog-surface .liquid-close-button--compact{transition:none;}}

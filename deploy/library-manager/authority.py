@@ -208,6 +208,11 @@ class Authority:
         self._lock = threading.RLock()
         self._closed = False
         self._active_capture = set()
+        self._cancel_capture = set()
+        self._verify_threads = {}
+        self._verify_progress = {}
+        self._verify_progress_clock = {}
+        self._stopping=False
         self._allocation_lock = threading.Lock()
         with self._verified():
             pass
@@ -273,6 +278,11 @@ class Authority:
             yield fd, root_mount
 
     def close(self):
+        with self._lock:
+            threads=list(self._verify_threads.items())
+            self._stopping=True
+        # Background verification cooperatively stops between bounded reads.
+        for _,thread in threads: thread.join()
         with self._lock:
             if not self._closed:
                 self.db.close()
@@ -562,6 +572,9 @@ class Authority:
             if row and row[1]=="allocating" and operation_id not in self._active_capture:
                 return self._discard_capture(operation_id,row)
             if self._get(operation_id): return self._capture_response(operation_id,"pending")
+            if operation_id in self._verify_threads and row and row[1]=="receiving":
+                state="verifying" if time.monotonic()-self._verify_progress_clock.get(operation_id,0)<300 else "blocked"
+                return self._capture_response(operation_id,state,self._verify_progress.get(operation_id,0))
             return self._capture_state(operation_id,row)
 
     def begin_replacement(self, req):
@@ -608,6 +621,7 @@ class Authority:
                 prepared=dict(src=src,sp=req["expectedSourceParent"],original=identity(old),identity=value,originalMetadata=self._replacement_metadata(old),replacementPhase="staging")
                 self._check_root(fd,mount)
                 with self._lock:
+                    if operation_id in self._cancel_capture:raise Rejected("capture cancelled")
                     self.db.execute("UPDATE captures SET prepared=? WHERE id=?",(self._encode(prepared),operation_id))
                     self._link_stage(output,tp,operation_id)
                     if self._entry(tp,operation_id,mount,value)!=value: raise Rejected("capture identity changed")
@@ -617,7 +631,9 @@ class Authority:
         except (OSError,Rejected,UnicodeError):
             with self._lock:return self._discard_capture(operation_id,self._capture(operation_id))
         finally:
-            with self._lock:self._active_capture.discard(operation_id)
+            with self._lock:
+                self._active_capture.discard(operation_id)
+                self._cancel_capture.discard(operation_id)
 
     def append_replacement(self,operation_id,offset,sha,data):
         if not valid_uuid(operation_id) or type(offset) is not int or offset<0 or not isinstance(sha,str) or not SHA.fullmatch(sha) or not isinstance(data,bytes) or not 1<=len(data)<=REPLACEMENT_CHUNK_BYTES or not hmac.compare_digest(hashlib.sha256(data).hexdigest(),sha):
@@ -630,6 +646,8 @@ class Authority:
             if (offset,sha,len(data))==(row[5],row[4],row[6]):
                 return self._capture_response(operation_id,"receiving",row[3])
             if offset!=row[3] or offset+len(data)>json.loads(row[0])["contentBytes"]:
+                return self._capture_response(operation_id,"conflict",row[3])
+            if len(data)!=min(REPLACEMENT_CHUNK_BYTES,json.loads(row[0])["contentBytes"]-offset):
                 return self._capture_response(operation_id,"conflict",row[3])
             self._active_capture.add(operation_id)
         try:
@@ -647,19 +665,50 @@ class Authority:
                 os.fsync(output)
                 self._check_root(fd,mount)
                 with self._lock:
+                    if operation_id in self._cancel_capture:return self._discard_capture(operation_id,row)
                     self.db.execute("UPDATE captures SET offset=?,last_sha=?,last_offset=?,last_size=?,updated=? WHERE id=?",(offset+len(data),sha,offset,len(data),int(time.time()),operation_id))
                     return self._capture_response(operation_id,"receiving",offset+len(data))
         except (OSError,Rejected):
             with self._lock:return self._capture_response(operation_id,"conflict",row[3])
         finally:
-            with self._lock:self._active_capture.discard(operation_id)
+            with self._lock:
+                self._active_capture.discard(operation_id)
+                self._cancel_capture.discard(operation_id)
 
-    def verify_replacement(self, operation_id):
+    def start_verify_replacement(self, operation_id):
+        # Long readback is server-side; HTTP connection lifetime is irrelevant.
         with self._lock:
             self._expire_captures()
             row=self._capture(operation_id)
             if not row or row[1]!="receiving":return self._capture_state(operation_id,row)
+            if operation_id in self._verify_threads:return self._capture_response(operation_id,"verifying",self._verify_progress.get(operation_id,0))
             if operation_id in self._active_capture:return self._capture_response(operation_id,"busy",row[3])
+            if row[3]!=json.loads(row[0])["contentBytes"]:return self._capture_response(operation_id,"conflict",row[3])
+            self._active_capture.add(operation_id)
+            def work():
+                try:self.verify_replacement(operation_id,background=True)
+                finally:
+                    with self._lock:
+                        self._verify_threads.pop(operation_id,None)
+                        self._verify_progress.pop(operation_id,None)
+                        self._verify_progress_clock.pop(operation_id,None)
+                        self._active_capture.discard(operation_id)
+                        self._cancel_capture.discard(operation_id)
+            thread=threading.Thread(target=work,daemon=False)
+            self._verify_threads[operation_id]=thread
+            self._verify_progress[operation_id]=0
+            self._verify_progress_clock[operation_id]=time.monotonic()
+            try:thread.start()
+            except BaseException:
+                self._verify_threads.pop(operation_id,None);self._verify_progress.pop(operation_id,None);self._verify_progress_clock.pop(operation_id,None);self._active_capture.discard(operation_id);raise
+            return self._capture_response(operation_id,"verifying",0)
+
+    def verify_replacement(self, operation_id, background=False):
+        with self._lock:
+            self._expire_captures()
+            row=self._capture(operation_id)
+            if not row or row[1]!="receiving":return self._capture_state(operation_id,row)
+            if operation_id in self._active_capture and not background:return self._capture_response(operation_id,"busy",row[3])
             req=json.loads(row[0]);prepared=json.loads(row[2]);size=req["contentBytes"]
             if row[3]!=size:return self._capture_response(operation_id,"conflict",row[3])
             self._active_capture.add(operation_id)
@@ -671,19 +720,30 @@ class Authority:
                 if si.size!=size or si.blocks*512<size or os.listxattr(output):raise Rejected("capture changed")
                 checksum=hashlib.sha256();remaining=size
                 while remaining:
+                    with self._lock:
+                        if operation_id in self._cancel_capture:raise Rejected("capture cancelled")
+                        if background and self._stopping:return self._capture_response(operation_id,"receiving",row[3])
                     data=os.read(output,min(remaining,1024**2))
                     if not data:raise Rejected("capture incomplete")
                     checksum.update(data);remaining-=len(data)
+                    if background:
+                        with self._lock:
+                            self._verify_progress[operation_id]=size-remaining
+                            self._verify_progress_clock[operation_id]=time.monotonic()
                 if not hmac.compare_digest(checksum.hexdigest(),req["contentSha256"]):raise Rejected("capture hash mismatch")
                 self._check_root(fd,mount)
                 prepared["stageMetadata"]=self._replacement_metadata(statx(output))
                 with self._lock:
+                    if operation_id in self._cancel_capture:raise Rejected("capture cancelled")
+                    if background and self._stopping:return self._capture_response(operation_id,"receiving",row[3])
                     self.db.execute("UPDATE captures SET prepared=?,state='captured',updated=? WHERE id=?",(self._encode(prepared),int(time.time()),operation_id))
                     return self._capture_response(operation_id,"captured",size,prepared["identity"])
         except (OSError,Rejected):
             with self._lock:return self._discard_capture(operation_id,row)
         finally:
-            with self._lock:self._active_capture.discard(operation_id)
+            with self._lock:
+                self._active_capture.discard(operation_id)
+                self._cancel_capture.discard(operation_id)
 
     def cancel_replacement(self,operation_id):
         with self._lock:
@@ -693,7 +753,9 @@ class Authority:
                 if self._get(operation_id):return self._capture_response(operation_id,"pending")
                 self.db.execute("INSERT INTO captures VALUES(?,'{}','cancelled',NULL,0,NULL,NULL,NULL,?)",(operation_id,int(time.time())))
                 return self._capture_response(operation_id,"cancelled")
-            if operation_id in self._active_capture:return self._capture_response(operation_id,"busy",row[3])
+            if operation_id in self._active_capture:
+                self._cancel_capture.add(operation_id)
+                return self._capture_response(operation_id,"busy",row[3])
             return self._discard_capture(operation_id,row)
 
     def commit_resumable_replacement(self,req,stage_identity):

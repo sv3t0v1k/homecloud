@@ -119,13 +119,25 @@ async function resumableReplacement(ownerId:string,libraryId:string,generation:s
       receipt=await call('begin',{operationId:record.operationId,operation:'replace',expectedGeneration:record.generation,sourceId:record.sourceId,contentBytes:record.bytes,contentSha256:record.sha256})
     }
     if(receipt.state==='missing')receipt=await call('resume',{})
-  }else receipt=await call('begin',{operationId:record.operationId,operation:'replace',expectedGeneration:generation,sourceId:record.sourceId,contentBytes:record.bytes,contentSha256:record.sha256})
+  }else {
+    try{receipt=await call('begin',{operationId:record.operationId,operation:'replace',expectedGeneration:generation,sourceId:record.sourceId,contentBytes:record.bytes,contentSha256:record.sha256})}
+    catch(error){check();if(error instanceof ApiError&&(error.status===404||definitiveRefusal(error)))clearCapture(ownerId,libraryId,record);throw error}
+  }
   const terminal=(result:CaptureReply):ManagementResult|undefined=>{
     if(result.state==='reconciled'||result.state==='finished'){clearCapture(ownerId,libraryId,record);return {operationId:record.operationId,state:'reconciled'}}
     if(result.state==='cancelled'||result.state==='rejected'){clearCapture(ownerId,libraryId,record);return {operationId:record.operationId,state:'rejected'}}
     if(result.state==='reserved'||result.state==='ambiguous')return {operationId:record.operationId,state:result.state}
     return undefined
   }
+  const waitForStage=async(value:CaptureReply)=>{
+    while(['allocating','verifying'].includes(value.state)){
+      onProgress?.(value.state==='allocating'?{phase:'uploading'}:{phase:'saving',percent:record.bytes?Math.min(100,Math.floor((value.offset??0)/record.bytes*100)):100})
+      await new Promise<void>((resolve,reject)=>{const done=()=>{signal.removeEventListener('abort',cancel);resolve()};const cancel=()=>{clearTimeout(timer);reject(Error('aborted'))};const timer=setTimeout(done,1500);signal.addEventListener('abort',cancel,{once:true});if(signal.aborted)cancel()})
+      value=await call('status')
+    }
+    return value
+  }
+  receipt=await waitForStage(receipt)
   let resolved=terminal(receipt);if(resolved)return resolved
   if(receipt.state==='receiving'){
     let offset=receipt.offset??-1
@@ -145,7 +157,7 @@ async function resumableReplacement(ownerId:string,libraryId:string,generation:s
       onProgress?.({phase:'uploading',percent:record.bytes?Math.floor(offset/record.bytes*100):100})
     }
     onProgress?.({phase:'saving'})
-    receipt=await call('verify',{})
+    receipt=await waitForStage(await call('verify',{}))
     resolved=terminal(receipt);if(resolved)return resolved
   }
   if(receipt.state!=='captured')throw Error('capture not ready')

@@ -116,7 +116,7 @@ export class ManagementCoordinator {
       body: AsyncIterable<unknown>;
     },
   ) {
-    const { capture, enabled, operation } =
+    const { capture, enabled, operation, generation } =
       await this.admission.captureForActor(actor, id, operationId);
     if (operation) {
       const status = await this.status(actor, id, operationId);
@@ -138,8 +138,33 @@ export class ManagementCoordinator {
     if (capture.phase !== "active")
       return { operationId, state: capture.phase, offset: 0 };
     const client = this.captureClient(capture);
-    if (action !== "cancel" && !enabled) throw unavailable();
-    await this.verifyReader(capture.source_identity);
+    if (
+      action === "chunk" &&
+      (!chunk ||
+        chunk.offset % (8 * 1024 ** 2) !== 0 ||
+        chunk.bytes !==
+          Math.min(8 * 1024 ** 2, capture.request.contentBytes! - chunk.offset))
+    )
+      throw new BadRequestException("Invalid capture part");
+    if (action !== "cancel" && action !== "status") {
+      if (!enabled) throw unavailable();
+      const preflight = await this.admission.preflight(
+        actor,
+        id,
+        this.commandFor(capture, generation),
+      );
+      if (
+        preflight.alreadyReserved ||
+        preflight.sourceIdentity !== capture.source_identity
+      )
+        throw unavailable();
+      await this.verifyReader(capture.source_identity);
+      const proof = await client.bind(preflight);
+      if (!this.same(capture.source_identity, client)) throw unavailable();
+      // Fresh actor, folder ACL and target identity immediately before each
+      // private write/verification; no lock is held for transfer itself.
+      await this.admission.authorizeCapture(actor, id, capture, proof);
+    } else await this.verifyReader(capture.source_identity);
     const receipt = await client.capture!(
       action === "resume" ? "begin" : action,
       operationId,
@@ -151,7 +176,9 @@ export class ManagementCoordinator {
       await this.admission.touchCapture(capture, "cancelled");
     else if (
       action !== "status" &&
-      ["receiving", "captured", "allocating", "busy"].includes(receipt.state)
+      ["receiving", "captured", "allocating", "verifying"].includes(
+        receipt.state,
+      )
     )
       await this.admission.touchCapture(capture);
     return {
@@ -238,6 +265,18 @@ export class ManagementCoordinator {
     for (const capture of await this.admission.expiredCaptures()) {
       try {
         const client = this.captureClient(capture);
+        const nativeStatus = await client.capture!(
+          "status",
+          capture.operation_id,
+        );
+        // Long, actively progressing native readback is not an idle capture.
+        if (
+          nativeStatus.state === "verifying" &&
+          this.same(capture.source_identity, client)
+        ) {
+          await this.admission.touchCapture(capture);
+          continue;
+        }
         const receipt = await client.capture!("cancel", capture.operation_id);
         if (
           this.same(capture.source_identity, client) &&
