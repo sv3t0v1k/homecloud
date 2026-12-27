@@ -54,6 +54,9 @@ export interface UploadQueueItem {
 }
 
 export interface ReplacementUploadTarget { fileId:number; name:string; generation:string|null; parentId?:number }
+export type NewOwnerUploadDecision = { kind: 'keep' | 'cancel' } | { kind: 'replace'; target: ReplacementUploadTarget }
+export type NewOwnerUploadResolver = (file: File, parentId?: number) => Promise<NewOwnerUploadDecision>
+
 type ReplacementMarker={fileId:number;generation:string|null}
 interface ReplacementAdmissionPayload { filename:string;totalSize:number;chunkSize:number;parentId?:number;expectedSha256:string;requestKey:string;replacementFileId:number;replacementGeneration:string|null }
 interface VersionAdmissionReceipt { found:boolean;uploadId?:string;status?:string }
@@ -287,7 +290,7 @@ export class UploadQueue {
   }
 
   /** Владелец повторно выбирает файл обычным диалогом или перетаскивает в ту же папку. */
-  async addOwnerFile(file: File, parentId?: number, destinationPath?: string): Promise<string | undefined> {
+  async addOwnerFile(file: File, parentId?: number, destinationPath?: string, resolveNewFile?: NewOwnerUploadResolver): Promise<string | undefined> {
     if (this.transport || this.disposed) return
     // Не опередить авторизованный GET сессий при первом открытии страницы.
     const pendingDiscovery = this.discovery
@@ -308,6 +311,16 @@ export class UploadQueue {
       if (this.discoveryFailed) throw new Error('Не удалось сверить незавершённые загрузки. Нажмите «Проверить снова», затем повторите выбор.')
       if (this.discoveryMayBeTruncated)
         throw new Error('Сервер показал только 200 последних незавершённых загрузок. Чтобы не создать дубликат, завершите или отмените часть старых загрузок и повторите выбор.')
+      // A collision choice applies exclusively to a new owner admission.
+      // Never interrupt or reinterpret an existing resumable upload.
+      if (!resolveNewFile) return this.enqueue([file], parentId, true, destinationPath)[0]
+      const decision = await resolveNewFile(file, parentId)
+      if (this.disposed || tokenStorage.getOwnerGeneration() !== this.ownerGeneration || decision.kind === 'cancel') return
+      if (decision.kind === 'replace') {
+        if (decision.target.name !== file.name || decision.target.parentId !== parentId)
+          throw new Error('Файл назначения изменился. Выберите его заново.')
+        return this.enqueueReplacement(file, decision.target, destinationPath)
+      }
       return this.enqueue([file], parentId, true, destinationPath)[0]
     }
     const candidate = candidates[0]
