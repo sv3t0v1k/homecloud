@@ -1618,6 +1618,7 @@ def native_ordinary_sql_stage(environment, generation, *, action='validate', rec
             guard=guard,guard_sha256=manifest['source_files'][guard_relative],
             external_profile=staged['intent']['external'] is not None,
             **({'append_profile':True} if 'nfs_append_sources' in staged['plan'].get('manual_nfs_reference',{}) else {}),
+            **({'management_restore':True} if action=='restore' and 'ExternalLibraryManagement1792834000000' in manifest.get('schema_migrations',[]) else {}),
         )
         dump_check()
         if read_ordinary_validation_stage(environment,**authority) != staged:

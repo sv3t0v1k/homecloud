@@ -180,7 +180,7 @@ validation_psql() {
 }
 
 validate_restored_database() {
-  local HC112=false HC112_LIBRARY_ENABLED=false EXPECTED_RELEASE_BASE_MIGRATIONS EXPECTED_RELEASE_MIGRATIONS RELEASE_CATALOG
+  local HC112=false HC112_LIBRARY_ENABLED=false HC112_MANAGEMENT=false EXPECTED_ENABLED_MIGRATIONS EXPECTED_RELEASE_BASE_MIGRATIONS EXPECTED_RELEASE_MIGRATIONS RELEASE_CATALOG
   local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS MIGRATION_JSON EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_PREVIEW_MIGRATIONS EXPECTED_VIEWER_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
   TABLE_COUNT=$(validation_psql -tAc \
     "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'" | tr -d '[:space:]')
@@ -194,8 +194,8 @@ validate_restored_database() {
     13) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks" ;;
     15) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities" ;;
     17) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations" ;;
-    18|19|20|21|24|26|27|28|29|30|35) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
-    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29/30-table schema, found $TABLE_COUNT" ;;
+    18|19|20|21|24|26|27|28|29|30|35|37) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
+    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29/30/35/37-table schema, found $TABLE_COUNT" ;;
   esac
   if [ "$TABLE_COUNT" -ge 19 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES viewer_capabilities"
@@ -224,8 +224,11 @@ validate_restored_database() {
   if [ "$TABLE_COUNT" -ge 30 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES nfs_append_operations"
   fi
-  if [ "$TABLE_COUNT" = 35 ]; then
+  if [ "$TABLE_COUNT" -ge 35 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES file_activity recent_files file_versions file_version_operations file_version_cleanup"
+  fi
+  if [ "$TABLE_COUNT" = 37 ]; then
+    EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES external_library_management_operations external_library_management_refusals"
   fi
   for t in $EXPECTED_TABLE_NAMES; do
     EXISTS=$(validation_psql -tAc \
@@ -385,13 +388,15 @@ except (ValueError, TypeError):
 1792833700000:CreateFileVersions1792833700000
 1792833710000:EnableSsdVersionPublication1792833710000
 1792833800000:StorageAnalyzerIndexes1792833800000"
-        EXPECTED_RELEASE_MIGRATIONS="$EXPECTED_RELEASE_BASE_MIGRATIONS
+        EXPECTED_ENABLED_MIGRATIONS="$EXPECTED_RELEASE_BASE_MIGRATIONS
 1792833900000:ExternalLibraryEnabled1792833900000"
-        if [ "$TABLE_COUNT" = 35 ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_BASE_MIGRATIONS" ]; then
-          [ "$TABLE_COUNT" = 35 ] || die "Schema migration set differs from confirmed inventory"
+        EXPECTED_RELEASE_MIGRATIONS="$EXPECTED_ENABLED_MIGRATIONS
+1792834000000:ExternalLibraryManagement1792834000000"
+        if [ "$TABLE_COUNT" -ge 35 ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ENABLED_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_BASE_MIGRATIONS" ]; then
           case "$MIGRATIONS" in
-            "$EXPECTED_RELEASE_MIGRATIONS") HC112_LIBRARY_ENABLED=true ;;
-            "$EXPECTED_RELEASE_BASE_MIGRATIONS") ;; # Previous signed TEST backup: migration still required.
+            "$EXPECTED_RELEASE_MIGRATIONS") [ "$TABLE_COUNT" = 37 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true ;;
+            "$EXPECTED_ENABLED_MIGRATIONS") [ "$TABLE_COUNT" = 35 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true ;;
+            "$EXPECTED_RELEASE_BASE_MIGRATIONS") [ "$TABLE_COUNT" = 35 ] || die "Schema migration set differs from confirmed inventory" ;;
             *) die "Schema migration set differs from confirmed inventory" ;;
           esac
           HC112=true
@@ -748,7 +753,7 @@ SET quote_all_identifiers = off;
 WITH tables AS (
   SELECT c.oid, c.relname, c.relkind, c.relpersistence, c.relrowsecurity, c.relforcerowsecurity, c.relreplident
   FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-  WHERE n.nspname='public' AND c.relname IN ('external_libraries','external_library_nodes','external_library_acl')
+  WHERE n.nspname='public' AND c.relname IN ('external_libraries','external_library_nodes','external_library_acl','external_library_management_operations','external_library_management_refusals')
 ), evidence AS (
   SELECT jsonb_build_array('table',t.relname,t.relkind,t.relpersistence,t.relrowsecurity,t.relforcerowsecurity,t.relreplident)::text AS line FROM tables t
   UNION ALL
@@ -771,7 +776,7 @@ WITH tables AS (
     pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))::text
     FROM tables t JOIN pg_policy p ON p.polrelid=t.oid
 )
-SELECT CASE WHEN (SELECT count(*) FROM tables)=3
+SELECT CASE WHEN (SELECT count(*) FROM tables) IN (3,5)
 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex')
 ELSE 'incomplete' END FROM evidence;
 EXTERNAL_SCHEMA_SQL
@@ -781,6 +786,9 @@ EXTERNAL_SCHEMA_SQL
             # Trusted PostgreSQL 16 UTF-8 migration and pg_dump replay: exact
             # enabled boolean NOT NULL DEFAULT true, with all prior constraints.
             EXPECTED_EXTERNAL_CATALOG='99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888'
+          fi
+          if [ "$HC112_MANAGEMENT" = true ]; then
+            EXPECTED_EXTERNAL_CATALOG='f80f6e717d52f97d541bff8fd892357db430b478c3519da649cb30ce08ffe951'
           fi
           [ "$EXTERNAL_CATALOG" = "$EXPECTED_EXTERNAL_CATALOG" ] \
             || die "External library catalog differs from confirmed schema"
@@ -1182,9 +1190,9 @@ HC112_SCHEMA_SQL
   [ "${FILES_COLS%%,*}" = "id" ] || die "Database validation failed: files table columns unexpected ($FILES_COLS)"
   USERS_COUNT=$(validation_psql -tAc "SELECT count(*) FROM users" | tr -d '[:space:]')
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
-  validation_psql < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
+  { printf "SET homecloud.management_restore = 'on';\n"; cat "$SCRIPT_DIR/recovery-pending.sql"; } | validation_psql >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$HC112" = true ] && [ "$HC112_LIBRARY_ENABLED" = true ] && [ "$TABLE_COUNT" = 35 ] || die "Migration compatibility failed: expected current 35-table schema"
+    [ "$HC112" = true ] && [ "$HC112_MANAGEMENT" = true ] && [ "$TABLE_COUNT" = 37 ] || die "Migration compatibility failed: expected current 37-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \
@@ -1228,12 +1236,15 @@ disable_restored_external_delivery() {
     -c "UPDATE public.external_library_links
         SET deposit_resume_at=GREATEST(deposit_resume_at,clock_timestamp()+interval '24 hours')
         WHERE can_deposit AND revoked_at IS NULL AND expires_at>clock_timestamp()" \
+    -c "UPDATE public.external_libraries SET management_enabled=false WHERE management_enabled" \
     -c "UPDATE public.external_library_acl
         SET upload_users=CASE WHEN upload_users IS NULL THEN NULL ELSE '{}'::integer[] END,
-            publish_users=CASE WHEN publish_users IS NULL THEN NULL ELSE '{}'::integer[] END
-        WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0" \
-    -c "SELECT NOT EXISTS (SELECT 1 FROM public.external_library_acl
-          WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0)
+            publish_users=CASE WHEN publish_users IS NULL THEN NULL ELSE '{}'::integer[] END,
+            manage_users=CASE WHEN manage_users IS NULL THEN NULL ELSE '{}'::integer[] END
+        WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0 OR cardinality(manage_users)>0" \
+    -c "SELECT NOT EXISTS (SELECT 1 FROM public.external_libraries WHERE management_enabled)
+        AND NOT EXISTS (SELECT 1 FROM public.external_library_acl
+          WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0 OR cardinality(manage_users)>0)
         AND NOT EXISTS (SELECT 1 FROM public.external_library_links
           WHERE can_deposit AND revoked_at IS NULL AND expires_at>clock_timestamp()
             AND deposit_resume_at<clock_timestamp()+interval '23 hours 59 minutes')") \
@@ -1862,7 +1873,7 @@ fi
 echo ""
 echo "[1/6] Stopping application services..."
 # First check is read-only; repeat after writers stop to close admission races.
-validation_psql < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null \
+{ printf "SET homecloud.management_restore = 'on';\n"; cat "$SCRIPT_DIR/recovery-pending.sql"; } | validation_psql >/dev/null \
   || die "Target pending SSD/copy check failed; refusing destructive restore"
 [ "$(sha256_hex "$LATEST_META")" = "$EXPECTED_META_SHA256" ] || die "Metadata changed after preflight"
 [ "$(sha256_hex "$PG_DUMP_FILE")" = "$PG_DUMP_SHA256" ] || die "Dump changed after preflight"
@@ -1913,8 +1924,8 @@ done
 [ "$DB_READY" -eq 1 ] || die "PostgreSQL did not become ready within 15s"
 
 # Refuse to overwrite target-side pending SSD state: the archive cannot recover it.
-docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" \
-  < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null \
+{ printf "SET homecloud.management_restore = 'on';\n"; cat "$SCRIPT_DIR/recovery-pending.sql"; } | \
+  docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" >/dev/null \
   || die "Target pending SSD/copy state or unavailable recovery guard; restore refused"
 
 recovery_storage_assert_clean || die "Retained restore artifacts detected after writer fencing"

@@ -6,6 +6,7 @@ import { ExternalLibrariesPage } from './ExternalLibrariesPage'
 import { downloadLibraryFile } from './libraryContent'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
+vi.mock('../auth/SessionContext',()=>({useSession:()=>({user:{id:42,role:'USER'}})}))
 vi.mock('./libraryContent', () => ({ downloadLibraryFile: vi.fn() }))
 vi.mock('./LibraryPreviewDialog', () => ({
   LibraryPreviewDialog: ({ node }: { node: { name: string } }) => <div role="dialog">{node.name}</div>,
@@ -206,4 +207,81 @@ it('keeps the explicit root target when opening its next page', async () => {
   expect(await screen.findByRole('button', { name: pdf.name })).toBeVisible()
   expect(vi.mocked(apiRequest).mock.calls.filter(([cfg]) => cfg.url === `${base}/entries` && cfg.params?.offset === 100)
     .map(([cfg]) => cfg.params?.parent)).toEqual([ROOT])
+})
+
+it('offers a visible NFS append button on the authorized deep link and rechecks authorization before opening the picker', async () => {
+  defaults(cfg => {
+    if (cfg.url === '/external-libraries') return [{id:'library',name,available:true,readOnly:true,appendOnly:true}]
+    if (cfg.url === `${base}/entries` && cfg.params?.parent === FOLDER) return response([], {folderName:'Incoming',readOnly:true,canAppend:true})
+    if (cfg.url?.endsWith('/nfs-append')) return []
+  })
+  renderLibrary('?folder='+FOLDER)
+  const button = await screen.findByRole('button',{name:'Добавить файл'})
+  expect(screen.getByRole('heading',{name:'Incoming'})).toBeVisible()
+  expect(within(screen.getByRole('navigation',{name:'Путь библиотеки'})).getByText('Incoming')).toHaveAttribute('aria-current','page')
+  expect(screen.queryByRole('button',{name:'Действия папки: Incoming'})).toBeNull()
+  fireEvent.click(button)
+  const dialog=await screen.findByRole('dialog',{name:'Добавить файл в папку'})
+  expect(within(dialog).getByText('Incoming')).toBeVisible()
+  await waitFor(()=>expect(vi.mocked(apiRequest).mock.calls.filter(([cfg])=>cfg.url===`${base}/entries`&&cfg.params?.parent===FOLDER)).toHaveLength(2))
+})
+
+it('offers direct local upload and leaves sharing in the folder menu, without a duplicate upload entry', async () => {
+  defaults(cfg=>cfg.url===`${base}/entries`&&cfg.params?.parent===FOLDER
+    ? response([], {folderName:'Фото',canUpload:true,canPublish:true}) : undefined)
+  renderLibrary('?folder='+FOLDER)
+  const button=await screen.findByRole('button',{name:'Загрузить'})
+  fireEvent.click(screen.getByRole('button',{name:'Действия папки: Фото'}))
+  expect(screen.getByRole('menuitem',{name:'Поделиться'})).toBeVisible()
+  expect(screen.queryByRole('menuitem',{name:'Загрузить'})).toBeNull()
+  fireEvent.keyDown(screen.getByRole('menu'),{key:'Escape'})
+  fireEvent.click(button)
+  expect(await screen.findByRole('dialog',{name:'Загрузить в папку'})).toBeVisible()
+  expect(await screen.findByLabelText('Файл для загрузки')).toBeVisible()
+})
+
+it.each([
+  {readOnly:true,canUpload:true,canAppend:false},
+  {readOnly:true,canUpload:false},
+  {canUpload:false,canAppend:true},
+  {canUpload:false},
+])('does not expose a primary write control on a forbidden or inconsistent folder %j', async extra=>{
+  defaults(cfg=>cfg.url===`${base}/entries` ? response([], {folderName:'Фото',...extra}) : undefined)
+  renderLibrary('?folder='+FOLDER)
+  await screen.findByText('В этой папке пока нет файлов.')
+  expect(screen.queryByRole('button',{name:'Загрузить'})).toBeNull()
+  expect(screen.queryByRole('button',{name:'Добавить файл'})).toBeNull()
+})
+
+it('does not display a deep-link folder name or write action until an authorized API response arrives', async()=>{
+  defaults(cfg=>{if(cfg.url===`${base}/entries`) throw new Error('Forbidden')})
+  renderLibrary('?folder='+FOLDER)
+  expect(await screen.findByRole('alert')).toHaveTextContent('Папка недоступна')
+  expect(screen.getByRole('heading',{name:'Папка библиотеки'})).toBeVisible()
+  expect(screen.queryByRole('button',{name:'Загрузить'})).toBeNull()
+  expect(screen.queryByRole('button',{name:'Добавить файл'})).toBeNull()
+})
+
+it('rechecks a revoked append grant and never starts a write from the visible button', async()=>{
+  let reads=0
+  defaults(cfg=>{
+    if(cfg.url==='/external-libraries') return [{id:'library',name,available:true,readOnly:true,appendOnly:true}]
+    if(cfg.url===`${base}/entries`&&cfg.params?.parent===FOLDER) return response([], {folderName:'Incoming',readOnly:true,canAppend:++reads===1})
+  })
+  renderLibrary('?folder='+FOLDER)
+  fireEvent.click(await screen.findByRole('button',{name:'Добавить файл'}))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Действие недоступно')
+  expect(vi.mocked(apiRequest).mock.calls.some(([cfg])=>cfg.method==='POST'||cfg.url?.endsWith('/nfs-append'))).toBe(false)
+})
+
+it('preserves freshly authorized parent breadcrumb when navigating deeper from a direct link', async()=>{
+  const inner='f'.repeat(64)
+  defaults(cfg=>{
+    if(cfg.url===`${base}/entries`&&cfg.params?.parent===FOLDER) return response([{...photos,id:inner,name:'Отчёты'}],{folderName:'Incoming'})
+    if(cfg.url===`${base}/entries`&&cfg.params?.parent===inner) return response([],{folderName:'Отчёты'})
+  })
+  renderLibrary('?folder='+FOLDER)
+  fireEvent.click(await screen.findByRole('button',{name:'Отчёты'}),{detail:0})
+  expect(await screen.findByRole('heading',{name:'Отчёты'})).toBeVisible()
+  expect(within(screen.getByRole('navigation',{name:'Путь библиотеки'})).getByRole('button',{name:'Incoming'})).toBeVisible()
 })

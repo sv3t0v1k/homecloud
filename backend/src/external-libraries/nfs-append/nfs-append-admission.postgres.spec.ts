@@ -102,7 +102,7 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
   });
   beforeEach(async () => {
     await db.query(
-      `TRUNCATE nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users; UPDATE upload_admission_settings SET manual_paused=false; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
+      `TRUNCATE external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users; UPDATE upload_admission_settings SET manual_paused=false; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
     );
     await db.query(
       "INSERT INTO refresh_tokens(user_id,\"authFamilyId\",revoked,expires_at) VALUES(1,$1,false,now()+interval '1 hour')",
@@ -131,7 +131,7 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
   afterAll(async () => {
     if (db?.isInitialized) {
       await db.query(
-        "DROP TABLE IF EXISTS nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users,upload_admission_settings",
+        "DROP TABLE IF EXISTS external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users,upload_admission_settings",
       );
       await db.destroy();
     }

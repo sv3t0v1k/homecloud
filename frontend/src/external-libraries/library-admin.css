@@ -294,3 +294,7 @@
  .library-admin__policy-actions {padding-top:5px;}
  .library-admin .library-admin__permissions .library-admin__user {min-height:26px;}
 }
+.library-admin__management-mode {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:var(--space-2);padding:var(--space-3);border:1px solid var(--border-subtle);border-radius:var(--radius-md);background:var(--surface-secondary);}
+.library-admin__management-mode>div{flex:1;min-width:min(100%,240px);display:grid;gap:var(--space-1);}
+.library-admin__management-mode h4,.library-admin__management-acl h4{margin:0;font-size:13px;font-weight:650;}
+.library-admin__management-acl {padding-top:var(--space-3);border-top:1px solid var(--divider);}

@@ -90,7 +90,7 @@ export function createNfsAppendAdmission(
     );
     if (grants.length !== 1) throw new NotFoundException();
     const rows = await manager.query<{ revision: string }[]>(
-      "SELECT revision::text FROM external_libraries WHERE id=$1::uuid",
+      "SELECT revision::text FROM external_libraries WHERE id=$1::uuid AND NOT management_enabled AND NOT EXISTS(SELECT 1 FROM external_library_management_operations WHERE library_id=$1) AND NOT EXISTS(SELECT 1 FROM external_library_acl WHERE library_id=$1 AND manage_users IS NOT NULL)",
       [libraryId],
     );
     if (rows.length !== 1) throw new NotFoundException();

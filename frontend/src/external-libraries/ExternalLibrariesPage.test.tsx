@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ApiError } from '../api/errors'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { apiRequest } from '../api/client'
 import { ExternalLibrariesPage, LibraryShelf, AdminLibraries } from './ExternalLibrariesPage'
 
@@ -55,7 +55,7 @@ it('recovers the library shelf independently of personal files', async () => {
   render(<MemoryRouter><LibraryShelf /></MemoryRouter>)
   fireEvent.click(await screen.findByRole('button', { name: 'Повторить загрузку библиотек' }))
   expect(apiRequest).toHaveBeenCalledTimes(2)
-  expect(screen.queryByRole('region', { name: 'Внешние библиотеки' })).toBeNull()
+  expect(screen.queryByRole('region', { name: 'Библиотеки' })).toBeNull()
 })
 
 it('labels explicitly append-capable sources and libraries without changing read-only permissions', async () => {
@@ -81,8 +81,8 @@ it('labels append-capable library shelf without implying the current user has wr
     {id:'two',name:'Reader',available:true,readOnly:true}
   ])
   render(<MemoryRouter><LibraryShelf /></MemoryRouter>)
-  expect(await screen.findByText('NFS · Добавление файлов по правам')).toBeVisible()
-  expect(screen.getByText('NFS · Только чтение')).toBeVisible()
+  expect(await screen.findByText('Добавление по правам')).toBeVisible()
+  expect(screen.getByText('NFS · По правам')).toBeVisible()
 })
 
 it('matches the source and name controls and keeps library enrollment and index requests unchanged', async () => {
@@ -253,4 +253,37 @@ it('reselects fresh folder identity after save and never saves from a stale libr
   fireEvent.click(screen.getByRole('button',{name:'Настройки: Второй'}))
   expect(await screen.findByText('Нет папок')).toBeVisible()
   expect(screen.queryByRole('button',{name:'Сохранить права'})).toBeNull()
+})
+
+it('renders compact library shelf cards with a separate access description and retains opaque navigation and menu actions', async()=>{
+ vi.mocked(apiRequest).mockResolvedValue([
+  {id:'one',name:'Медиаархив',available:true,readOnly:true},
+  {id:'two',name:'Проекты',available:true,readOnly:true,appendOnly:true},
+  {id:'three',name:'Резерв',available:true},
+  {id:'four',name:'Неактивный диск',available:false,readOnly:true}
+ ])
+ render(<MemoryRouter><Routes><Route path="/" element={<LibraryShelf/>}/><Route path="/files/libraries/:id" element={<p>Открыт каталог</p>}/></Routes></MemoryRouter>)
+ const shelf=await screen.findByRole('region',{name:'Библиотеки'})
+ const reader=within(shelf).getByRole('link',{name:'Медиаархив'})
+ expect(reader).toHaveAttribute('href','/files/libraries/one')
+ expect(reader).toHaveAccessibleDescription('NFS · По правам')
+ expect(within(shelf).getByRole('link',{name:'Проекты'})).toHaveAccessibleDescription('Добавление по правам')
+ expect(within(shelf).getByRole('link',{name:'Резерв'})).toHaveAccessibleDescription('Доступ по правам')
+ expect(within(shelf).queryByRole('link',{name:'Неактивный диск'})).toBeNull()
+ expect(within(shelf).queryByRole('button',{name:'Действия: Неактивный диск'})).toBeNull()
+ expect(within(shelf).getByText('Диск недоступен')).toBeVisible()
+ expect(reader.querySelector('svg')).toHaveClass('lucide-server')
+ const actions=within(shelf).getByRole('button',{name:'Действия: Медиаархив'})
+ fireEvent.click(actions)
+ const menu=await screen.findByRole('menu')
+ expect(within(menu).queryByRole('menuitem',{name:/Загрузить|Поделиться|Удалить/})).toBeNull()
+ fireEvent.keyDown(menu,{key:'Escape'})
+ expect(actions).toHaveFocus()
+ reader.focus()
+ fireEvent.keyDown(reader,{key:'F10',shiftKey:true})
+ expect(await screen.findByRole('menuitem',{name:'Открыть'})).toBeVisible()
+ fireEvent.keyDown(screen.getByRole('menu'),{key:'Escape'})
+ expect(reader).toHaveFocus()
+ fireEvent.click(reader)
+ expect(await screen.findByText('Открыт каталог')).toBeVisible()
 })

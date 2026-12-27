@@ -208,18 +208,19 @@ END $ordinary_append$;
 
 def validate_ordinary(docker, db_ref, dump_path, check_history, *,
                       database_bytes, guard, guard_sha256, external_profile,
-                      restore_timeout=None, append_profile=False):
+                      restore_timeout=None, append_profile=False, management_restore=False):
     """Run the signed ordinary SQL check only against its disposable PG.
 
     guard and its expected fingerprint are from the independently verified
     signed installed source, not from the application archive or operator environment.
     """
-    if (type(external_profile) is not bool or type(append_profile) is not bool
+    if (type(external_profile) is not bool or type(append_profile) is not bool or type(management_restore) is not bool
             or (append_profile and not external_profile) or type(guard) is not bytes
             or not 1 <= len(guard) <= 64 * 1024 or type(guard_sha256) is not str
             or hashlib.sha256(guard).hexdigest() != guard_sha256):
         raise ValidationError('invalid signed ordinary restore validation guard')
     sql = (b'BEGIN READ ONLY;\nSET LOCAL statement_timeout = 45000;\n'
+           + (b"SET LOCAL homecloud.management_restore = 'on';\n" if management_restore else b'')
            + _ORDINARY_SCHEMA_GUARD + guard + b'\n'
            + (_ORDINARY_EXTERNAL_GUARD if external_profile else b'')
            + (_ORDINARY_APPEND_GUARD if append_profile else b'') + b'COMMIT;\n')

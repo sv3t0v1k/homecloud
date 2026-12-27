@@ -13,11 +13,14 @@ export interface LibraryNavigationEntry {
   readonly bytes: string | null;
   readonly canPublish?: boolean;
   readonly canUpload?: boolean;
+  readonly canManage?: boolean;
 }
 
 export interface LibraryNavigation {
   readonly name: string;
+  readonly folderName?: string;
   readonly canUpload: boolean;
+  readonly canManage?: boolean;
   readonly canPublish: boolean;
   readonly entries: readonly LibraryNavigationEntry[];
   readonly nextOffset: number | null;
@@ -95,6 +98,23 @@ export async function readNavigationSnapshot(
     [id],
   );
   if (!library) return undefined;
+  // Direct authenticated navigation exposes only this selected authorized
+  // folder's basename from the same generation snapshot, never ancestors.
+  let folderName: string | undefined;
+  if (scopeRoot === undefined && parent !== null) {
+    if (parent === rootKey) folderName = library.name;
+    else {
+      const [node] = await manager.query<{ name: string }[]>(
+        `SELECT n.node_path[cardinality(n.node_path)] AS name
+         FROM external_library_nodes n JOIN external_libraries l
+           ON n.library_id=l.id AND n.generation=l.generation
+         WHERE l.id=$1::uuid AND n.path_key=decode($2,'hex') AND n.kind='folder'`,
+        [id, parent],
+      );
+      if (!node?.name) return undefined;
+      folderName = node.name;
+    }
+  }
   const entries = await manager.query<LibraryNavigationEntry[]>(
     `WITH visited AS (
          SELECT encode(n.path_key, 'hex') AS id,
@@ -130,6 +150,7 @@ export async function readNavigationSnapshot(
   const page = entries.slice(0, limit);
   return {
     name: library.name,
+    ...(folderName === undefined ? {} : { folderName }),
     canUpload: parent !== null && access.canUpload(parent, userId),
     canPublish: parent !== null && access.canPublish(parent, userId),
     entries:

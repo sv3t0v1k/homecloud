@@ -7,6 +7,8 @@ import { getAdminUsers, type AdminUser } from '../account/api'
 import { useSession } from '../auth/SessionContext'
 import { LibraryDirectory, LibraryMount, type Library } from './LibraryDirectory'
 import { NasEnrollment } from './NasEnrollment'
+import { managementUuid, managementRevision, readyManagement, type ManagementCapability } from './libraryManagement'
+import { LibraryManagementRecovery } from './LibraryManagementRecovery'
 import { NfsAppendRecoveryShelf } from './NfsAppendRecoveryShelf'
 import './external-libraries.css'
 import './library-admin.css'
@@ -16,11 +18,11 @@ type AdminPanel = {
   sources: { key: string; available: boolean; registered: boolean; readOnly?: boolean; appendOnly?: boolean }[]
   libraries: AdminLibrary[]
 }
-type AdminLibrary = { id: string; name: string; indexed: boolean; scanning: boolean; readOnly?: boolean; appendOnly?: boolean; enabled: boolean; available: boolean; revision: string }
+type AdminLibrary = ManagementCapability & { managementPending?:boolean; managementOperationId?:string|null; id: string; name: string; indexed: boolean; scanning: boolean; readOnly?: boolean; appendOnly?: boolean; enabled: boolean; available: boolean; revision: string }
 type Folder = {
   id: string; path: string[]; identity: string; replaced: boolean;
   readMode: 'closed' | 'all' | 'users' | null; readUsers: number[] | null;
-  uploadUsers: number[] | null; publishUsers: number[] | null; appendTarget?: boolean; hasChildren?: boolean
+  uploadUsers: number[] | null; publishUsers: number[] | null; manageUsers?:number[]|null; appendTarget?: boolean; hasChildren?: boolean
 }
 
 const listError = 'Не удалось получить список библиотек.'
@@ -61,11 +63,12 @@ function LibraryShelfContent({ownerId}:{ownerId:string}) {
   const { libraries, failed, retry } = useLibraryList()
   return <>
     <NfsAppendRecoveryShelf ownerId={ownerId}/>
+    <LibraryManagementRecovery ownerId={ownerId} onSettled={retry}/>
     {failed ? <p className="inline-alert external-library-shelf-error">
       {listError} <button type="button" className="text-link" onClick={retry}>Повторить загрузку библиотек</button>
     </p> : null}
     {libraries?.length ? <section className="external-library-shelf" aria-labelledby="external-library-shelf-title">
-      <h3 id="external-library-shelf-title">Внешние библиотеки</h3>
+      <h3 id="external-library-shelf-title">Библиотеки</h3>
       <ul className="external-library-shelf__rows">
         {libraries.map(library => <LibraryMount key={library.id} library={library} />)}
       </ul>
@@ -74,12 +77,14 @@ function LibraryShelfContent({ownerId}:{ownerId:string}) {
 }
 
 export function ExternalLibrariesPage({ libraryId }: { libraryId: string }) {
+  const {user}=useSession()
   const { libraries, failed, retry } = useLibraryList()
   const library = libraries?.find(item => item.id === libraryId)
-  if (library?.available) return <LibraryDirectory key={library.id} library={library} />
+  if (library?.available&&user) return <LibraryDirectory key={library.id} library={library} ownerId={String(user.id)} />
   return <section className="files-page library-directory">
     <nav className="breadcrumbs" aria-label="Путь к библиотеке"><Link className="text-link" to="/files">Мои файлы</Link></nav>
     <header className="files-page-header"><div className="page-heading"><h2>{library?.name ?? 'Внешняя библиотека'}</h2></div></header>
+    {user&&(libraries!==null||failed)&&<LibraryManagementRecovery ownerId={String(user.id)} libraryId={libraryId} onSettled={retry}/>}
     {failed ? <p className="inline-alert" role="alert">{listError} <button className="text-link" type="button" onClick={retry}>Повторить</button></p> : null}
     {!libraries && !failed ? <p role="status">Загружаем библиотеку…</p> : null}
     {libraries && !library ? <p role="alert">Библиотека недоступна или у вас нет доступа.</p> : null}
@@ -100,10 +105,12 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
   const [nasSending, setNasSending] = useState(false)
   const [refreshing, setRefreshing] = useState(true)
   const [confirm, setConfirm] = useState<AdminLibrary | null>(null)
+  const [manageConfirm,setManageConfirm]=useState<AdminLibrary|null>(null)
   const busy = libraryBusy || nasSending || refreshing
   const canEnroll = !busy && Boolean(key && name.trim()) && panel?.sources.some(source => source.key === key && source.available && !source.registered)
   const preferredSource = useRef<string | null>(null)
   const mutation = useRef(false)
+  const recoveryRefresh=useRef<string|null>(null)
   const onNasSending = useCallback((value:boolean) => {
     setNasSending(value); onMutationBusyChange(value)
   }, [onMutationBusyChange])
@@ -119,6 +126,13 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
         if (controller.signal.aborted) return
         if (!result || !Array.isArray(result.sources) || !Array.isArray(result.libraries)) {setPanel(null);setRefreshing(false);setError('Настройки библиотек недоступны.');return}
         setPanel(result); setRefreshing(false)
+        if(recoveryRefresh.current){
+          const recovered=result.libraries.find(library=>library.id===recoveryRefresh.current)
+          recoveryRefresh.current=null
+          if(recovered?.managementPending===false){
+            setStatus(recovered.enabled===true&&recovered.available===true?'Доступность библиотеки восстановлена.':'Проверка завершена. Библиотека пока недоступна.')
+          }else setStatus('Операция ещё проверяется. Действие не отправлено повторно.')
+        }
         setId(previous=>result.libraries.some(library=>library.id===previous)?previous:result.libraries[0]?.id??'')
         const candidate = preferredSource.current
         if (candidate && result.sources.some(s => s.key === candidate && s.available && !s.registered)) {
@@ -163,6 +177,24 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
       enabled ? 'Библиотека включена.' : 'Библиотека отключена.', true)
   }
   const selected = panel?.libraries.find(library => library.id === id)
+  const managementTarget=selected&&selected.managementPending===false&&typeof selected.generation==='string'&&managementUuid.test(selected.generation)&&managementRevision.test(selected.revision)
+  function changeManagement(library:AdminLibrary,enabled:boolean){
+    if(library.managementPending!==false||typeof library.generation!=='string'||!managementUuid.test(library.generation)||!managementRevision.test(library.revision)||enabled&&library.managementAvailable!==true)return
+    setManageConfirm(null)
+    void perform(()=>apiRequest({method:'PUT',url:`${endpoint}/admin/${library.id}/management`,data:{enabled,expectedRevision:library.revision,expectedGeneration:library.generation}}),enabled?'Режим управления включён. Назначьте отдельные права папок.':'Режим управления отключён.',true)
+  }
+  async function recoverManagement(library:AdminLibrary){
+    const operationId=library.managementOperationId
+    if(busy||mutation.current||library.managementPending!==true||typeof operationId!=='string'||!managementUuid.test(operationId))return
+    mutation.current=true;setBusy(true);onMutationBusyChange(true);setError('');setStatus('')
+    try{
+      const result=await apiRequest<{operationId:string;state:string}>({method:'POST',url:`${endpoint}/admin/${library.id}/management/recover`,data:{operationId},skipRefresh:true})
+      if(!result||result.operationId!==operationId||!['reserved','ambiguous','reconciled','rejected'].includes(result.state))throw Error('invalid receipt')
+      recoveryRefresh.current=library.id
+      setStatus(result.state==='reconciled'||result.state==='rejected'?'Проверка завершена. Сверяем доступность библиотеки.':'Операция ещё проверяется. Действие не отправлено повторно.')
+    }catch{setError('Состояние операции не подтверждено. Повторите проверку позже; действие не было отправлено повторно.')}
+    finally{reload();onUpdate?.();mutation.current=false;setBusy(false);onMutationBusyChange(false)}
+  }
   const scan = (library: AdminLibrary) => void perform(
     () => apiRequest({ method: 'POST', url: `${endpoint}/admin/${library.id}/scan` }), 'Индекс обновлён.', true,
   )
@@ -208,7 +240,7 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
           <span className="library-admin__card-header">
             <span className="library-admin__disk"><HardDrive size={19} aria-hidden="true"/></span>
             <span className="library-admin__card-copy"><span className="library-admin__card-name" id={`${cardId}-name`}>{library.name}</span>
-            <span className="library-admin__mode">{nfsMode(library) ?? 'Доступ по правам'}</span></span>
+            <span className="library-admin__mode">{library.managementEnabled===true?'Управление по правам':nfsMode(library) ?? 'Доступ по правам'}</span></span>
             <span className={`library-admin__badge${library.enabled && library.available?' library-admin__badge--active':''}`}>{library.enabled === false?'Отключена':library.available === false?'Недоступна':library.enabled === true?'Активна':'Статус неизвестен'}</span>
           </span>
           </button>
@@ -220,16 +252,43 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
     {selected && <section className="library-admin__workspace" aria-label="Настройки выбранной библиотеки">
       <header className="library-admin__workspace-header"><div><h3>{selected.name}</h3><span className="muted">{selected.available?'Источник доступен':'Источник недоступен'}</span></div>
       <div className="library-admin__actions">
-        {selected.enabled === true ? <button className="library-admin__switch" role="switch" aria-checked="true" aria-label="Библиотека включена" type="button" disabled={busy || !selected.revision} onClick={()=>setConfirm(selected)}><span>Включена</span><span className="library-admin__toggle" aria-hidden="true"/></button>
-          : selected.enabled === false ? <button className="button button--ghost" type="button" disabled={busy || !selected.revision} onClick={()=>changeEnabled(selected,true)}>Включить библиотеку</button> : null}
-        <button className="button button--ghost" type="button" disabled={busy || selected.scanning || selected.available === false} onClick={()=>scan(selected)}><RefreshCw size={15} aria-hidden="true"/>{selected.indexed?'Обновить индекс':'Индексировать'}</button>
+        {selected.enabled === true ? <button className="library-admin__switch" role="switch" aria-checked="true" aria-label="Библиотека включена" type="button" disabled={busy || !selected.revision || selected.managementPending===true} onClick={()=>setConfirm(selected)}><span>Включена</span><span className="library-admin__toggle" aria-hidden="true"/></button>
+          : selected.enabled === false ? <button className="button button--ghost" type="button" disabled={busy || !selected.revision || selected.managementPending===true} onClick={()=>changeEnabled(selected,true)}>Включить библиотеку</button> : null}
+        <button className="button button--ghost" type="button" disabled={busy || selected.scanning || selected.available === false || selected.managementPending===true} onClick={()=>scan(selected)}><RefreshCw size={15} aria-hidden="true"/>{selected.indexed?'Обновить индекс':'Индексировать'}</button>
       </div></header>
       {selected.enabled === false && <p className="library-admin__hint">Библиотека скрыта от пользователей; файлы и права сохранены.</p>}
-      {selected.indexed && !refreshing ? <FolderWorkspace key={selected.id+':'+revision} library={selected} busy={busy} save={(folder,data)=>void perform(
+      {typeof selected.managementEnabled==='boolean'&&<section className="library-admin__management-mode" aria-label="Режим управления">
+        <div><h4>Управление файлами и папками</h4>
+        <p className="library-admin__hint">{selected.managementPending===true?'Незавершённая операция. Проверьте её состояние; повторное выполнение не требуется.':selected.managementEnabled?'Включено. Доступ только по отдельным правам.':selected.managementAvailable===true?'Доступна проверенная служба управления. По умолчанию выключено.':'Недоступно: необходима проверенная служба управления на стороне хранилища.'}</p>
+        <p className="library-admin__hint">Без перезаписи, окончательного удаления или истории версий. Прежняя загрузка не используется в режиме управления.</p></div>
+        {selected.managementPending===true&&typeof selected.managementOperationId==='string'&&managementUuid.test(selected.managementOperationId)&&<button className="button button--ghost" type="button" disabled={busy} onClick={()=>void recoverManagement(selected)}>Проверить операцию</button>}
+        {selected.managementEnabled===true?<button className="button button--ghost" type="button" disabled={busy||!managementTarget} onClick={()=>setManageConfirm(selected)}>Отключить управление</button>:selected.managementAvailable===true?<button className="button button--ghost" type="button" disabled={busy||!managementTarget||selected.enabled!==true} onClick={()=>setManageConfirm(selected)}>Включить управление</button>:null}
+      </section>}
+      {selected.indexed && !refreshing ? <FolderWorkspace key={selected.id+':'+revision} library={selected} busy={busy||selected.managementPending===true} saveManage={(folder,manageUsers)=>{if(!readyManagement(selected)||selected.managementPending!==false)return;void perform(()=>apiRequest({method:'PUT',url:`${endpoint}/admin/${selected.id}/folders/${folder.id}/management`,data:{expectedIdentity:folder.identity,expectedRevision:selected.revision,expectedGeneration:selected.generation,manageUsers}}),'Права управления сохранены.',true)}} save={(folder,data)=>void perform(
         ()=>apiRequest({method:'PUT',url:`${endpoint}/admin/${selected.id}/folders/${folder.id}/policy`,data}),'Права сохранены.',true)}/> : null}
     </section>}
+    {manageConfirm&&<ManagementConfirmation enabled={manageConfirm.managementEnabled!==true} name={manageConfirm.name} cancel={()=>setManageConfirm(null)} proceed={()=>changeManagement(manageConfirm,manageConfirm.managementEnabled!==true)}/>}
     {confirm && <DisableConfirmation name={confirm.name} cancel={()=>setConfirm(null)} proceed={()=>changeEnabled(confirm,false)}/>}
   </section>
+}
+
+function ManagementConfirmation({enabled,name,cancel,proceed}:{enabled:boolean;name:string;cancel():void;proceed():void}){
+  const cancelRef=useRef<HTMLButtonElement>(null),confirmRef=useRef<HTMLButtonElement>(null),label=useId()
+  useEffect(()=>{
+    const previous=document.activeElement instanceof HTMLElement?document.activeElement:null
+    cancelRef.current?.focus();return()=>{if(previous?.isConnected)previous.focus()}
+  },[])
+  return <div className="library-admin__confirm-overlay" onPointerDown={event=>event.stopPropagation()}>
+    <section className="library-admin__confirm" role="dialog" aria-modal="true" aria-labelledby={label} onKeyDown={event=>{
+      if(event.key==='Escape'){event.preventDefault();event.stopPropagation();cancel()}
+      if(event.key==='Tab'){event.preventDefault();event.stopPropagation();(document.activeElement===cancelRef.current?confirmRef:cancelRef).current?.focus()}
+    }}>
+      <h3 id={label}>{enabled?'Включить управление библиотекой?':'Отключить управление библиотекой?'}</h3>
+      <p><strong>{name}</strong></p>
+      {enabled?<p>Создание папок, переименование, перемещение и корзина будут доступны только пользователям с отдельно заданными правами управления. Прежний режим добавления новых файлов не используется. Перезапись и окончательное удаление запрещены.</p>:<p>Новые операции управления станут недоступны. Файлы, корзина и настройки прав сохранятся. Незавершённая операция блокирует отключение.</p>}
+      <div className="library-admin__actions"><button type="button" className="button button--ghost" ref={cancelRef} onClick={cancel}>Отмена</button><button type="button" className="button button--primary" ref={confirmRef} onClick={proceed}>{enabled?'Включить управление':'Отключить управление'}</button></div>
+    </section>
+  </div>
 }
 
 function DisableConfirmation({name,cancel,proceed}:{name:string;cancel():void;proceed():void}) {
@@ -257,7 +316,7 @@ function DisableConfirmation({name,cancel,proceed}:{name:string;cancel():void;pr
 
 type PolicyData = { expectedIdentity: string; readMode: Folder['readMode']; readUsers: number[] | null; uploadUsers: number[] | null; publishUsers: number[] | null }
 type FolderQuery = {parent:string; q?:never} | {q:string;parent?:never}
-function FolderWorkspace({library,busy,save}:{library:AdminLibrary;busy:boolean;save(folder:Folder,data:PolicyData):void}) {
+function FolderWorkspace({library,busy,save,saveManage}:{library:AdminLibrary;busy:boolean;save(folder:Folder,data:PolicyData):void;saveManage(folder:Folder,manageUsers:number[]|null):void}) {
   const [folder,setFolder]=useState<Folder|null>(null)
   const [search,setSearch]=useState('')
   const query=search.trim()
@@ -281,7 +340,7 @@ function FolderWorkspace({library,busy,save}:{library:AdminLibrary;busy:boolean;
       {folder ? <>
         <header><span className="library-admin__permission-label"><ShieldCheck size={16} aria-hidden="true"/> Права доступа</span><h4>{folder.path[folder.path.length-1]??'Корень библиотеки'}</h4>
         <p className="library-admin__breadcrumb">{library.name}{folder.path.length?' / '+folder.path.join(' / '):''}</p></header>
-        <FolderPolicy key={folder.id+folder.identity} folder={folder} busy={busy} readOnly={library.readOnly===true} save={data=>save(folder,data)}/>
+        <FolderPolicy key={folder.id+folder.identity} folder={folder} busy={busy} readOnly={library.readOnly===true} legacyWriteDisabled={library.managementEnabled===true} manageEnabled={readyManagement(library)&&library.managementPending===false&&(folder.manageUsers===null||Array.isArray(folder.manageUsers)&&folder.manageUsers.every(value=>Number.isSafeInteger(value)&&value>0))} saveManage={users=>saveManage(folder,users)} save={data=>save(folder,data)}/>
       </> : <p className="muted">Выберите папку, чтобы настроить права доступа.</p>}
     </section>
   </div>
@@ -330,8 +389,8 @@ function FolderRow({folder,depth,selected,select,busy,libraryId,expandable,rootO
   </div>
 }
 
-function FolderPolicy({ folder, busy, readOnly, save }: {
-  folder: Folder; busy: boolean; readOnly: boolean;
+function FolderPolicy({ folder, busy, readOnly, save, manageEnabled, saveManage, legacyWriteDisabled }: {
+  folder: Folder; busy: boolean; readOnly: boolean; manageEnabled:boolean;legacyWriteDisabled:boolean;saveManage(users:number[]|null):void;
   save(data: { expectedIdentity: string; readMode: Folder['readMode']; readUsers: number[] | null; uploadUsers: number[] | null; publishUsers: number[] | null }): void
 }) {
   const [users, setUsers] = useState<AdminUser[]>([])
@@ -339,6 +398,7 @@ function FolderPolicy({ folder, busy, readOnly, save }: {
   const [readUsers, setReadUsers] = useState(folder.readUsers ?? [])
   const [uploadUsers, setUploadUsers] = useState(folder.uploadUsers)
   const [publishUsers, setPublishUsers] = useState(folder.publishUsers)
+  const [manageUsers,setManageUsers]=useState(folder.manageUsers??null)
   const [confirmed, setConfirmed] = useState(false)
   const [loadError, setLoadError] = useState(false)
   const [usersLoading, setUsersLoading] = useState(true)
@@ -362,10 +422,10 @@ function FolderPolicy({ folder, busy, readOnly, save }: {
     {[...users.map(item=>({id:item.id,name:item.name,email:item.email})),...value.filter(userId=>!users.some(item=>item.id===userId)).map(id=>({id,name:`Пользователь №${id}`,email:''}))].map(item=><label key={item.id} className="library-admin__user"><input type="checkbox" checked={value.includes(item.id)} onChange={event=>change(event.currentTarget.checked?[...value,item.id]:value.filter(id=>id!==item.id))}/><span><strong>{item.name}</strong>{item.email&&<small>{item.email}</small>}</span></label>)}
     {!users.length&&!value.length&&!usersLoading&&!loadError&&<span className="muted">Нет активных пользователей</span>}
   </fieldset>
-  return <form className="external-libraries__policy" onSubmit={(event) => {
+  return <><form className="external-libraries__policy" onSubmit={(event) => {
     event.preventDefault()
     if (busy || loadError || usersLoading || (folder.replaced && !confirmed)) return
-    save({ expectedIdentity: folder.identity, readMode: readMode || null, readUsers: readMode === 'users' ? readUsers : null, uploadUsers: readOnly ? (folder.appendTarget === true ? uploadUsers : null) : uploadUsers, publishUsers: readOnly ? null : publishUsers })
+    save({ expectedIdentity: folder.identity, readMode: readMode || null, readUsers: readMode === 'users' ? readUsers : null, uploadUsers: legacyWriteDisabled ? folder.uploadUsers : readOnly ? (folder.appendTarget === true ? uploadUsers : null) : uploadUsers, publishUsers: readOnly ? null : publishUsers })
   }}>
     {loadError ? <p role="alert">Список пользователей не удалось загрузить.</p> : null}
     {folder.replaced ? <label className="library-admin__confirmation"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.currentTarget.checked)} /> Применить настройки к новой папке</label> : null}
@@ -373,15 +433,15 @@ function FolderPolicy({ folder, busy, readOnly, save }: {
       <option value="">Наследовать</option><option value="closed">Запретить</option><option value="all">Всем вошедшим</option><option value="users">Выбранным пользователям</option>
     </select></label>
     {readMode === 'users' ? selectUsers(readUsers, setReadUsers, 'Кто может читать') : null}
-    {readOnly ? (folder.appendTarget === true ? <>
+    {readOnly ? (legacyWriteDisabled ? <p className="muted">Прежняя загрузка недоступна в режиме управления. Существующие настройки сохраняются.</p> : folder.appendTarget === true ? <>
       <p className="muted">Разрешить добавление новых файлов только в эту папку. Замена файлов и гостевые ссылки отключены.</p>
       {selectUsers(uploadUsers ?? [], setUploadUsers, 'Кто может добавлять файлы')}
       {uploadUsers && uploadUsers.length > 0 ? <button type="button" className="text-link library-admin__clear-append" disabled={busy} onClick={() => setUploadUsers([])}>Отключить добавление</button> : null}
     </> : <p className="muted">NFS доступна только для чтения. Загрузка и гостевые ссылки отключены.</p>) : <>
-    <label className="field">Загрузка<select className="input" disabled={busy || usersLoading || loadError} value={uploadUsers === null ? 'inherit' : 'explicit'} onChange={(event) => setUploadUsers(event.currentTarget.value === 'inherit' ? null : [])}>
+    <label className="field">Загрузка<select className="input" disabled={busy || usersLoading || loadError || legacyWriteDisabled} value={uploadUsers === null ? 'inherit' : 'explicit'} onChange={(event) => setUploadUsers(event.currentTarget.value === 'inherit' ? null : [])}>
       <option value="inherit">Наследовать</option><option value="explicit">Свой список (пустой запрещает)</option>
     </select></label>
-    {uploadUsers !== null ? selectUsers(uploadUsers, setUploadUsers, 'Кто может загружать') : null}
+    {!legacyWriteDisabled && uploadUsers !== null ? selectUsers(uploadUsers, setUploadUsers, 'Кто может загружать') : null}
     <label className="field">Публикация<select className="input" disabled={busy || usersLoading || loadError} value={publishUsers === null ? 'inherit' : 'explicit'} onChange={(event) => setPublishUsers(event.currentTarget.value === 'inherit' ? null : [])}>
       <option value="inherit">Наследовать</option><option value="explicit">Свой список (пустой запрещает)</option>
     </select></label>
@@ -392,4 +452,18 @@ function FolderPolicy({ folder, busy, readOnly, save }: {
       <button className="button button--primary" disabled={busy || usersLoading || loadError || (folder.replaced && !confirmed)} type="submit">Сохранить права</button>
     </div>
   </form>
+  {manageEnabled&&<form className="external-libraries__policy library-admin__management-acl" onSubmit={event=>{event.preventDefault();if(!busy&&!usersLoading&&!loadError&&!folder.replaced)saveManage(manageUsers)}}>
+    <h4>Отдельные права управления</h4>
+    <p className="library-admin__hint">Чтение и управление — отдельные разрешения. Пустой список запрещает управление; наследование не выдаёт новые права.</p>
+    {folder.replaced&&<p className="library-admin__hint">Папка заменена. Сначала подтвердите обычные права для новой папки.</p>}
+    <label className="field">Управление файлами<select className="input" disabled={busy||usersLoading||loadError||folder.replaced} value={manageUsers===null?'inherit':'explicit'} onChange={event=>setManageUsers(event.currentTarget.value==='inherit'?null:[])}>
+      <option value="inherit">Наследовать</option><option value="explicit">Свой список (пустой запрещает)</option>
+    </select></label>
+    {manageUsers!==null?selectUsers(manageUsers,setManageUsers,'Кто может управлять файлами'):null}
+    <div className="library-admin__policy-actions">
+     <button className="button button--ghost" type="button" disabled={busy} onClick={()=>setManageUsers(folder.manageUsers??null)}>Отменить правки</button>
+     <button className="button button--primary" type="submit" disabled={busy||usersLoading||loadError||folder.replaced}>Сохранить права управления</button>
+    </div>
+  </form>}
+  </>
 }

@@ -1011,7 +1011,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 58
+    "SELECT count(*) FROM migrations;")" = 59
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1026,11 +1026,19 @@ docker exec "$DB_CID" \
 
   # A previous signed TEST backup had the exact preceding schema. It passes
   # historical preflight but must still migrate before current-schema use.
+  validator_sql -c "ALTER TABLE external_libraries DROP CONSTRAINT external_libraries_management_pending_fk;
+    DROP TABLE external_library_management_operations,external_library_management_refusals;
+    ALTER TABLE external_libraries DROP COLUMN management_pending,DROP COLUMN management_enabled;
+    ALTER TABLE external_library_acl DROP COLUMN manage_users;
+    DELETE FROM migrations WHERE timestamp=1792834000000 AND name='ExternalLibraryManagement1792834000000'" >/dev/null
+  test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 58
+  validate_restored_database historical
+  validator_refuses current "Migration compatibility failed: expected current 37-table schema"
   validator_sql -c "ALTER TABLE external_libraries DROP COLUMN enabled;
     DELETE FROM migrations WHERE timestamp=1792833900000 AND name='ExternalLibraryEnabled1792833900000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 57
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 35-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 37-table schema"
   echo "EXTERNAL_LIBRARY_ENABLED_HISTORICAL_57_ACCEPTED_CURRENT_REJECTED"
 )
 
@@ -1343,8 +1351,8 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "ExternalLibraryEnabled1792833900000");
-        for (const migration of ["ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
+        assert.equal(row.name, "ExternalLibraryManagement1792834000000");
+        for (const migration of ["ExternalLibraryManagement1792834000000", "ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
           const [current] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
           assert.equal(current.name, migration);
           await db.undoLastMigration({ transaction: "all" });
@@ -1488,7 +1496,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 58
+    'SELECT count(*) FROM public.migrations')" = 59
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1510,7 +1518,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_58_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_59_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1527,7 +1535,7 @@ echo "=== VALIDATOR CASE 7: HISTORICAL IS NOT CURRENT ==="
 
 validator_refuses \
   current \
-  "Migration compatibility failed: expected current 35-table schema"
+  "Migration compatibility failed: expected current 37-table schema"
 
 echo "=== VERIFY ORIGINAL E2E DATABASE UNCHANGED ==="
 
@@ -1538,7 +1546,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 58
+  "SELECT count(*) FROM migrations")" = 59
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

@@ -57,7 +57,7 @@ pg(
     });
     beforeEach(async () => {
       await db.query(
-        `TRUNCATE nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
+        `TRUNCATE external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
       );
       await db.query(
         "INSERT INTO external_libraries(id,name,source_identity,generation) VALUES($1,'test',$2,$3)",
@@ -100,7 +100,7 @@ pg(
     afterAll(async () => {
       if (db?.isInitialized) {
         await db.query(
-          "DROP TABLE IF EXISTS nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users",
+          "DROP TABLE IF EXISTS external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users",
         );
         await db.destroy();
       }

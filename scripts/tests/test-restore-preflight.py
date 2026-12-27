@@ -20,7 +20,8 @@ CORE = 'users files folders share_links upload_sessions refresh_tokens migration
 COPY_CURRENT = CORE + ' upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations'
 PREVIEW = COPY_CURRENT + ' user_deletion_operations'
 VIEWER = PREVIEW + ' viewer_capabilities'
-CURRENT = VIEWER + ' public_share_appearance public_folder_showcase external_libraries external_library_nodes external_library_acl external_library_links external_library_uploads owner_admission_receipts upload_admission_settings user_favorites nfs_append_operations file_activity recent_files file_versions file_version_operations file_version_cleanup'
+PREVIOUS = VIEWER + ' public_share_appearance public_folder_showcase external_libraries external_library_nodes external_library_acl external_library_links external_library_uploads owner_admission_receipts upload_admission_settings user_favorites nfs_append_operations file_activity recent_files file_versions file_version_operations file_version_cleanup'
+CURRENT = PREVIOUS + ' external_library_management_operations external_library_management_refusals'
 MIGRATIONS = []
 for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     timestamp = path.name.split('-', 1)[0]
@@ -28,7 +29,7 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 58 or MIGRATIONS[-17:] != [
+if len(MIGRATIONS) != 59 or MIGRATIONS[-18:] != [
     "1792832400000:PublicShareAppearance1792832400000",
     "1792832500000:FinalizeOwnerSsdFilename1792832500000",
     "1792832600000:PublicFolderShowcase1792832600000",
@@ -46,6 +47,7 @@ if len(MIGRATIONS) != 58 or MIGRATIONS[-17:] != [
     "1792833710000:EnableSsdVersionPublication1792833710000",
     "1792833800000:StorageAnalyzerIndexes1792833800000",
     "1792833900000:ExternalLibraryEnabled1792833900000",
+    "1792834000000:ExternalLibraryManagement1792834000000",
 ]:
     raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -95,7 +97,7 @@ class RestorePreflight(unittest.TestCase):
                     missing_ssd_migration=False,
                     preview_catalog_fail=False, viewer_reset_fail=False, external_reset_fail=False):
         if tables is None:
-            tables = PREVIEW if legacy_preview else VIEWER if legacy_viewer or legacy_bound_viewer else CURRENT
+            tables = PREVIEW if legacy_preview else VIEWER if legacy_viewer or legacy_bound_viewer else PREVIOUS if legacy_112 else CURRENT
         source = (ROOT / 'scripts/restore.sh').read_text()
         start = source.index('# The dump is SQL, not a list of table names.')
         end = source.index('# Security: scan a storage', start)
@@ -203,7 +205,8 @@ docker() {
         *"Exact external library delivery catalog"*) printf 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a\n' ;;
         *"Exact external library catalog"*)
           if [ -f "$TEST_TMP/migrated" ] || [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MIGRATIONS" ]; then
-            printf '99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888\n'
+            printf 'f80f6e717d52f97d541bff8fd892357db430b478c3519da649cb30ce08ffe951\n'
+          elif [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_PRIOR_RELEASE_MIGRATIONS" ]; then printf '99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888\n'
           else printf '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895\n'; fi ;;
         *"Exact public folder showcase catalog"*) printf 't\n' ;;
         *"Exact SSD final filename guard"*) printf 't\n' ;;

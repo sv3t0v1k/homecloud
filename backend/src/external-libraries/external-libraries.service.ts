@@ -20,7 +20,13 @@ import {
   parseExternalSources,
   type RegisteredLibrarySource,
 } from "./library-catalog";
-import { LibraryIndexer } from "./library-index";
+import { LibraryIndexer, type LibrarySnapshot } from "./library-index";
+import { ManagementAdmission } from "./management/management-admission";
+import { ManagementCoordinator } from "./management/management-coordinator";
+import {
+  ManagementProfileRegistry,
+  localRegisteredNativeRoot,
+} from "./management/management-client";
 import {
   externalLibraryId,
   readNavigation,
@@ -68,6 +74,8 @@ type LibraryRow = {
   revision: string;
   generation: string | null;
   enabled?: boolean;
+  management_enabled?: boolean;
+  management_pending?: string | null;
 };
 
 export type LocalLibraryDownload = {
@@ -188,6 +196,9 @@ export class ExternalLibrariesService {
   private readonly nfsRegistry: NfsLibraryRegistry;
   private readonly writeKeys: ReadonlySet<string>;
   private readonly appendCatalogue?: NfsAppendCatalogue;
+  private readonly managementProfiles = new ManagementProfileRegistry();
+  private readonly managementAdmission: ManagementAdmission;
+  private readonly management: ManagementCoordinator;
   private readonly recentNfsProbe = new Map<
     string,
     { at: number; available: boolean }
@@ -219,6 +230,162 @@ export class ExternalLibrariesService {
     for (const key of this.writeKeys)
       if (!this.sources.has(key))
         throw new Error("Unregistered external writer");
+    this.managementAdmission = new ManagementAdmission(this.db);
+    this.management = new ManagementCoordinator(
+      this.managementAdmission,
+      (identity) => this.managementClient(identity),
+      (id, operationId, identity) =>
+        this.scanManagementPending(id, operationId, identity),
+      (identity) => this.verifyManagementReader(identity),
+    );
+  }
+
+  private managementClient(identity: string) {
+    // Overlay only: exact existing reader registration, no legacy local
+    // writer or append-v3 source can coexist with exclusive authority.
+    let nativeRoot: string | undefined;
+    if (isNfsSourceIdentity(identity)) {
+      if (this.nfsRegistry.registered(identity)?.source.version !== 2)
+        return undefined;
+      // NFS server-side authority reconstructs exact enrolled root/export
+      // proof. Never equate NFS client inode with a native NAS inode.
+    } else {
+      const registered = [...this.sources.values()].find(
+        (s) => s.identity === identity,
+      );
+      if (!registered || this.writeKeys.has(registered.key)) return undefined;
+      nativeRoot = localRegisteredNativeRoot(registered.binding.rootIdentity);
+    }
+    const client = this.managementProfiles.find(identity);
+    if (!client) return undefined;
+    return {
+      fingerprint: client.fingerprint,
+      execute: client.execute.bind(client),
+      inspect: client.inspect.bind(client),
+      seal: client.seal.bind(client),
+      bind: async (context: Parameters<typeof client.bind>[0]) => {
+        const proof = await client.bind(context);
+        const root = proof.nativeIdentity([], identity, "folder");
+        if (!root || (nativeRoot !== undefined && root !== nativeRoot))
+          throw new ServiceUnavailableException("Unproved management root");
+        return proof;
+      },
+    };
+  }
+  private async verifyManagementReader(identity: string) {
+    if (!this.managementClient(identity))
+      throw new ServiceUnavailableException("Management authority unavailable");
+    if (isNfsSourceIdentity(identity))
+      await this.probeNfs(identity, AbortSignal.timeout(8_000));
+    else this.checkSource(identity);
+  }
+  manage(actor: UserInfo, id: string, input: unknown) {
+    return this.management.manage(actor, id, input);
+  }
+  managementStatus(actor: UserInfo, id: string, operationId: string) {
+    return this.management.status(actor, id, operationId);
+  }
+  adminRecoverManagement(actor: UserInfo, id: string, input: unknown) {
+    return this.management.adminRecover(actor, id, input);
+  }
+  managementTrash(actor: UserInfo, id: string, offset = 0) {
+    return this.management.trash(actor, id, offset);
+  }
+  configureManagement(actor: UserInfo, id: string, input: unknown) {
+    return this.management.configure(actor, id, input);
+  }
+  setManagementPolicy(
+    actor: UserInfo,
+    id: string,
+    folder: string,
+    input: unknown,
+  ) {
+    return this.management.policy(actor, id, folder, input);
+  }
+
+  /** This is the only pending-aware scan path. Never publish from here.
+   * The exact durable operation remains fenced while the separate coordinator
+   * validates the native receipt and the entire newly scanned catalogue. */
+  private async scanManagementPending(
+    id: string,
+    operationId: string,
+    identity: string,
+  ): Promise<LibrarySnapshot> {
+    const [row] = await this.db.query<LibraryRow[]>(
+      `SELECT l.id,l.source_identity,l.revision,l.generation,l.management_pending
+       FROM external_libraries l JOIN external_library_management_operations op
+         ON op.library_id=l.id AND op.operation_id=l.management_pending
+       WHERE l.id=$1::uuid AND l.source_identity=$2 AND l.management_pending=$3::uuid
+         AND l.enabled AND l.management_enabled AND op.source_identity=l.source_identity
+         AND op.revision=l.revision AND op.generation=l.generation AND op.phase IN ('reserved','ambiguous')`,
+      [id, identity, operationId],
+    );
+    if (!row || !this.managementClient(identity) || this.scanning.size)
+      throw new ServiceUnavailableException(
+        "Management reconciliation unavailable",
+      );
+    this.scanning.add(id);
+    try {
+      const signal = AbortSignal.timeout(120_000);
+      const nfs = isNfsSourceIdentity(identity);
+      const source = nfs
+        ? new NfsLibraryScan(
+            identity,
+            this.nfsRegistry.client(identity),
+            signal,
+          )
+        : DescriptorLibraryScan.fromSource(
+            identity,
+            this.checkSource(identity),
+          );
+      let snapshot: LibrarySnapshot | undefined;
+      const store: LibrarySnapshotStore = {
+        publish: async (libraryId, value) => {
+          if (libraryId !== id || value.sourceIdentity !== identity || snapshot)
+            throw new Error("Unexpected management scan");
+          snapshot = value;
+        },
+      };
+      await new LibraryIndexer(store, {
+        maxEntries: 50_000,
+        maxDepth: 64,
+      }).reindex(id, source, signal);
+      if (!snapshot) throw new Error("Missing management scan");
+      return snapshot;
+    } catch {
+      throw new ServiceUnavailableException(
+        "Management reconciliation scan unavailable",
+      );
+    } finally {
+      this.scanning.delete(id);
+    }
+  }
+
+  private async confirmManagementRead(
+    actor: UserInfo,
+    id: string,
+    baseline: {
+      source_identity: string;
+      generation: string | null;
+      revision: string;
+    },
+    admin = false,
+  ) {
+    await this.db.transaction(async (m) => {
+      await assertNfsActor(m, actor, admin);
+      const [current] = await m.query<LibraryRow[]>(
+        "SELECT id,source_identity,generation,revision,enabled,management_pending FROM external_libraries WHERE id=$1::uuid FOR SHARE",
+        [id],
+      );
+      if (
+        !current ||
+        (!admin && (!current.enabled || current.management_pending)) ||
+        current.source_identity !== baseline.source_identity ||
+        current.generation !== baseline.generation ||
+        current.revision !== baseline.revision
+      )
+        throw new NotFoundException();
+    });
   }
 
   private get allSources() {
@@ -469,7 +636,7 @@ export class ExternalLibrariesService {
     if (!this.allSources.length) return [];
     const identities = this.allSources.map(({ identity }) => identity);
     const rows = await this.db.query<LibraryRow[]>(
-      "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE enabled AND source_identity = ANY($1::text[]) ORDER BY name,id",
+      "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE enabled AND management_pending IS NULL AND source_identity = ANY($1::text[]) ORDER BY name,id",
       [identities],
     );
     const result: {
@@ -562,7 +729,7 @@ export class ExternalLibrariesService {
       const current = new Map(
         (
           await manager.query<LibraryRow[]>(
-            "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE enabled AND id=ANY($1::uuid[])",
+            "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE enabled AND management_pending IS NULL AND id=ANY($1::uuid[])",
             [[...verified.keys()]],
           )
         ).map((row) => [row.id, row]),
@@ -589,6 +756,76 @@ export class ExternalLibrariesService {
   }
 
   async browse(
+    actor: UserInfo,
+    id: string,
+    parent: string | null,
+    offset: number,
+  ) {
+    const { managementBaseline, ...view } = await this.browseRead(
+      actor,
+      id,
+      parent,
+      offset,
+    );
+    const client = this.managementClient(managementBaseline.source_identity);
+    if (!client) return view;
+    let context:
+      | Awaited<ReturnType<ManagementAdmission["navigationCandidates"]>>
+      | undefined;
+    try {
+      const keys = view.entries.map((e) => e.id);
+      context = await this.managementAdmission.navigationCandidates(
+        actor,
+        id,
+        parent,
+        keys,
+      );
+      if (
+        context.sourceIdentity !== managementBaseline.source_identity ||
+        context.generation !== managementBaseline.generation ||
+        context.revision !== managementBaseline.revision
+      )
+        throw new NotFoundException();
+      const proof = await client.bind(context);
+      if (
+        this.managementClient(context.sourceIdentity)?.fingerprint !==
+        client.fingerprint
+      )
+        throw new ServiceUnavailableException();
+      const current = await this.managementAdmission.navigationCapabilities(
+        actor,
+        id,
+        parent,
+        keys,
+        proof,
+      );
+      const manageable = new Set(current.manageableEntryIds);
+      return {
+        ...view,
+        managementAvailable: true,
+        managementEnabled: current.managementEnabled,
+        generation: current.generation,
+        revision: current.revision,
+        canManage: current.canManage,
+        entries: view.entries.map((e) => ({
+          ...e,
+          canManage: manageable.has(e.id),
+        })),
+      };
+    } catch {
+      // The old browse proof predates a potential long network operation.
+      // Return it read-only only if its exact auth/index/lifecycle cut survives.
+      await this.confirmManagementRead(actor, id, managementBaseline);
+      return {
+        ...view,
+        managementAvailable: false,
+        managementEnabled: context?.managementEnabled ?? false,
+        canManage: false,
+      };
+    }
+  }
+
+  private async browseRead(
     actor: UserInfo,
     id: string,
     parent: string | null,
@@ -706,6 +943,7 @@ export class ExternalLibrariesService {
       );
       return {
         ...currentView,
+        managementBaseline: baseline,
         readOnly: true,
         canUpload: false,
         canPublish: false,
@@ -725,7 +963,7 @@ export class ExternalLibrariesService {
     );
     if (!view) throw new NotFoundException();
     const [library] = await this.db.query<LibraryRow[]>(
-      "SELECT source_identity,revision,generation FROM external_libraries WHERE id = $1::uuid AND enabled",
+      "SELECT source_identity,revision,generation FROM external_libraries WHERE id = $1::uuid AND enabled AND management_pending IS NULL",
       [id],
     );
     if (!library) throw new NotFoundException();
@@ -733,7 +971,7 @@ export class ExternalLibrariesService {
     return this.db.transaction("REPEATABLE READ", async (manager) => {
       await assertNfsActor(manager, actor);
       const [current] = await manager.query<LibraryRow[]>(
-        "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid AND enabled FOR SHARE",
+        "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid AND enabled AND management_pending IS NULL FOR SHARE",
         [id],
       );
       if (
@@ -753,6 +991,7 @@ export class ExternalLibrariesService {
       if (!fresh) throw new NotFoundException();
       return {
         ...fresh,
+        managementBaseline: current,
         canUpload:
           fresh.canUpload && this.writerEnabled(library.source_identity),
       };
@@ -762,7 +1001,7 @@ export class ExternalLibrariesService {
   async adminView(actor: UserInfo) {
     await this.requireAdmin(actor);
     let rows = await this.db.query<LibraryRow[]>(
-      "SELECT id, name, source_identity, generation, enabled, revision::text FROM external_libraries ORDER BY name,id",
+      "SELECT id, name, source_identity, generation, enabled, revision::text, management_enabled, management_pending FROM external_libraries ORDER BY name,id",
     );
     const sources: {
       key: string;
@@ -795,16 +1034,96 @@ export class ExternalLibrariesService {
     rows = await this.db.transaction(async (manager) => {
       await assertNfsActor(manager, actor, true);
       return manager.query<LibraryRow[]>(
-        "SELECT id, name, source_identity, generation, enabled, revision::text FROM external_libraries ORDER BY name,id",
+        "SELECT id, name, source_identity, generation, enabled, revision::text, management_enabled, management_pending FROM external_libraries ORDER BY name,id",
       );
     });
+    const managementAvailable = new Map<
+      string,
+      { generation: string; revision: string }
+    >();
+    await Promise.all(
+      rows.map(async (row) => {
+        const client = this.managementClient(row.source_identity);
+        if (
+          !client ||
+          !row.generation ||
+          !sources.find((source) =>
+            this.allSources.some(
+              (registered) =>
+                registered.key === source.key &&
+                registered.identity === row.source_identity,
+            ),
+          )?.available
+        )
+          return;
+        try {
+          const context = await this.managementAdmission.adminCandidates(
+            actor,
+            row.id,
+          );
+          const proof = await client.bind(context);
+          if (
+            this.managementClient(context.sourceIdentity)?.fingerprint !==
+              client.fingerprint ||
+            !proof.nativeIdentity([], context.sourceIdentity, "folder")
+          )
+            return;
+          await this.confirmManagementRead(
+            actor,
+            row.id,
+            {
+              source_identity: context.sourceIdentity,
+              generation: context.generation,
+              revision: context.revision,
+            },
+            true,
+          );
+          managementAvailable.set(row.id, {
+            generation: context.generation,
+            revision: context.revision,
+          });
+        } catch {
+          /* unproved management controls stay unavailable */
+        }
+      }),
+    );
+    if (
+      managementAvailable.size ||
+      rows.some((row) => this.managementClient(row.source_identity))
+    ) {
+      rows = await this.db.transaction(async (m) => {
+        await assertNfsActor(m, actor, true);
+        return m.query<LibraryRow[]>(
+          "SELECT id,name,source_identity,generation,enabled,revision::text,management_enabled,management_pending FROM external_libraries ORDER BY name,id",
+        );
+      });
+    }
     return {
       sources,
       libraries: rows.map(
-        ({ id, name, generation, source_identity, enabled, revision }) => ({
+        ({
+          id,
+          name,
+          generation,
+          source_identity,
+          enabled,
+          revision,
+          management_enabled,
+          management_pending,
+        }) => ({
           id,
           name,
           enabled: enabled === true,
+          managementEnabled: management_enabled === true,
+          managementAvailable:
+            managementAvailable.get(id)?.generation === generation &&
+            managementAvailable.get(id)?.revision === revision &&
+            management_pending == null,
+          generation,
+          managementPending: management_pending != null,
+          ...(management_pending
+            ? { managementOperationId: management_pending }
+            : {}),
           available:
             sources.find((source) =>
               this.allSources.some(
@@ -844,10 +1163,15 @@ export class ExternalLibrariesService {
     return this.db.transaction(async (manager) => {
       await assertNfsActor(manager, actor, true);
       const [row] = await manager.query<LibraryRow[]>(
-        "SELECT id,source_identity,enabled,revision::text FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
+        "SELECT id,source_identity,enabled,revision::text,management_pending FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
         [id],
       );
       if (!row) throw new NotFoundException();
+      if (row.management_pending)
+        throw new ConflictException({
+          code: "LIBRARY_BUSY",
+          message: "Management operation pending",
+        });
       if (row.revision !== data.expectedRevision)
         throw new ConflictException({
           code: "LIBRARY_CHANGED",
@@ -929,10 +1253,15 @@ export class ExternalLibrariesService {
     this.scanning.add(id);
     try {
       const [row] = await this.db.query<LibraryRow[]>(
-        "SELECT id, source_identity, revision, generation FROM external_libraries WHERE id=$1::uuid",
+        "SELECT id, source_identity, revision, generation, management_pending FROM external_libraries WHERE id=$1::uuid",
         [id],
       );
       if (!row) throw new NotFoundException();
+      if (row.management_pending)
+        throw new ConflictException({
+          code: "LIBRARY_BUSY",
+          message: "Management operation pending",
+        });
       const nfs = isNfsSourceIdentity(row.source_identity);
       if (nfs) {
         if (!actor) throw new NotFoundException();
@@ -996,6 +1325,70 @@ export class ExternalLibrariesService {
     rawParent?: unknown,
     rawQuery?: unknown,
   ) {
+    const { managementBaseline, ...view } = await this.adminFoldersRead(
+      actor,
+      id,
+      offset,
+      rawParent,
+      rawQuery,
+    );
+    const client = this.managementClient(managementBaseline.source_identity);
+    if (client) {
+      try {
+        const context = await this.managementAdmission.adminCandidates(
+          actor,
+          id,
+        );
+        if (
+          context.generation !== managementBaseline.generation ||
+          context.revision !== managementBaseline.revision ||
+          context.sourceIdentity !== managementBaseline.source_identity
+        )
+          throw new NotFoundException();
+        const proof = await client.bind(context);
+        if (
+          this.managementClient(context.sourceIdentity)?.fingerprint !==
+            client.fingerprint ||
+          !proof.nativeIdentity([], context.sourceIdentity, "folder")
+        )
+          throw new ServiceUnavailableException();
+        await this.confirmManagementRead(actor, id, managementBaseline, true);
+        return {
+          ...view,
+          managementAvailable: true,
+          managementEnabled: managementBaseline.management_enabled === true,
+          generation: context.generation,
+          revision: context.revision,
+          entries:
+            managementBaseline.management_enabled === true
+              ? view.entries
+              : view.entries.map(({ manageUsers, ...entry }) => {
+                  void manageUsers;
+                  return entry;
+                }),
+        };
+      } catch {
+        await this.confirmManagementRead(actor, id, managementBaseline, true);
+      }
+    }
+    return {
+      ...view,
+      entries: view.entries.map(({ manageUsers, ...entry }) => {
+        void manageUsers;
+        return entry;
+      }),
+      managementAvailable: false,
+      managementEnabled: managementBaseline.management_enabled === true,
+    };
+  }
+
+  private async adminFoldersRead(
+    actor: UserInfo,
+    id: string,
+    offset: number,
+    rawParent?: unknown,
+    rawQuery?: unknown,
+  ) {
     if (
       !Number.isInteger(offset) ||
       offset < 0 ||
@@ -1050,6 +1443,7 @@ export class ExternalLibrariesService {
         readUsers: number[] | null;
         uploadUsers: number[] | null;
         publishUsers: number[] | null;
+        manageUsers: number[] | null;
       }[]
     >(
       `WITH l AS (SELECT * FROM external_libraries WHERE id=$1::uuid AND generation IS NOT NULL),
@@ -1062,7 +1456,7 @@ export class ExternalLibrariesService {
       SELECT encode(d.path_key,'hex') AS id,d.path,d.identity,
              EXISTS(SELECT 1 FROM d child WHERE child.parent_key=d.path_key) AS "hasChildren",
              (a.folder_identity IS NOT NULL AND a.folder_identity <> d.identity) AS replaced,
-             a.read_mode AS "readMode",a.read_users AS "readUsers",a.upload_users AS "uploadUsers",a.publish_users AS "publishUsers"
+             a.read_mode AS "readMode",a.read_users AS "readUsers",a.upload_users AS "uploadUsers",a.publish_users AS "publishUsers",a.manage_users AS "manageUsers"
       FROM d LEFT JOIN external_library_acl a USING(library_id,path_key)
       WHERE ($4::text IS NULL OR ($4='root' AND (d.parent_key=decode($2,'hex') OR d.parent_key IS NULL))
           OR ($4<>'root' AND encode(d.parent_key,'hex')=$4))
@@ -1152,7 +1546,7 @@ export class ExternalLibrariesService {
     return this.db.transaction("REPEATABLE READ", async (manager) => {
       await assertNfsActor(manager, actor, true);
       const [current] = await manager.query<LibraryRow[]>(
-        "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid FOR SHARE",
+        "SELECT id,source_identity,revision,generation,management_enabled FROM external_libraries WHERE id=$1::uuid FOR SHARE",
         [id],
       );
       if (!current || !sameNfsGeneration(current, library))
@@ -1221,6 +1615,7 @@ export class ExternalLibrariesService {
       }
       return {
         entries: final,
+        managementBaseline: current,
         nextOffset: folders.length > 100 ? offset + 100 : null,
       };
     });
@@ -1271,10 +1666,15 @@ export class ExternalLibrariesService {
     await this.db.transaction(async (manager) => {
       await assertNfsActor(manager, actor, true);
       const [library] = await manager.query<LibraryRow[]>(
-        "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
+        "SELECT id,source_identity,revision,generation,management_pending FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
         [id],
       );
       if (!library?.generation) throw new NotFoundException();
+      if (library.management_pending)
+        throw new ConflictException({
+          code: "LIBRARY_BUSY",
+          message: "Management operation pending",
+        });
       if (isNfsSourceIdentity(library.source_identity)) {
         if (!nfsBinding || !sameNfsGeneration(library, nfsBinding.library))
           throw new ConflictException("Folder changed; reload its settings");
@@ -1315,7 +1715,8 @@ export class ExternalLibrariesService {
         `INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,read_users,upload_users,publish_users)
           VALUES ($1::uuid,decode($2,'hex'),$3,$4,$5::int[],$6::int[],$7::int[])
           ON CONFLICT(library_id,path_key) DO UPDATE SET folder_identity=excluded.folder_identity,
-            read_mode=excluded.read_mode,read_users=excluded.read_users,upload_users=excluded.upload_users,publish_users=excluded.publish_users`,
+            read_mode=excluded.read_mode,read_users=excluded.read_users,upload_users=excluded.upload_users,publish_users=excluded.publish_users,
+            manage_users=CASE WHEN external_library_acl.folder_identity=excluded.folder_identity THEN external_library_acl.manage_users WHEN external_library_acl.manage_users IS NULL THEN NULL ELSE '{}'::integer[] END`,
         [
           id,
           folder,
@@ -1508,7 +1909,7 @@ export class ExternalLibrariesService {
           `SELECT l.source_identity, n.node_path, n.identity, encode(n.parent_key,'hex') AS parent_id
             FROM external_libraries l JOIN external_library_nodes n
               ON n.library_id=l.id AND n.generation=l.generation
-            WHERE l.id=$1::uuid AND l.enabled AND n.path_key=decode($2,'hex') AND n.kind='file' FOR SHARE OF l`,
+            WHERE l.id=$1::uuid AND l.enabled AND l.management_pending IS NULL AND n.path_key=decode($2,'hex') AND n.kind='file' FOR SHARE OF l`,
           [id, target],
         );
         if (file && isNfsSourceIdentity(file.source_identity))

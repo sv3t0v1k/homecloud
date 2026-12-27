@@ -12,6 +12,7 @@ import {
   User,
   LogOut,
   Folder,
+  Server,
   File,
   Image,
   FileText,
@@ -71,6 +72,7 @@ type IconName =
   | 'user'
   | 'logout'
   | 'folder'
+  | 'server'
   | 'file'
   | 'image'
   | 'text'
@@ -138,6 +140,7 @@ const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = 
   user: User,
   logout: LogOut,
   folder: Folder,
+  server: Server,
   file: File,
   image: Image,
   text: FileText,
