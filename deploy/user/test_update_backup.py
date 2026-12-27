@@ -1291,35 +1291,53 @@ class SSDDrainCheckpointTransportTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"child completed\n")
         self.assertEqual(phases, ["before-intent", "before-stop", "writers-fenced"])
 
-    def test_append_checkpoint_waits_for_bounded_retirement_before_stop(self):
+    def test_append_checkpoint_waits_for_bounded_intent_and_retirement(self):
         # Exercise the actual child protocol. Use a short legacy ACK budget
-        # and a host retirement that exceeds it without delaying the suite.
+        # and slow host publication/retirement that exceeds it without delaying the suite.
         phases = []
         script = (
             'import importlib.util, os\n'
+            'from pathlib import Path\n'
             'spec=importlib.util.spec_from_file_location("checkpoint",os.environ["HELPER"])\n'
             'module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n'
+            'evidence=Path(os.environ["EVIDENCE"])\n'
             'with module.receive_ssd_drain_channel(os.environ["DRAIN_FD"], (), ack_timeout=1, append_checkpoint=True) as ask:\n'
-            ' for phase in ("before-intent","before-stop","writers-fenced"): ask(phase)\n'
+            ' ask("before-intent")\n'
+            ' assert (evidence / "intent").read_bytes() == b"durable intent"\n'
+            ' (evidence / "capture").write_bytes(b"child capture")\n'
+            ' ask("before-stop")\n'
+            ' ask("writers-fenced")\n'
             'print("child completed")\n'
         )
-        def notify(phase):
-            phases.append(phase)
-            if phase == 'before-stop':
-                backup.time.sleep(1.2)
-        with backup.open_ssd_drain_channel(notify) as channel:
-            fd = channel[1].fileno()
-            result = backup.run_helper_process(
-                [sys.executable, "-B", "-c", script],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
-                env={"DRAIN_FD": str(fd), "HELPER": backup.__file__},
-                pass_fds=(fd,), drain_channel=channel)
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, b"child completed\n")
-        self.assertEqual(phases, ["before-intent", "before-stop", "writers-fenced"])
+        with tempfile.TemporaryDirectory() as td:
+            evidence = Path(td)
+            def notify(phase):
+                phases.append(phase)
+                if phase == 'before-intent':
+                    # Host persists evidence near the end of its bounded callback,
+                    # later than the child legacy ACK deadline.
+                    backup.time.sleep(1.2)
+                    with (evidence / 'intent').open('wb') as stream:
+                        stream.write(b'durable intent')
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                if phase == 'before-stop':
+                    self.assertEqual((evidence / 'capture').read_bytes(), b'child capture')
+                    backup.time.sleep(1.2)
+            with backup.open_ssd_drain_channel(notify) as channel:
+                fd = channel[1].fileno()
+                result = backup.run_helper_process(
+                    [sys.executable, "-B", "-c", script],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+                    env={"DRAIN_FD": str(fd), "HELPER": backup.__file__, "EVIDENCE": str(evidence)},
+                    pass_fds=(fd,), drain_channel=channel)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"child completed\n")
+            self.assertEqual(phases, ["before-intent", "before-stop", "writers-fenced"])
+            self.assertTrue((evidence / 'capture').exists())
 
-    def test_append_checkpoint_ack_budget_is_only_extended_for_retirement(self):
-        for append, expected in ((False, [15, 15, 15]), (True, [15, 60, 15])):
+    def test_append_checkpoint_ack_budget_is_bounded_for_publication_and_retirement(self):
+        for append, expected in ((False, [15, 15, 15]), (True, [120, 120, 15])):
             with self.subTest(append=append):
                 left, right = backup.socket.socketpair()
                 with left, right:

@@ -1,4 +1,5 @@
 import { storageTelemetry } from "../diagnostics/storage-telemetry";
+import { performance } from "node:perf_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -249,13 +250,15 @@ postgres(
       access.authorize.mockClear();
       const observed = jest.spyOn(storageTelemetry, "bytes");
       try {
-      const file = await store.commit(operationId);
+      const startedAt=performance.now();
+      const file = await store.commit(operationId,startedAt);
       expect(access.authorize).toHaveBeenCalledWith(expect.anything(), 7, true);
       expect(file).toMatchObject({ parentId: 7, uploadId, checksum: digest });
       const [identity] = await db.query(`SELECT "contentGeneration", "contentSha256", "contentSize" FROM files WHERE id=$1`, [file.id]);
       expect(identity).toEqual({ contentGeneration: expect.stringMatching(/^[0-9a-f-]{36}$/), contentSha256: digest, contentSize: "6" });
       expect((await store.commit(operationId)).contentGeneration).toBe(identity.contentGeneration);
-      expect(observed.mock.calls).toEqual([["durable",6]]);
+      expect(observed.mock.calls).toEqual([["durable",6,startedAt]]);
+      expect(storageTelemetry.snapshot().durableProcessing?.last.durationMs).toBeGreaterThan(0);
       } finally { observed.mockRestore(); }
       await db.query('UPDATE share_links SET "isActive"=false WHERE id=4');
       await owner.finishCleanup(operationId);

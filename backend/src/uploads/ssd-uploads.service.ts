@@ -8,6 +8,7 @@ import { DataSource, EntityManager, In, LessThanOrEqual } from "typeorm";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { UploadSessionEntity } from "../entities/upload-session.entity";
 import { UploadChunkEntity } from "../entities/upload-chunk.entity";
 import { UploadWorkspaceEntity, SSD_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
@@ -59,7 +60,7 @@ export class SsdUploadsService {
   private readonly logger = new Logger(SsdUploadsService.name);
   private readonly prepared: PreparedSsdWorkspace;
   private readonly ingress = new SsdIngressCohort<SsdRootLease>();
-  private readonly capabilities = new WeakMap<SsdIngressCapability, { userId: number; uploadId: string; users: number; releaseRequested: boolean; enterCommit(): Promise<() => void> }>();
+  private readonly capabilities = new WeakMap<SsdIngressCapability, { userId: number; uploadId: string; users: number; releaseRequested: boolean; startedAt:number; enterCommit(): Promise<() => void> }>();
   private readonly maxChunkSize: number;
   private readonly maxFileSize: number;
   private readonly maxTotalSize: number;
@@ -387,7 +388,7 @@ export class SsdUploadsService {
           if (state.users === 0) { this.capabilities.delete(capability); release(); }
         },
       };
-      this.capabilities.set(capability, { userId, uploadId, users: 0, releaseRequested: false,
+      this.capabilities.set(capability, { userId, uploadId, users: 0, releaseRequested: false, startedAt:performance.now(),
         enterCommit: lock.enterCommit });
       return capability;
     } catch (error) { release(); throw error; }
@@ -482,7 +483,7 @@ export class SsdUploadsService {
         current.status = "uploading";
         return manager.save(current);
       });
-      if (newCommittedBytes > 0) recordStorageBytes("intake", newCommittedBytes);
+      if (newCommittedBytes > 0) recordStorageBytes("intake", newCommittedBytes,capabilityState.startedAt);
       return result;
     } finally {
       try {

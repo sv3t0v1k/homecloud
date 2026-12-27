@@ -59,7 +59,7 @@ export interface FinalizationStore {
     from: "assembling" | "verified" | "publishing",
     to: "verified" | "publishing" | "published",
   ): Promise<void>;
-  commit(operationId: string): Promise<FileEntity>;
+  commit(operationId: string, startedAt?:number): Promise<FileEntity>;
 }
 export interface FinalizationFilesystem {
   prepare(

@@ -51,7 +51,7 @@ export class StorageDiagnosticsService implements OnModuleDestroy {
     ]);
     const telemetry=storageTelemetry.snapshot();
     return {sampledAt:new Date().toISOString(),hdd,ssd,ssdEnabled:roots.ssdEnabled,transfers,nas:this.external.storageDiagnostics(),
-      telemetry:{...telemetry,intakeBytesPerSecond:roots.ssdEnabled?telemetry.intakeBytesPerSecond:null,durableBytesPerSecond:roots.ssdEnabled?telemetry.durableBytesPerSecond:null}};
+      telemetry:{...telemetry,intakeBytesPerSecond:roots.ssdEnabled?telemetry.intakeBytesPerSecond:null,durableBytesPerSecond:roots.ssdEnabled?telemetry.durableBytesPerSecond:null,intakeProcessing:roots.ssdEnabled?telemetry.intakeProcessing:null,durableProcessing:roots.ssdEnabled?telemetry.durableProcessing:null}};
   }
   private shared(){
     if(this.cached&&this.cached.until>Date.now())return Promise.resolve(this.cached.value);

@@ -159,6 +159,42 @@ describe("temporary SSD preparation, trusted personal server", () => {
     expect(() => service!.getPreparedSsdRoot()).toThrow("separate filesystem");
     expect(fs.readdirSync(root)).toEqual([IDENTITY_MARKER]);
   });
+  it("captures a configured, verified separate SSD before any upload, without writing", () => {
+    // Two real st_dev values; only the container mountinfo mapping is mocked.
+    fs.rmSync(root,{recursive:true});
+    root=fs.mkdtempSync("/dev/shm/hc-prepared-ssd-");
+    fs.writeFileSync(path.join(root,IDENTITY_MARKER),markerContents(ssdUploadBinding(config(),permanent)!),{mode:0o600});
+    mountinfo=line();
+    expect(fs.lstatSync(root).dev).not.toEqual(fs.lstatSync(permanent).dev);
+    service = new StorageService(config({UPLOAD_SSD_ENABLED:"true"}));
+    const authority=service.diagnosticsAuthority();
+    expect(authority.ssdEnabled).toBe(true);
+    expect(authority.ssd).toMatchObject({binding:{id:SSD_UPLOAD_WORKSPACE.id,root}});
+    expect(authority.ssd!.fingerprint).not.toEqual(authority.hdd!.fingerprint);
+    expect(fs.readdirSync(root)).toEqual([IDENTITY_MARKER]);
+    expect(service.diagnosticsAuthority().ssd).toEqual(authority.ssd);
+  });
+  it.each(["false",undefined])("does not touch disabled SSD at boot (%s)", enabled => {
+    service=new StorageService(config({UPLOAD_SSD_ENABLED:enabled}));
+    expect(service.diagnosticsAuthority().ssd).toBeNull();
+    expect(fs.readdirSync(root)).toEqual([IDENTITY_MARKER]);
+  });
+  it("does not stat an absent or foreign SSD mount at boot",()=>{
+    mountinfo=line(root,"/dev/wrong");
+    const actual=fs.lstatSync;
+    const spy=jest.spyOn(fs,"lstatSync").mockImplementation(((target:any,...args:any[])=>{
+      if(target===root)throw Error("unexpected SSD path access");
+      return (actual as any)(target,...args);
+    }) as any);
+    service=new StorageService(config({UPLOAD_SSD_ENABLED:"true"}));
+    expect(service.diagnosticsAuthority().ssd).toBeNull();
+    expect(spy.mock.calls.some(([target])=>target===root)).toBe(false);
+  });
+  it("does not claim same-device SSD capacity or write probe at boot",()=>{
+    service=new StorageService(config({UPLOAD_SSD_ENABLED:"true"}));
+    expect(service.diagnosticsAuthority().ssd).toBeNull();
+    expect(fs.readdirSync(root)).toEqual([IDENTITY_MARKER]);
+  });
   it("confines SSD paths, rejecting symlink children and traversal", () => {
     service = new StorageService(config());
     const actual = fs.lstatSync;

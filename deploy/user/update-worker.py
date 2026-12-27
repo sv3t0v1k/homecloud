@@ -5092,6 +5092,223 @@ def drive_nfs_append_precapture_abort(base, prior, *, confirm, persist, start_wr
     return True
 
 
+def drive_nfs_append_empty_abort(base, prior, *, confirm, persist, archive):
+    """Abort only the unacknowledged, empty pre-capture intent.
+
+    The caller proves the exact active writer and absence of any capture,
+    inhibitor or deployment transition under the existing operation locks.
+    No writer is stopped, started or re-enrolled by this path.
+    """
+    generation=validate_append_generation_receipt(base['generation'])
+    require(generation['phase']=='active','empty abort generation is not active')
+    prepared=dict(base,phase='prepared')
+    require(confirm()==generation,'empty abort active generation changed')
+    if prior is None:
+        persist(prepared)
+    else:
+        require(prior==prepared,'empty abort prepared receipt differs')
+    require(confirm()==generation,'empty abort active generation changed before archival')
+    archive()
+    return True
+
+
+def nfs_append_empty_precapture_abort(config,deps,descriptors,entry):
+    """Explicit TEST-safe recovery after host intent, before child capture.
+
+    The durable empty directory is not sufficient on its own. Both signed
+    deployments, exact installed runtime, original registered writer, database
+    migration history, physical SSD authority and admission closure must agree.
+    Consume the intent by preserving it under a distinct archive name; never
+    synthesize capture.json or a retired generation.
+    """
+    verify_ssd_rollback_locks(descriptors)
+    identity=entry['candidate']
+    root=Path(config['compose_project_dir'])
+    stage=root.parent/'.homecloud-updater'/identity
+    directory=BASE_DIR/'checkpoints'/identity
+    receipt_path=BASE_DIR/'status'/('nfs-append-empty-abort-'+identity+'.json')
+    retired_intent=BASE_DIR/'status'/('nfs-append-empty-aborted-intent-'+identity+'.json')
+    marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    for path in (stage,directory,receipt_path,retired_intent):
+        verify_deployment_parents(path)
+    for path in (stage,directory):
+        verify_deployment_directory(path,evidence=True)
+
+    def structure():
+        assert_no_foreign_operation()
+        require(not journal_exists() and not _nfs_profile_present(retired_intent)
+                and not any(_nfs_profile_present(path) for path in
+                            (BASE_DIR/'inbox'/'request.json',BASE_DIR/'status'/'archiving.json',marker))
+                and not any(p.name.startswith(('.checkpoint-inhibit-','ssd-update-start.'))
+                            for p in marker.parent.iterdir())
+                and not any(directory.iterdir())
+                and set(p.name for p in stage.iterdir())=={'repo','runtime.env'}
+                and ssd_rollback_layout(root,stage)[0]=='PREVIOUS_ACTIVE',
+                'empty checkpoint is not a proven pre-capture state')
+    structure()
+    intent,intent_raw=read_checkpoint_intent()
+    require(intent==entry,'empty checkpoint intent differs')
+    key=load_public_key()
+    installed,payload=verify_local_deployment(config,deps,key)
+    require(installed['manifest_sha256']==entry['previous']
+            and read_installed_lock()==(installed,payload),'empty checkpoint installed source differs')
+    staged,_=verify_local_deployment(dict(config,compose_project_dir=str(stage/'repo')),deps,key)
+    require(staged['manifest_sha256']==identity,'empty checkpoint candidate source differs')
+    project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+    upload=read_upload_lifecycle_contract(config,installed)
+    require(upload==entry['upload_contract'] and upload['mode']=='on','empty checkpoint SSD authority differs')
+    external=qualified_external_compose(config,installed)
+    require(external_binding_has_append(external) and external['ssd']==upload,'empty checkpoint source differs')
+    generation_path=append_checkpoint_generation_path(identity)
+    generation_raw=read_upload_config_bytes(generation_path,0o600,8192)
+    generation=json.loads(generation_raw,object_pairs_hook=unique_upload_json)
+    require(type(generation) is dict and set(generation)=={'format','candidate','generation'}
+            and generation['format']=='homecloud-nfs-append-checkpoint-v1'
+            and generation['candidate']==identity and generation_raw==(canonical(generation)+'\n').encode('ascii'),
+            'empty checkpoint writer record differs')
+    old=validate_append_generation_receipt(generation['generation'])
+    require(old['phase']=='active' and old['authoritySha256']==external_authority_sha256(external)
+            and old['bootId']==append_boot_id(),'empty checkpoint writer authority differs')
+    ledger=append_ledger_directory()
+    prior_raw=read_upload_config_bytes(receipt_path,0o600,16384) if _nfs_profile_present(receipt_path) else None
+    prior=json.loads(prior_raw,object_pairs_hook=unique_upload_json) if prior_raw is not None else None
+    require(prior_raw is None or prior_raw==(canonical(prior)+'\n').encode('ascii'),'empty abort receipt encoding differs')
+    base={'format':'homecloud-nfs-append-empty-abort-v1','candidate':identity,
+          'previous':entry['previous'],'intentSha256':hashlib.sha256(intent_raw).hexdigest(),
+          'generation':old}
+
+    def confirm_status():
+        status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+        state=(status.get('status'),status.get('phase'),status.get('reasonCode'))
+        require(status.get('format')==STATUS_FORMAT and status.get('manifestSha256')==identity
+                and (state==('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED')
+                     or (prior_raw is not None and state==('STOP','ROLLBACK','BACKUP_FAILED'))),
+                'empty checkpoint status differs')
+    confirm_status()
+    storage=load_ssd_restart_storage(config,installed)
+    _,inventory,inventory_raw=read_upload_lifecycle_inventory()
+    require(hashlib.sha256(inventory_raw).hexdigest()==upload['inventory_sha256'],'empty checkpoint inventory differs')
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    physical=storage['qualify_upload_physical'](inventory,preflight)
+    live=qualify_upload_runtime(config,deps,installed,project,expected_receipt=upload)
+    compatibility=load_signed_module(config,installed,'update-compatibility.py')
+    check_applied_history(config,deps,compatibility,installed,upload_receipt=upload,
+                          candidate_authority=installed,database_container=live['containers']['db']['container_id'])
+
+    factory,confirm_runtime=bind_ssd_drain_session(config,deps,installed,project,upload)
+    with ssd_update_drain(factory,confirm_runtime,timeout=120) as idle:
+        def confirm():
+            verify_ssd_rollback_locks(descriptors)
+            structure()
+            confirm_status()
+            visible=read_upload_config_bytes(receipt_path,0o600,16384) if _nfs_profile_present(receipt_path) else None
+            require(visible==prior_raw and read_checkpoint_intent()==(intent,intent_raw)
+                    and read_upload_config_bytes(generation_path,0o600,8192)==generation_raw
+                    and read_installed_lock()==(installed,payload)
+                    and verify_recovery_runtime(config,key,signed_updates=True)==(project,runtime_hash)
+                    and read_upload_lifecycle_inventory()[2]==inventory_raw
+                    and qualified_external_compose(config,installed)==external
+                    and storage['qualify_upload_physical'](inventory,preflight)==physical
+                    and qualify_upload_runtime(config,deps,installed,project,expected_receipt=upload)==live,
+                    'empty checkpoint runtime authority changed')
+            require(append_ledger_read(ledger,'active.json')==old
+                    and append_ledger_read(ledger,'retired-'+old['generationId']+'.json') is None
+                    and not _nfs_profile_present(ledger/'retirement.pending.json')
+                    and inspect_qualified_append_writer(config,deps,installed,project,external)['receipt']==old,
+                    'empty checkpoint original writer changed')
+            idle()
+            return old
+
+        def persist(value):
+            nonlocal prior_raw
+            require(prior_raw is None and not _nfs_profile_present(receipt_path),'empty abort receipt appeared')
+            wanted=(canonical(value)+'\n').encode('ascii')
+            write_private_file(receipt_path,wanted,gid=ROOT_GID)
+            require(read_upload_config_bytes(receipt_path,0o600,16384)==wanted,'empty abort receipt not durable')
+            prior_raw=wanted
+
+        def archive():
+            require(prior_raw is not None and read_upload_config_bytes(receipt_path,0o600,16384)==prior_raw
+                    and read_checkpoint_intent()==(intent,intent_raw) and not _nfs_profile_present(retired_intent),
+                    'empty abort durable evidence changed')
+            # Keep RECOVER visible until the consumed intent is durably
+            # archived. An interrupted STOP publication is exactly replayable.
+            structure()
+            require(read_checkpoint_intent()==(intent,intent_raw) and not _nfs_profile_present(retired_intent)
+                    and append_ledger_read(ledger,'active.json')==old
+                    and not _nfs_profile_present(ledger/'retirement.pending.json'),
+                    'empty abort intent or writer changed before archival')
+            idle()
+            os.rename(checkpoint_intent(),retired_intent)
+            fsync_dir(retired_intent.parent)
+            require(read_upload_config_bytes(retired_intent,0o600,4096)==intent_raw
+                    and not _nfs_profile_present(checkpoint_intent()),'empty abort intent not archived')
+            publish_status(identity,'STOP','ROLLBACK',deps,'BACKUP_FAILED')
+
+        drive_nfs_append_empty_abort(base,prior,confirm=confirm,persist=persist,archive=archive)
+    return True
+
+
+def replay_nfs_append_empty_terminal(config,deps,descriptors,identity):
+    """Recognize the already archived empty intent after a lost reply only."""
+    require(type(identity) is str and HASH.fullmatch(identity),'invalid empty abort identity')
+    archived=BASE_DIR/'status'/('nfs-append-empty-aborted-intent-'+identity+'.json')
+    receipt_path=BASE_DIR/'status'/('nfs-append-empty-abort-'+identity+'.json')
+    if _nfs_profile_present(checkpoint_intent()) or not _nfs_profile_present(archived):
+        return False
+    verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
+    require(not journal_exists(),'empty abort terminal foreign journal')
+    status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+    state=(status.get('status'),status.get('phase'),status.get('reasonCode'))
+    require(status.get('format')==STATUS_FORMAT and status.get('manifestSha256')==identity
+            and state in (('STOP','ROLLBACK','BACKUP_FAILED'),
+                          ('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED')),
+            'empty abort terminal status differs')
+    intent_raw=read_upload_config_bytes(archived,0o600,4096)
+    intent=json.loads(intent_raw,object_pairs_hook=unique_upload_json)
+    require(type(intent) is dict and set(intent)=={'candidate','previous','upload_contract'}
+            and intent['candidate']==identity and type(intent['previous']) is str
+            and HASH.fullmatch(intent['previous']) and intent['previous']!=identity,
+            'empty abort archived intent differs')
+    receipt_raw=read_upload_config_bytes(receipt_path,0o600,16384)
+    receipt=json.loads(receipt_raw,object_pairs_hook=unique_upload_json)
+    require(type(receipt) is dict and set(receipt)=={'format','candidate','previous','intentSha256','generation','phase'}
+            and receipt_raw==(canonical(receipt)+'\n').encode('ascii')
+            and receipt['format']=='homecloud-nfs-append-empty-abort-v1'
+            and receipt['candidate']==identity and receipt['previous']==intent['previous']
+            and receipt['phase']=='prepared' and receipt['intentSha256']==hashlib.sha256(intent_raw).hexdigest(),
+            'empty abort terminal receipt differs')
+    old=validate_append_generation_receipt(receipt['generation'])
+    directory=BASE_DIR/'checkpoints'/identity
+    verify_deployment_parents(directory);verify_deployment_directory(directory,evidence=True)
+    require(not any(directory.iterdir()),'empty abort terminal capture appeared')
+    generation_raw=read_upload_config_bytes(append_checkpoint_generation_path(identity),0o600,8192)
+    require(generation_raw==(canonical({'format':'homecloud-nfs-append-checkpoint-v1','candidate':identity,
+             'generation':old})+'\n').encode('ascii'),'empty abort terminal writer differs')
+    key=load_public_key();installed,payload=verify_local_deployment(config,deps,key)
+    require(installed['manifest_sha256']==intent['previous'] and read_installed_lock()==(installed,payload),
+            'empty abort terminal installed source differs')
+    upload=read_upload_lifecycle_contract(config,installed)
+    require(upload==intent['upload_contract'] and upload['mode']=='on','empty abort terminal SSD authority differs')
+    project,_=verify_recovery_runtime(config,key,signed_updates=True)
+    external=qualified_external_compose(config,installed)
+    require(external_binding_has_append(external) and old['phase']=='active'
+            and old['authoritySha256']==external_authority_sha256(external),'empty abort terminal NFS authority differs')
+    ledger=append_ledger_directory()
+    require(append_ledger_read(ledger,'active.json')==old
+            and append_ledger_read(ledger,'retired-'+old['generationId']+'.json') is None
+            and not _nfs_profile_present(ledger/'retirement.pending.json')
+            and inspect_qualified_append_writer(config,deps,installed,project,external)['receipt']==old,
+            'empty abort terminal original writer differs')
+    require(read_upload_config_bytes(archived,0o600,4096)==intent_raw
+            and read_upload_config_bytes(receipt_path,0o600,16384)==receipt_raw
+            and not _nfs_profile_present(checkpoint_intent()),'empty abort terminal evidence changed')
+    fsync_dir(archived.parent)
+    if state==('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED'):
+        publish_status(identity,'STOP','ROLLBACK',deps,'BACKUP_FAILED')
+    return True
+
+
 def nfs_append_precapture_abort(config,deps,descriptors,entry):
     """Explicit resume of the narrow pre-stop failure: no backup or DB cutover.
     All original services must still be healthy and unchanged. Never handles
@@ -5528,7 +5745,10 @@ def recover_checkpoint(
                     and _nfs_profile_present(directory)):
                 verify_deployment_parents(directory)
                 verify_deployment_directory(directory,evidence=True)
-                if set(p.name for p in directory.iterdir())=={'capture.json'}:
+                checkpoint_files=set(p.name for p in directory.iterdir())
+                if not checkpoint_files:
+                    return nfs_append_empty_precapture_abort(config,deps,descriptors,entry)
+                if checkpoint_files=={'capture.json'}:
                     return nfs_append_precapture_abort(config,deps,descriptors,entry)
             # Durable SSD recovery is separate from the legacy activator.
             if journal_exists():
@@ -5625,7 +5845,8 @@ def recover_checkpoint(
             # Lost reply after archival must not erase the proven terminal STOP.
             if resume and not _nfs_profile_present(checkpoint_intent()):
                 try:
-                    if replay_nfs_append_precapture_terminal(config,deps,descriptors,identity):
+                    if (replay_nfs_append_empty_terminal(config,deps,descriptors,identity)
+                            or replay_nfs_append_precapture_terminal(config,deps,descriptors,identity)):
                         return True
                 except Exception:
                     pass  # unproved archived authority remains manual review
@@ -9638,6 +9859,7 @@ def complete_ssd_checkpoint_transaction(config, deps, descriptors, installed, de
 
 
 SSD_DRAIN_HANDOFF_PROTOCOL = 'ssd-drain-private-fd-v1'
+SSD_APPEND_CHECKPOINT_DRAIN_TIMEOUT = 120
 SSD_UPDATE_ADMISSION_LOCK_KEY = 1792832600  # backend/src/uploads/ssd-update-admission.ts
 
 
@@ -9935,6 +10157,14 @@ def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase,
         finally:
             active = False
 
+def checkpoint_drain_options(external):
+    # Only signed v3 checkpoints have the extra generation receipt and exact
+    # writer retirement. Keep the existing default for other checkpoints and
+    # for the independent ordinary backup/restore admission path.
+    return ({'timeout': SSD_APPEND_CHECKPOINT_DRAIN_TIMEOUT}
+            if external_binding_has_append(external) else {})
+
+
 
 def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs, *, ssd_forward=False):
     require(
@@ -10034,7 +10264,8 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
                     project, _ = verify_recovery_runtime(config, key, signed_updates=True)
                     factory, confirm_runtime = bind_ssd_drain_session(
                         config, deps, installed, project, upload)
-                    confirm_idle = drain.enter_context(ssd_update_drain(factory, confirm_runtime))
+                    confirm_idle = drain.enter_context(ssd_update_drain(
+                        factory, confirm_runtime, **checkpoint_drain_options(external)))
                 phases = iter(('before-intent', 'before-stop', 'writers-fenced'))
                 seen = []
 
@@ -10393,7 +10624,8 @@ def resume_ssd(deps, *, channel):
             require(not _nfs_profile_present(checkpoint_intent()) and not journal_exists(),
                     'SSD resume missing bound checkpoint with active authority')
             status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
-            require(replay_nfs_append_precapture_terminal(config,deps,descriptors,status.get('manifestSha256')),
+            require(replay_nfs_append_empty_terminal(config,deps,descriptors,status.get('manifestSha256'))
+                    or replay_nfs_append_precapture_terminal(config,deps,descriptors,status.get('manifestSha256')),
                     'SSD resume requires bound checkpoint or exact archived abort')
             return True
         require(intent.get('upload_contract', {}).get('mode') == 'on',
