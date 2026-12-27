@@ -25,7 +25,7 @@ if __name__=="__main__":
 
 from authority import Authority, Rejected, known_id
 from server import ManagementServer, LocalBinding, SHA, server_context,json_unique
-from nfs_binding import NfsBinding
+from nfs_binding import NfsBinding, source_identity, private_ip
 
 def instance(value):
     if not isinstance(value,str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,20}",value):
@@ -55,13 +55,10 @@ def config_schema(value):
     if nfs is None:
         if not SHA.fullmatch(value["sourceIdentity"]):
             raise Rejected("invalid local source")
-    elif (not re.fullmatch(r"nfs-v1:[0-9a-f]{64}",value["sourceIdentity"]) or
-          not isinstance(nfs,dict) or
-          set(nfs)!={"export","filesystemRoot","rootHandleSha256","markerSha256"} or
-          not all(isinstance(v,str) for v in nfs.values()) or
-          not SHA.fullmatch(nfs["rootHandleSha256"]) or not SHA.fullmatch(nfs["markerSha256"]) or
-          not re.fullmatch(r"[0-9.]+:/[A-Za-z0-9_./-]*",nfs["export"]) or
-          not re.fullmatch(r"/[A-Za-z0-9_./-]*",nfs["filesystemRoot"])):
+    elif (not isinstance(nfs,dict) or set(nfs)!={"export","readerProfile","clientAddress"} or
+          not isinstance(nfs["export"],str) or not re.fullmatch(r"[0-9.]+:/",nfs["export"]) or
+          not private_ip(nfs["clientAddress"]) or
+          source_identity(nfs["readerProfile"])!=value["sourceIdentity"]):
         raise Rejected("only separately approved v2 RO NFS may be managed")
     return value
 
@@ -93,7 +90,7 @@ def main():
         if nfs:
             binding=NfsBinding(authority,profile["sourceIdentity"],
                 pathlib.Path("/run/homecloud-managed-nfs")/name,
-                nfs["export"],nfs["filesystemRoot"],nfs["rootHandleSha256"],nfs["markerSha256"])
+                nfs["export"],nfs["readerProfile"],nfs["clientAddress"])
             binding.verify_source()
         else:
             binding=LocalBinding(authority,profile["sourceIdentity"])

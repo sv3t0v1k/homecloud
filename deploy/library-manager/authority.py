@@ -397,6 +397,27 @@ class Authority:
                 return self._settle(operation_id,json.loads(prepared))
             return self._response(operation_id,state,value)
 
+    def seal(self, req):
+        """Close a never-admitted ID durably, without touching user data.
+
+        The trusted coordinator supplies its exact persisted request. If an
+        earlier execute was delayed, serialization makes either execution or
+        this tombstone win; a replay cannot publish after this response.
+        """
+        operation_id=req.get("operationId") if isinstance(req,dict) else None
+        try:
+            validate(req)
+            encoded=json.dumps(req,sort_keys=True,ensure_ascii=True,separators=(",",":"))
+        except (Rejected,UnicodeError,TypeError):
+            return self._response(operation_id,"ambiguous")
+        with self._lock:
+            prior=self._get(operation_id)
+            if prior:
+                if prior[0]!=encoded:
+                    return self._response(operation_id,"ambiguous")
+                return self.inspect(operation_id)
+            return self._initial_finish(operation_id,encoded,"rejected")
+
     def execute(self, req):
         operation_id = req.get("operationId") if isinstance(req,dict) else None
         try:

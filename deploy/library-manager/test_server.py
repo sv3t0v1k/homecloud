@@ -67,6 +67,11 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(status,200)
         self.assertEqual(result['state'],'done')
         self.assertEqual(self.call('GET','/v1/operations/'+req['operationId']),(200,result))
+    def test_seal_over_tls_blocks_late_request(self):
+        req=op('mkdir',destination=['late'],expectedDestinationParent=self.rootid)
+        self.assertEqual(self.call('POST','/v1/seal',req)[1]['state'],'rejected')
+        self.assertEqual(self.call('POST','/v1/execute',req)[1]['state'],'rejected')
+        self.assertFalse((self.root/'late').exists())
     def test_another_ca_valid_peer_cannot_mutate(self):
         req=op('mkdir',destination=['test'],expectedDestinationParent=self.rootid)
         try:

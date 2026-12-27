@@ -93,40 +93,134 @@ def mount_proof(root,expected_export,mount_root,mount_id):
         "rw" in sb or any(x in (mount|sb) for x in ("soft","softerr","softreval","nocto"))):
         raise Rejected("unsafe loopback NFS projection")
 
+def private_ip(value):
+    try:
+        addr=ipaddress.IPv4Address(value)
+        return isinstance(value,str) and str(addr)==value and (
+            addr.is_loopback or any(addr in ipaddress.IPv4Network(block) for block in
+                ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")))
+    except (ValueError,TypeError):
+        return False
+
+def source_identity(profile):
+    keys={"version","kind","key","server","exportPath","filesystemRoot",
+          "minor","security","rootHandleSha256","markerSha256"}
+    if (not isinstance(profile,dict) or set(profile)!=keys or
+        type(profile["version"]) is not int or profile["version"]!=2 or
+        profile["kind"]!="nfs4-readonly" or type(profile["minor"]) is not int or
+        profile["minor"]!=2 or profile["security"]!="sys" or
+        not isinstance(profile["key"],str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}",profile["key"]) or
+        not private_ip(profile["server"]) or profile["exportPath"]!="/" or
+        profile["filesystemRoot"]!="/" or not isinstance(profile["rootHandleSha256"],str) or
+        not SHA.fullmatch(profile["rootHandleSha256"]) or not isinstance(profile["markerSha256"],str) or
+        not SHA.fullmatch(profile["markerSha256"])):
+        raise Rejected("management requires the exact separately enrolled v2 dedicated pseudoroot")
+    items=["nfs-v1"]+[profile[k] for k in ("key","server","exportPath","filesystemRoot",
+                                         "minor","security","rootHandleSha256","markerSha256")]
+    return "nfs-v1:"+hashlib.sha256(json.dumps(items,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+
+def read_export_rows(path):
+    fd=os.open(path,os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        first=os.fstat(fd)
+        if not stat.S_ISREG(first.st_mode) or first.st_uid!=0 or first.st_mode&0o022:
+            raise Rejected("untrusted export table")
+        raw=b""
+        while len(raw)<=262144:
+            block=os.read(fd,min(65536,262145-len(raw)))
+            if not block: break
+            raw+=block
+        last=os.fstat(fd)
+        if len(raw)>262144 or (first.st_dev,first.st_ino,first.st_mtime_ns)!=(last.st_dev,last.st_ino,last.st_mtime_ns):
+            raise Rejected("export table changed")
+        rows=[]
+        for line in raw.decode("utf-8").splitlines():
+            if not line or line.startswith("#"): continue
+            fields=line.split()
+            if len(fields)<2 or not re.fullmatch(r"/[A-Za-z0-9_./-]*",fields[0]):
+                raise Rejected("unsupported export table path")
+            for item in fields[1:]:
+                found=re.fullmatch(r"([^()]+)\(([^()]+)\)",item)
+                if not found: raise Rejected("unsupported export row")
+                rows.append((fields[0],found.group(1),set(found.group(2).split(","))))
+        return rows
+    finally: os.close(fd)
+
+def physical(path):
+    fd=root_fd(path)
+    try:
+        info=statx(fd)
+        mount=None
+        with open("/proc/self/mountinfo",encoding="utf-8") as lines:
+            for line in lines:
+                fields=line.strip().split(" ")
+                if fields[0]==str(info.mnt_id):
+                    if mount is not None: raise Rejected("ambiguous mount")
+                    mount=fields
+        if not mount or not all(re.fullmatch(r"/[A-Za-z0-9_./-]*",mount[i]) for i in (3,4)):
+            raise Rejected("unavailable physical export path")
+        if os.path.commonpath((os.path.abspath(path),mount[4]))!=mount[4]:
+            raise Rejected("mount path changed")
+        relative=os.path.relpath(os.path.abspath(path),mount[4])
+        physical_path=os.path.normpath(os.path.join(mount[3],relative))
+        return (info.dev_major,info.dev_minor),physical_path,identity(info)
+    finally: os.close(fd)
+
+def verify_exports(authority,local_address,client_address):
+    target_dev,target_path,target_identity=physical(authority.root)
+    if target_identity!=authority.root_id: raise Rejected("local export root changed")
+    allowed={local_address,client_address}
+    for path in ("/var/lib/nfs/etab","/proc/fs/nfsd/exports"):
+        rows=read_export_rows(path)
+        exact=set()
+        for export,client,flags in rows:
+            dev,span,ident=physical(export)
+            overlaps=(dev==target_dev and os.path.commonpath((span,target_path)) in (span,target_path))
+            if not overlaps: continue
+            # Only the exact managed tree, no aliases of broader or nested
+            # writable exports. Filehandle proof is separate from inode IDs.
+            if (ident!=target_identity or span!=target_path or client not in allowed or
+                not {"ro","sync","root_squash","fsid=0"}.issubset(flags) or
+                not ("sec=sys" in flags or "sec=1" in flags) or
+                any(f in flags for f in ("rw","async","no_root_squash","crossmnt","all_squash"))):
+                raise Rejected("overlapping or unauthorized NFS export")
+            exact.add(client)
+        if exact!=allowed:
+            raise Rejected("exact dedicated export is not live for both participants")
+
 class NfsBinding:
-    def __init__(self,authority,source_identity,read_root,expected_export,mount_root,
-                 root_handle,marker_sha):
-        if (not isinstance(source_identity,str) or not re.fullmatch(r"nfs-v1:[0-9a-f]{64}",source_identity)
-            or not isinstance(root_handle,str) or not SHA.fullmatch(root_handle)
-            or not isinstance(marker_sha,str) or not SHA.fullmatch(marker_sha)):
-            raise Rejected("invalid pinned NFS profile")
-        if (not isinstance(expected_export,str) or not re.fullmatch(r"[0-9.]+:/[A-Za-z0-9_./-]*",expected_export) or
-            not re.fullmatch(r"/[A-Za-z0-9_./-]*",mount_root) or
+    def __init__(self,authority,identity_label,read_root,expected_export,reader_profile,client_address):
+        if source_identity(reader_profile)!=identity_label or not private_ip(client_address):
+            raise Rejected("signed reader source does not match authority")
+        if (not isinstance(expected_export,str) or not re.fullmatch(r"[0-9.]+:/",expected_export) or
             not re.fullmatch(r"/[A-Za-z0-9_./-]*",str(read_root))):
             raise Rejected("invalid loopback source")
+        local=expected_export.split(":",1)[0]
+        if not private_ip(local) or local==client_address:
+            raise Rejected("independent reader address required")
         try:
-            address=ipaddress.IPv4Address(expected_export.split(":",1)[0])
-            if not (address.is_loopback or any(address in ipaddress.IPv4Network(n)
-                    for n in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"))):
-                raise ValueError()
-            # Local bind tests whether the configured address belongs to this
-            # NAS. It does not listen or contact another host.
-            with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as local:
-                local.bind((str(address),0))
-        except (ValueError,OSError) as exc:
+            # Both signed server IPv4 and local NFS projection must be
+            # addresses assigned to this NAS, never remote targets.
+            for address in {local,reader_profile["server"]}:
+                with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock:
+                    sock.bind((address,0))
+        except OSError as exc:
             raise Rejected("projection address is not local") from exc
         self.authority=authority
-        self.source_identity=source_identity
+        self.source_identity=identity_label
         self.read_root=os.path.abspath(read_root)
         self.expected_export=expected_export
-        self.mount_root=mount_root
-        self.root_handle=root_handle
-        self.marker_sha=marker_sha
+        self.mount_root=reader_profile["filesystemRoot"]
+        self.root_handle=reader_profile["rootHandleSha256"]
+        self.marker_sha=reader_profile["markerSha256"]
+        self.local_address=local
+        self.client_address=client_address
     def _prove(self,local,read):
         n=snapshot(read)
         if n["type"]!="directory" or n["handle"]!=self.root_handle:
             raise Rejected("NFS root changed")
         mount_proof(self.read_root,self.expected_export,self.mount_root,n["mount"])
+        verify_exports(self.authority,self.local_address,self.client_address)
         if marker(local)!=self.marker_sha or marker(read)!=self.marker_sha:
             raise Rejected("source marker changed")
         return n["mount"]

@@ -20,7 +20,7 @@ from authority import (Authority, Rejected, below, statx, identity,
 MAX_BODY = 64 * 1024
 MAX_BATCH = 128
 SHA = re.compile(r"[0-9a-f]{64}\Z")
-ROUTES = {"/v1/execute", "/v1/bind"}
+ROUTES = {"/v1/execute", "/v1/bind", "/v1/seal"}
 
 def local_catalogue(info, kind):
     items=[info.ino,info.btime.sec*1_000_000_000+info.btime.nsec]
@@ -179,6 +179,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 verify=getattr(self.server.binding,"verify_source",None)
                 if verify is not None: verify()
                 result=self.server.authority.execute(body)
+            elif self.path=="/v1/seal":
+                result=self.server.authority.seal(body)
             else:
                 result=self.server.binding.resolve(body)
             self._reply(200,result)

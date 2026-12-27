@@ -55,6 +55,24 @@ class AuthorityTest(unittest.TestCase):
         self.assertEqual((self.root/TRASH).stat().st_mode & 0o777,0o700)
     def test_unknown_inspect_is_not_terminal_rejection(self):
         self.assertEqual(self.a.inspect(str(uuid.uuid4()))['state'],'pending')
+    def test_seal_unknown_prevents_delayed_execute(self):
+        self.file('a')
+        req=self.move('a','b')
+        self.assertEqual(self.a.inspect(req['operationId'])['state'],'pending')
+        result=self.a.seal(req)
+        self.assertEqual(result['state'],'rejected')
+        self.tear_open()
+        self.assertEqual(self.a.execute(req),result)
+        self.assertTrue((self.root/'a').exists())
+        self.assertFalse((self.root/'b').exists())
+    def test_seal_known_returns_existing_result(self):
+        self.file('a')
+        req=self.move('a','b')
+        result=self.a.execute(req)
+        self.assertEqual(self.a.seal(req),result)
+        req['destination']=['c']
+        self.assertEqual(self.a.seal(req)['state'],'ambiguous')
+        self.assertTrue((self.root/'b').exists())
     def test_move_never_replaces(self):
         original = self.file('a', b'first')
         self.file('b', b'second')

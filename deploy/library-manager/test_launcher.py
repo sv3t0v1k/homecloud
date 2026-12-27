@@ -2,6 +2,7 @@
 import unittest
 from launcher import config_schema, instance
 from authority import Rejected
+from nfs_binding import source_identity
 
 ROOT_ID="native-v1:1:2:3:4"
 TRASH_ID="native-v1:1:2:5:6"
@@ -15,9 +16,11 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(config_schema(self.config())["sourceIdentity"],"a"*64)
     def test_v2_profile_and_no_legacy_append(self):
         c=self.config()
-        c.update(sourceIdentity="nfs-v1:"+"a"*64,nfs={
-            "export":"192.168.20.25:/","filesystemRoot":"/",
-            "rootHandleSha256":"c"*64,"markerSha256":"d"*64})
+        reader=dict(version=2,kind="nfs4-readonly",key="test",server="192.168.20.25",
+                    exportPath="/",filesystemRoot="/",minor=2,security="sys",
+                    rootHandleSha256="c"*64,markerSha256="d"*64)
+        c.update(sourceIdentity=source_identity(reader),nfs={
+            "export":"192.168.20.25:/","readerProfile":reader,"clientAddress":"192.168.20.100"})
         self.assertEqual(config_schema(c)["nfs"]["export"],"192.168.20.25:/")
         c["sourceIdentity"]="nfs-append-v1:"+"a"*64
         with self.assertRaises(Rejected): config_schema(c)
