@@ -88,7 +88,7 @@ export class NfsAppendCatalogue {
     const l = exclusive
       ? (
           await manager.query<NfsNodeBinding["library"][]>(
-            "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
+            "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid AND enabled FOR UPDATE",
             [binding.library.id],
           )
         )[0]
@@ -183,7 +183,7 @@ export class NfsAppendCatalogue {
     if (!externalLibraryId.test(id) || !/^[a-f0-9]{64}$/.test(key)) denied();
     return this.db.transaction(async (manager) => {
       await assertNfsActor(manager, actor);
-      const library = await readNfsGeneration(manager, id, true);
+      const library = await readNfsGeneration(manager, id, true, true);
       const p = this.registry.registered(library.source_identity)?.source;
       if (p?.version !== 3 || key !== libraryPathKey([p.uploadDirectory]))
         denied();

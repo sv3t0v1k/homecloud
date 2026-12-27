@@ -388,9 +388,10 @@ export async function readNfsGeneration(
   manager: EntityManager,
   id: string,
   lock = false,
+  allowDisabled = false,
 ): Promise<NfsLibraryGeneration> {
   const [library] = await manager.query<NfsLibraryGeneration[]>(
-    `SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid ${lock ? "FOR SHARE" : ""}`,
+    `SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid ${allowDisabled ? "" : "AND enabled"} ${lock ? "FOR SHARE" : ""}`,
     [id],
   );
   if (!library || !isNfsSourceIdentity(library.source_identity))

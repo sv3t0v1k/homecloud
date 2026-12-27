@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DataSource } from "typeorm";
-import { createExternalLibrarySchema } from "../library-schema-v1";
+import { createLibraryTables } from "../library-store";
 import { libraryPathKey } from "../library-store";
 import { NfsLibraryRegistry } from "../nfs/nfs-library-adapter";
 import {
@@ -52,7 +52,7 @@ pg(
       await db.query(
         'CREATE TABLE users(id INTEGER PRIMARY KEY,"isActive" boolean NOT NULL,"sessionVersion" bigint NOT NULL,"legacyAccessRevoked" boolean NOT NULL,role text NOT NULL)',
       );
-      await createExternalLibrarySchema(db.manager);
+      await createLibraryTables(db.manager);
       await createNfsAppendOperationsSchema(db.manager);
     });
     beforeEach(async () => {

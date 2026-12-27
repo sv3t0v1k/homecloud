@@ -87,6 +87,15 @@ export class ExternalLibrariesController {
     return this.libraries.enroll(req.user, input);
   }
 
+  @Put("admin/:id/enabled")
+  setEnabled(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.setEnabled(req.user, id, input);
+  }
+
   @Post("admin/:id/scan")
   scan(@Req() req: AccountRequest, @Param("id") id: string) {
     return this.libraries.reindex(req.user, id);
@@ -98,8 +107,16 @@ export class ExternalLibrariesController {
     @Req() req: AccountRequest,
     @Param("id") id: string,
     @Query("offset") offset: unknown,
+    @Query("parent") parent?: unknown,
+    @Query("q") q?: unknown,
   ) {
-    return this.libraries.adminFolders(req.user, id, offsetOf(offset));
+    return this.libraries.adminFolders(
+      req.user,
+      id,
+      offsetOf(offset),
+      parent,
+      q,
+    );
   }
 
   @Put("admin/:id/folders/:folder/policy")

@@ -3,7 +3,15 @@ import type { DataSource, EntityManager } from "typeorm";
 import { LibraryAccess, type LibraryFolderRule } from "./library-access";
 import type { LibrarySnapshot, LibrarySnapshotStore } from "./library-index";
 
-export { createExternalLibrarySchema as createLibraryTables } from "./library-schema-v1";
+import { createExternalLibrarySchema } from "./library-schema-v1";
+import { ExternalLibraryEnabled1792833900000 } from "../migrations/1792833900000-ExternalLibraryEnabled";
+import type { QueryRunner } from "typeorm";
+
+// Current-schema test fixture; immutable historical migration remains unchanged.
+export async function createLibraryTables(db: Pick<EntityManager, "query">) {
+  await createExternalLibrarySchema(db);
+  await new ExternalLibraryEnabled1792833900000().up(db as QueryRunner);
+}
 
 export interface LibraryScanBaseline {
   readonly id: string;
@@ -103,7 +111,7 @@ export async function readLibraryAccess(
   const rows = await db.query<ActiveFolderRow[]>(
     `WITH library AS (
         SELECT id, generation, source_identity FROM external_libraries
-        WHERE id = $1::uuid AND generation IS NOT NULL
+        WHERE id = $1::uuid AND enabled AND generation IS NOT NULL
       ), folders AS (
         SELECT id AS library_id, decode($2, 'hex') AS path_key, NULL::bytea AS parent_key,
                source_identity AS identity FROM library
