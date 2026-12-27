@@ -1,3 +1,4 @@
+import { recordFileActivity } from "../activity/activity-store";
 import { lockedReplacementTarget, publishVerifiedReplacement } from "../files/file-version-store";
 import { recordStorageBytes } from "../diagnostics/storage-telemetry";
 import * as path from "node:path";
@@ -52,12 +53,13 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     private readonly mode: "isolated" | "ssd" = "isolated",
     private readonly access?: PublicUploadAccess,
     private readonly versionPublication = false,
+    private readonly activityRecording = false,
   ) {}
 
   withPublicAccess(access: PublicUploadAccess): PostgresSsdFinalizationStore {
     if (this.mode !== "ssd" || !access)
       throw new Error("Public finalization requires the SSD store");
-    return new PostgresSsdFinalizationStore(this.db, "ssd", access, this.versionPublication);
+    return new PostgresSsdFinalizationStore(this.db, "ssd", access, this.versionPublication, this.activityRecording);
   }
 
   private canFinalizeOwnerName(session: { origin?: string; workspaceId?: string }): boolean {
@@ -894,6 +896,11 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
       // Locks prevent revocation and moves, but a proof or link can still
       // expire while waiting for namespace allocation or quota updates.
       if (this.access) await this.authorize(manager, session, false);
+      if (this.activityRecording) {
+        await recordFileActivity(manager,row.userId,id,
+          replacement ? "replace" : session.origin === "public" ? "public-upload" : "upload",
+          replacement ? `replace:${replacement.operationId}` : `upload:${id}`);
+      }
       if (this.mode === "ssd") newCommittedBytes = operation.totalSize;
       return Object.assign(new FileEntity(), file, {
         size: operation.totalSize,

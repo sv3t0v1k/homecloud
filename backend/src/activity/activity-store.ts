@@ -8,6 +8,7 @@ export type ActivityKind =
   | "share-revoke"
   | "replace"
   | "restore";
+export const FILE_ACTIVITY_RECORDING = Symbol("FILE_ACTIVITY_RECORDING");
 export const EVENT_LIMIT = 1000;
 export const RECENT_LIMIT = 100;
 

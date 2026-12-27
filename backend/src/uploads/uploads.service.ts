@@ -1,3 +1,4 @@
+import { FILE_ACTIVITY_RECORDING, recordFileActivity } from "../activity/activity-store";
 import { FILE_VERSION_PUBLICATION, lockedReplacementTarget, publishVerifiedReplacement, reserveFileReplacement, type ReplacementAdmission } from "../files/file-version-store";
 import { requireSsdUpdateAdmission } from "./ssd-update-admission";
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "./owner-admission-replay";
@@ -81,6 +82,7 @@ export class UploadsService {
     private configService: ConfigService,
     @Optional() private readonly ssdUploads?: SsdUploadsService,
     @Optional() @Inject(FILE_VERSION_PUBLICATION) private readonly versionPublication = false,
+    @Optional() @Inject(FILE_ACTIVITY_RECORDING) private readonly activityRecording = false,
   ) {
     this.workspaceResolver = new UploadWorkspaceResolver(storageService);
     const rawMaxFileSize = configService.get("MAX_FILE_SIZE");
@@ -1217,6 +1219,11 @@ export class UploadsService {
           await publication.getRepository(UploadChunkEntity).delete({ sessionId: current.id });
           await this.authorizeSession(publication, current, access);
           await publication.save(current);
+          if (this.activityRecording) {
+            await recordFileActivity(publication,userId,file.id,
+              replacement ? "replace" : current.origin === "public" ? "public-upload" : "upload",
+              replacement ? `replace:${replacement.operationId}` : `upload:${file.id}`);
+          }
           // From this point a lost COMMIT acknowledgement must preserve the object.
           commitAttempted = true;
           return { file, session: current };

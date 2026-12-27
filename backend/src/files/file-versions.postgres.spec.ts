@@ -146,7 +146,7 @@ postgres("File version persistence boundaries", () => {
 
   it("publishes two explicit SSD replacements at one logical id with independent durable receipts", async () => {
     await db.query(`SELECT setval(pg_get_serial_sequence('files','id'),1)`);
-    const store=new PostgresSsdFinalizationStore(db,"ssd",undefined,true);
+    const store=new PostgresSsdFinalizationStore(db,"ssd",undefined,true,true);
     const replace=async (size:number,digest:string) => {
       const [current]=await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
       const uploadId=randomUUID();
@@ -173,6 +173,7 @@ postgres("File version persistence boundaries", () => {
     const first=await replace(8,"a".repeat(64));
     const second=await replace(9,"b".repeat(64));
     expect(first.result.contentGeneration).not.toBe(second.result.contentGeneration);
+    expect(await db.query(`SELECT kind,count(*)::int AS count FROM file_activity GROUP BY kind`)).toEqual([{kind:"replace",count:2}]);
     expect(await db.query(`SELECT id,name,size,"contentSha256" FROM files`)).toEqual([{id:1,name:"current.bin",size:"9",contentSha256:"b".repeat(64)}]);
     expect(await db.query(`SELECT "relativeObjectKey",size FROM file_versions ORDER BY size`)).toEqual([{relativeObjectKey:first.binding.relativeObjectKey,size:"8"},{relativeObjectKey:"1/current",size:"12"}]);
     expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"29"}]);
