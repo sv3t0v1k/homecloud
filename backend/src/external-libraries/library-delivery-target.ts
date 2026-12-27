@@ -19,7 +19,7 @@ export async function resolveDeliveryTarget(
   const [library] = await manager.query<
     { id: string; source_identity: string; generation: string | null }[]
   >(
-    `SELECT id,source_identity,generation FROM external_libraries WHERE id=$1::uuid ${lock ? "FOR UPDATE" : ""}`,
+    `SELECT id,source_identity,generation FROM external_libraries WHERE id=$1::uuid AND enabled AND management_pending IS NULL ${lock ? "FOR UPDATE" : "FOR SHARE"}`,
     [libraryId],
   );
   if (!library?.generation) throw new NotFoundException();

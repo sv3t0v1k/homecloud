@@ -14,7 +14,7 @@ import * as crypto from "crypto";
 import { Readable } from "stream";
 import { ssdUploadBinding } from "./ssd-upload-binding";
 import { SSD_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
-import { ApprovedRoot, legacyBinding } from "./storage-mount-registry";
+import { ApprovedRoot, legacyBinding, linuxMountIdentity } from "./storage-mount-registry";
 import { LEGACY_STORAGE_ID } from "./storage-mount-registry";
 import { FilePlacement, StorageRegistry } from "./storage-placement";
 import { SecureFilesystem } from "../uploads/secure-filesystem";
@@ -85,6 +85,7 @@ export class StorageService implements OnModuleDestroy {
           ino: expected.ino,
         };
       }
+      this.pinConfiguredSsdAtStartup();
     } catch (error) {
       try {
         this.secureReadBoundary?.close();
@@ -247,6 +248,31 @@ export class StorageService implements OnModuleDestroy {
       ));
     } catch {
       throw new ServiceUnavailableException("Preview unavailable");
+    }
+  }
+
+  /** Prepare the configured local SSD identity once at startup, even before
+   * the first upload. Never enroll from a diagnostics request or probe writes.
+   * Missing/disabled/foreign mounts do not prevent HDD service startup. */
+  private pinConfiguredSsdAtStartup(): void {
+    const binding = this.ssdBinding;
+    const enabled = this.configService.get("UPLOAD_SSD_ENABLED");
+    if (!binding || (enabled !== "true" && enabled !== true) ||
+        process.platform !== "linux" || process.getuid?.() === 0 || process.geteuid?.() === 0)
+      return;
+    try {
+      // Inspect the exact, operator-approved ext4/xfs namespace mapping before
+      // any filesystem call on the optional SSD. Foreign/nested mounts fail closed.
+      if (!linuxMountIdentity(binding.root, fs.readFileSync("/proc/self/mountinfo", "utf8"), binding.expectedMount))
+        return;
+      const hdd = JSON.parse(this.registry.mounts.pinnedFingerprint(LEGACY_STORAGE_ID));
+      const root = fs.lstatSync(binding.root);
+      if (!root.isDirectory() || root.isSymbolicLink() || root.dev === hdd[0])
+        return;
+      this.registry.mounts.inspect(binding.id, false);
+    } catch {
+      // Optional unavailable SSD must not block permanent storage. The existing
+      // upload admission independently validates the exact mount and marker.
     }
   }
 
@@ -713,6 +739,18 @@ export class StorageService implements OnModuleDestroy {
       safeDestinationPath,
       fs.constants.COPYFILE_EXCL,
     );
+  }
+
+  /** Only version cleanup calls this with its verified, journaled descriptor.
+   * Native removal compares its inode atomically against the confined name. */
+  async removeVersionOwned(placement: FilePlacement, fd:number): Promise<void> {
+    const boundary=this.secureReadBoundary;
+    if(!boundary) throw new ServiceUnavailableException("Secure version cleanup requires Linux");
+    this.registry.mounts.assertAccess(LEGACY_STORAGE_ID,true);
+    const target=this.resolveFilePath(placement);
+    boundary.removeVersionOwned(target,fd);
+    await boundary.syncDirectory(path.dirname(target));
+    this.registry.mounts.assertAccess(LEGACY_STORAGE_ID,true);
   }
 
   async deleteFile(filePath: string): Promise<void> {

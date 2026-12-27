@@ -75,6 +75,10 @@ export class LibraryIndexer {
           if (entries.length >= this.limits.maxEntries)
             throw new Error("Library scan entry limit exceeded");
           names.add(name);
+          // Private management namespace is never indexed, even in a legacy
+          // source or after rollback of the database. It cannot be browsed by
+          // a fabricated path key.
+          if (name.startsWith(".homecloud-management-")) continue;
           const path = [...directory, name];
           if (path.length > this.limits.maxDepth)
             throw new Error("Library scan depth limit exceeded");

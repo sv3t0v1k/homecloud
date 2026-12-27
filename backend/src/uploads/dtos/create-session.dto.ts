@@ -1,6 +1,7 @@
 import { OWNER_UPLOAD_KEY_PATTERN } from "../owner-admission-replay";
 import {
   IsString,
+  IsInt,
   IsNumber,
   IsOptional,
   MaxLength,
@@ -37,4 +38,14 @@ export class CreateSessionDto {
   @IsString()
   @Matches(OWNER_UPLOAD_KEY_PATTERN)
   requestKey?: string;
+
+  @ValidateIf((_object,value)=>value!==undefined)
+  @IsInt()
+  @Min(1)
+  replacementFileId?:number;
+
+  @ValidateIf((_object,value)=>value!==undefined && value!==null)
+  @IsString()
+  @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  replacementGeneration?:string|null;
 }

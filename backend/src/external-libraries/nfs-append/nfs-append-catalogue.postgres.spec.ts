@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DataSource } from "typeorm";
-import { createExternalLibrarySchema } from "../library-schema-v1";
+import { createLibraryTables } from "../library-store";
 import { libraryPathKey } from "../library-store";
 import { NfsLibraryRegistry } from "../nfs/nfs-library-adapter";
 import {
@@ -52,12 +52,12 @@ pg(
       await db.query(
         'CREATE TABLE users(id INTEGER PRIMARY KEY,"isActive" boolean NOT NULL,"sessionVersion" bigint NOT NULL,"legacyAccessRevoked" boolean NOT NULL,role text NOT NULL)',
       );
-      await createExternalLibrarySchema(db.manager);
+      await createLibraryTables(db.manager);
       await createNfsAppendOperationsSchema(db.manager);
     });
     beforeEach(async () => {
       await db.query(
-        `TRUNCATE nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
+        `TRUNCATE external_library_replacement_captures,external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
       );
       await db.query(
         "INSERT INTO external_libraries(id,name,source_identity,generation) VALUES($1,'test',$2,$3)",
@@ -100,7 +100,7 @@ pg(
     afterAll(async () => {
       if (db?.isInitialized) {
         await db.query(
-          "DROP TABLE IF EXISTS nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users",
+          "DROP TABLE IF EXISTS external_library_replacement_captures,external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users",
         );
         await db.destroy();
       }

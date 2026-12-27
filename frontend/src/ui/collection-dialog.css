@@ -1,0 +1,62 @@
+.ux-v2 .collection-overlay {
+  padding: clamp(8px, 3vw, 32px);
+  animation: homecloud-dialog-backdrop-appear 450ms cubic-bezier(.4, 0, .3, 1);
+}
+.ux-v2 .collection-dialog {
+  box-sizing: border-box;
+  width: min(100%, 840px);
+  max-width: none;
+  max-height: min(88dvh, 840px);
+  padding: clamp(16px, 3vw, 30px);
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+  background: var(--lg-sheen, none), var(--lg-dialog, var(--surface-primary));
+  border-color: rgb(228 236 193 / 33%);
+  box-shadow: var(--lg-panel, var(--elevation-modal));
+}
+.ux-v2 .collection-header {
+  align-items: center;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--divider);
+}
+.ux-v2 .collection-header h2 {
+  font-size: clamp(22px, 3vw, 26px);
+  font-weight: 600;
+  letter-spacing: -.035em;
+}
+.ux-v2 .collection-header-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+.ux-v2 .collection-header .collection-refresh {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  color: var(--text-primary);
+  background: var(--control-neutral-rest);
+  box-shadow: none;
+  transition: background-color 200ms ease;
+}
+.ux-v2 .collection-header .collection-refresh:hover:not(:disabled) { background: var(--control-neutral-hover); }
+.ux-v2 .collection-header .collection-refresh:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+
+.ux-v2 .collection-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.ux-v2 .collection-body .files-page { min-height: 0; }
+.ux-v2 .collection-body .activity-tabs { margin-top: 0; }
+.ux-v2 .collection-body .empty-state { border: 0; background: transparent; padding: 28px 8px; }
+.ux-v2 .collection-body .activity-row, .ux-v2 .collection-body .favorite-row { min-width: 0; padding-inline: 5px; gap: 8px; }
+.ux-v2 .collection-body .action-menu-popover { z-index: 310; }
+@media (max-width: 600px) {
+  .ux-v2 .collection-dialog { max-height: calc(100dvh - 16px); padding: 14px; }
+  .ux-v2 .collection-header { gap: 8px; }
+  .ux-v2 .collection-body .activity-tabs { width: 100%; }
+  .ux-v2 .collection-body .activity-tabs button { flex: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ux-v2 .collection-overlay { animation: none; }
+
+}

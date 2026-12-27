@@ -1,3 +1,4 @@
+import { CreateFileActivity1792833600000 } from "../migrations/1792833600000-CreateFileActivity";
 import { UploadAdmissionSettings1792833000000 } from "../migrations/1792833000000-UploadAdmissionSettings";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -71,6 +72,7 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
       await migrationRunner.startTransaction();
       await new FileCopyAdmission1792831300000().up(migrationRunner);
       await new UploadAdmissionSettings1792833000000().up(migrationRunner);
+      await new CreateFileActivity1792833600000().up(migrationRunner);
       await migrationRunner.commitTransaction();
     } finally {
       if (migrationRunner.isTransactionActive) {
@@ -83,7 +85,7 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
     storage = new StorageService(config);
     const users = new UsersService(source.getRepository(UserEntity));
     uploads = new UploadsService(source.getRepository(UploadSessionEntity), source.getRepository(FileEntity),
-      source.getRepository(FolderEntity), storage, users, config);
+      source.getRepository(FolderEntity), storage, users, config, undefined, false, true);
     files = new FilesService(source.getRepository(FileEntity), source.getRepository(FolderEntity), storage, users);
   }, 30000);
 
@@ -157,6 +159,7 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
     await assertPublished(session, bytes, result);
     expect((await uploads.completeUpload(owner.id, session.uploadId)).id).toBe(result.id);
     expect(await used(owner.id)).toBe(bytes.length);
+    expect(await source.query(`SELECT kind,count(*)::int AS count FROM file_activity WHERE user_id=$1 AND file_id=$2 GROUP BY kind`,[owner.id,result.id])).toEqual([{kind:"upload",count:1}]);
   }, 10000);
 
   it.each(["hard-delete", "empty-trash"] as const)(

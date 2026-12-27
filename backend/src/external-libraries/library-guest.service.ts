@@ -173,10 +173,10 @@ export class ExternalLibraryGuestService {
     if (!externalLibraryId.test(id) || !pathKey.test(folder))
       throw new NotFoundException();
     const [library] = await this.db.query<{ source_identity: string }[]>(
-      "SELECT source_identity FROM external_libraries WHERE id=$1::uuid",
+      "SELECT source_identity FROM external_libraries WHERE id=$1::uuid AND enabled AND management_pending IS NULL",
       [id],
     );
-    if (library && isNfsSourceIdentity(library.source_identity))
+    if (!library || isNfsSourceIdentity(library.source_identity))
       throw new NotFoundException();
     const rows = await this.db.query<
       {
@@ -203,6 +203,11 @@ export class ExternalLibraryGuestService {
       if (await this.registry.isActive(token_hash.toString("hex")))
         active.push(link);
     }
+    const [current] = await this.db.query(
+      "SELECT id FROM external_libraries WHERE id=$1::uuid AND enabled AND management_pending IS NULL",
+      [id],
+    );
+    if (!current) throw new NotFoundException();
     return active;
   }
 
@@ -280,6 +285,9 @@ export class ExternalLibraryGuestService {
       !(await bcrypt.compare(password, link.password_hash))
     )
       throw new UnauthorizedException();
+    const current = await this.load(this.db.manager, token);
+    if (current.id !== link.id || current.password_hash !== link.password_hash)
+      throw new NotFoundException();
     const expires = Math.min(Date.now() + hour, link.expires_at.getTime());
     return {
       proof: `${expires}.${this.sign(link, expires)}`,
@@ -462,7 +470,8 @@ export class ExternalLibraryGuestService {
     const [link] = await manager.query<Link[]>(
       `SELECT l.*,encode(folder_key,'hex') AS folder,
         deposit_resume_at<=clock_timestamp() AS deposit_ready FROM external_library_links l
-        WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() ${lock ? "FOR SHARE" : ""}`,
+        WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp()
+        AND EXISTS(SELECT 1 FROM external_libraries lib WHERE lib.id=l.library_id AND lib.enabled AND lib.management_pending IS NULL) ${lock ? "FOR SHARE" : ""}`,
       [digest(token)],
     );
     if (

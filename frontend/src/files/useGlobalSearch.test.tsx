@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { tokenStorage } from '../auth/tokenStorage'
 import { ApiError } from '../api/errors'
 import { searchFiles } from './searchApi'
-import type { SearchPage } from './searchTypes'
+import type { SearchFilters, SearchPage } from './searchTypes'
 import { SearchSessionProvider, useGlobalSearch } from './useGlobalSearch'
 
 vi.mock('./searchApi', async (original) => ({ ...await original<typeof import('./searchApi')>(), searchFiles: vi.fn() }))
@@ -15,8 +15,8 @@ function page(offset = 0, name = 'result'): SearchPage {
   return { files: [{ id: 1, name, parentId: null, size: '1', mimeType: 'text/plain', isStarred: false, createdAt: '', updatedAt: '' }], folders: [], offset, limit: 20, hasMore: false }
 }
 
-function Probe({ query, offset = 0 }: { query: string | null; offset?: number }) {
-  const result = useGlobalSearch(query, offset)
+function Probe({ query, offset = 0, filters }: { query: string | null; offset?: number; filters?: SearchFilters }) {
+  const result = useGlobalSearch(query, offset, false, filters)
   return <><span data-testid="status">{result.status}</span><span data-testid="data">{result.data?.files[0]?.name}</span><span data-testid="error">{result.error?.status}</span><span data-testid="cooldown">{result.cooldownUntil}</span><button onClick={result.retry}>Retry</button></>
 }
 
@@ -28,6 +28,23 @@ beforeEach(() => { tokenStorage.clear(); search.mockReset() })
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
 describe('global search session lifecycle', () => {
+  it('cancels identical name with different filters and keeps filter-only cache keys distinct', async () => {
+    let finish!: (value: SearchPage) => void
+    search.mockImplementationOnce(() => new Promise<SearchPage>(done => { finish = done }))
+      .mockResolvedValueOnce(page(0, 'video.mp4')).mockResolvedValueOnce(page(0, 'image.png'))
+    const view = render(<Session><Probe query={null} filters={{ type: 'video', minBytes: '1' }} /></Session>)
+    const initialSignal = search.mock.calls[0][2]!
+    view.rerender(<Session><Probe query={null} filters={{ type: 'video', minBytes: '2' }} /></Session>)
+    expect(initialSignal.aborted).toBe(true)
+    await waitFor(() => expect(screen.getByTestId('data')).toHaveTextContent('video.mp4'))
+    await act(async () => finish(page(0, 'stale.mp4')))
+    expect(screen.getByTestId('data')).not.toHaveTextContent('stale.mp4')
+    view.rerender(<Session><Probe query={null} filters={{ type: 'image' }} /></Session>)
+    await waitFor(() => expect(screen.getByTestId('data')).toHaveTextContent('image.png'))
+    view.rerender(<Session><Probe query={null} filters={{ minBytes: '2', type: 'video' }} /></Session>)
+    expect(screen.getByTestId('data')).toHaveTextContent('video.mp4')
+    expect(search).toHaveBeenCalledTimes(3)
+  })
   it('does not search an idle route and sends one request under StrictMode', async () => {
     search.mockResolvedValue(page())
     const view = render(<StrictMode><Session><Probe query={null} /></Session></StrictMode>)

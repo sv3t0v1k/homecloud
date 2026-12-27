@@ -1,3 +1,5 @@
+import { ActivityPage } from './activity/ActivityPage'
+import type { CollectionKind } from './ui/CollectionDialog'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Routes, Route, Navigate, Link, Outlet, useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom'
 
@@ -37,6 +39,7 @@ function App() {
             <Route path="folders/:folderId" element={<DirectoryRoute />} />
             <Route path="trash" element={<DirectoryRoute />} />
             <Route path="favorites" element={<FavoritesPage />} />
+            <Route path="activity" element={<ActivityPage />} />
             <Route path="search" element={<GlobalSearchPage />} />
             <Route path="libraries" element={<Navigate to="/files" replace />} />
             <Route path="libraries/:libraryId" element={<LibraryDirectoryRoute />} />
@@ -101,6 +104,7 @@ function FileBrowserLayout() {
   const location = useLocation()
   const trash = location.pathname === '/files/trash'
   const [accountOpen, setAccountOpen] = useState(false)
+  const [collection, setCollection] = useState<CollectionKind | null>(null)
   const [trashOpen, setTrashOpen] = useState(trash)
   const [revision, setRevision] = useState(0)
   const [libraryRevision, setLibraryRevision] = useState(0)
@@ -108,7 +112,11 @@ function FileBrowserLayout() {
   const [dockHost, setDockHost] = useState<HTMLDivElement | null>(null)
   const offline = useOffline()
   useEffect(() => { if (trash) setTrashOpen(true) }, [trash])
-  const modalOpen = accountOpen || trashOpen
+  const modalOpen = accountOpen || trashOpen || collection !== null
+  useEffect(() => { setCollection(null) }, [location.key])
+  function openCollection(kind: CollectionKind) {
+    if (!accountOpen && !trashOpen && location.pathname !== '/files/' + kind) setCollection(kind)
+  }
   // Engage inert after the dialog captures its opener. Release it in the
   // layout phase, before the focus trap's passive cleanup restores focus.
   useEffect(() => {
@@ -119,7 +127,7 @@ function FileBrowserLayout() {
     return () => { if (frame && modalOpen) frame.inert = false }
   }, [modalOpen])
 
-  function closeTrash() { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }
+  const closeTrash = useCallback(() => { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }, [navigate, trash])
   return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider>
     <div className="app-shell ux-v2">
       {offline ? (
@@ -130,13 +138,15 @@ function FileBrowserLayout() {
       ) : null}
       <div className="app-frame" ref={backgroundRef}>
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
-        <Navbar onOpenAccount={() => setAccountOpen(true)} />
-        <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision, libraryRevision }} /></main>
+        <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} />
+        <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision, libraryRevision, openCollection }} /></main>
         <div className="workspace-dock" ref={setDockHost}>
           <button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>
         </div>
       </div>
       {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}
+      {collection === "activity" ? <ActivityPage onClose={() => setCollection(null)} /> : null}
+      {collection === "favorites" ? <FavoritesPage onClose={() => setCollection(null)} /> : null}
       {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} onLibrariesChanged={() => setLibraryRevision(value => value + 1)} /> : null}
       <HolidayDecorAuto />
     </div>
@@ -146,6 +156,28 @@ function FileBrowserLayout() {
 function TrashDialog({ onClose }: { onClose(): void }) {
   const [confirming, setConfirming] = useState(false)
   const ref = useDialogFocus(onClose, undefined, !confirming)
+  const closingAnimation = useRef<Animation | null>(null)
+  const animateClose = useCallback(() => {
+    if (closingAnimation.current) return
+    const overlay = ref.current?.closest<HTMLElement>('.dialog-overlay')
+    if (!overlay || typeof overlay.animate !== 'function' || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      onClose()
+      return
+    }
+    try {
+      const animation = overlay.animate([{ opacity: 1 }, { opacity: 0 }], {
+        duration: 450, easing: 'cubic-bezier(.4,0,.3,1)', fill: 'both',
+      })
+      closingAnimation.current = animation
+      const finish = () => { if (closingAnimation.current === animation) onClose() }
+      void animation.finished.then(finish, finish)
+    } catch { onClose() }
+  }, [onClose, ref])
+  useEffect(() => () => {
+    const animation = closingAnimation.current
+    closingAnimation.current = null
+    animation?.cancel()
+  }, [])
   useEffect(() => {
     const overflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
@@ -153,11 +185,11 @@ function TrashDialog({ onClose }: { onClose(): void }) {
   }, [])
   return <div className="dialog-overlay"><div aria-label="Корзина" aria-modal="true" className="dialog-surface trash-dialog" ref={ref} role="dialog" tabIndex={-1}>
     <div className="dialog-header"><h2 id="trash-dialog-heading">Корзина</h2><LiquidCloseButton aria-label="Закрыть корзину" onClick={onClose} /></div>
-    <TrashPage embedded onConfirmationChange={setConfirming} />
+    <TrashPage embedded onConfirmationChange={setConfirming} onAutoClose={animateClose} />
   </div></div>
 }
 
-function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
+function Navbar({ onOpenAccount, onOpenCollection }: { onOpenAccount(): void; onOpenCollection(kind: CollectionKind): void }) {
   const session = useSession()
   const location = useLocation()
   const [loggingOut, setLoggingOut] = useState(false)
@@ -270,7 +302,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
   return (
     <>
     <header className="topbar">
-      <Link className="brand" to="/files"><span className="brand-mark"><Icon name="cloud" /><HolidayLogoDecorAuto /></span><span>HomeCloud</span></Link>
+      <Link className="brand" to="/files" aria-label="HomeCloud"><span className="brand-mark"><Icon name="cloud" /><HolidayLogoDecorAuto /></span><span>HomeCloud</span></Link>
       <div className="spotlight-launcher-slot">
         <button
           className="global-search-launcher button button--ghost"
@@ -287,7 +319,8 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
         </button>
       </div>
       <div className="account-area">
-        <Link className="button button--ghost favorites-nav liquid-topbar-button liquid-topbar-favorites" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} to="/files/favorites"><Icon name="star" /><span className="liquid-topbar-label" aria-hidden="true">Избранное</span></Link>
+        <button className="button button--ghost favorites-nav liquid-topbar-button liquid-topbar-favorites" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} type="button" aria-haspopup="dialog" onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("favorites") }}><Icon name="star" /><span className="liquid-topbar-label" aria-hidden="true">Избранное</span></button>
+        <button className="button button--ghost liquid-topbar-button liquid-topbar-activity" aria-label="Недавние и история" aria-current={location.pathname === "/files/activity" ? "page" : undefined} type="button" aria-haspopup="dialog" onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("activity") }}><Icon name="clock"/><span className="liquid-topbar-label" aria-hidden="true">Активность</span></button>
         {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button

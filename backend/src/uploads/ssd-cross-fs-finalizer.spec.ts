@@ -184,6 +184,7 @@ describe("isolated cross-FS finalizer portable orchestration contract", () => {
     ]);
     expect(fs.readdirSync(source)).toHaveLength(3);
     expect(filesystem.close).toHaveBeenCalledTimes(1);
+    expect(store.commit).toHaveBeenCalledWith(expect.any(String),expect.any(Number));
     expect(fs.statSync(binding.storagePath).mode & 0o777).toBe(0o600);
   });
   function hintFixture(result: boolean | Error) {

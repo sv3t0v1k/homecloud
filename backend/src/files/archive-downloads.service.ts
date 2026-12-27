@@ -17,10 +17,11 @@ interface Member extends ArchiveMember {
   id: number;
   parentId: number | null;
   name: string;
+  contentGeneration: string | null;
 }
 interface Manifest { roots: ArchiveSelection[]; members: Member[] }
 interface FolderRow { id: number; parentId: number | null; name: string; userId: number; isDeleted: boolean; depth: number; mirrorId: number | null }
-interface FileRow { id: number; parentId: number | null; name: string; userId: number; isDeleted: boolean; isFolder: boolean; size: string | number; storagePath: string | null; storageLocationId: string | null; relativeObjectKey: string | null }
+interface FileRow { id: number; parentId: number | null; name: string; userId: number; isDeleted: boolean; isFolder: boolean; size: string | number; storagePath: string | null; storageLocationId: string | null; relativeObjectKey: string | null; contentGeneration: string | null }
 
 const MAX_ROOTS = 32;
 const MAX_MEMBERS = 5000;
@@ -167,7 +168,7 @@ export class ArchiveDownloadsService {
         const logicalPath = folder.id === root.id ? topName : `${parent}/${this.segment(folder.name)}`;
         paths.set(folder.id, logicalPath);
         this.add(members, seen, { kind: "folder", id: folder.id, parentId: folder.parentId, name: folder.name,
-          logicalPath, isFolder: true, storagePath: null, storageLocationId: null, relativeObjectKey: null, size: 0 });
+          logicalPath, isFolder: true, storagePath: null, storageLocationId: null, relativeObjectKey: null, contentGeneration: null, size: 0 });
       }
       for (const file of files) {
         this.checkAbort(signal);
@@ -209,7 +210,7 @@ export class ArchiveDownloadsService {
   private async file(userId: number, id: number): Promise<FileRow> {
     const rows: FileRow[] = await this.db.query(
       `SELECT id, "parentId", name, "userId", "isDeleted", "isFolder", size,
-        "storagePath", "storageLocationId", "relativeObjectKey"
+        "storagePath", "storageLocationId", "relativeObjectKey", "contentGeneration"
        FROM files WHERE id = $1 AND "userId" = $2`, [id, userId],
     );
     const row = rows[0];
@@ -239,7 +240,7 @@ export class ArchiveDownloadsService {
     const ids = folders.map((row) => row.id);
     const files: FileRow[] = await this.db.query(
       `SELECT id, "parentId", name, "userId", "isDeleted", "isFolder", size,
-        "storagePath", "storageLocationId", "relativeObjectKey"
+        "storagePath", "storageLocationId", "relativeObjectKey", "contentGeneration"
        FROM files WHERE "parentId" = ANY($1::integer[]) AND "userId" = $2
          AND "isDeleted" = false AND "isFolder" = false LIMIT $3`,
       [ids, userId, MAX_MEMBERS + 1],
@@ -253,6 +254,7 @@ export class ArchiveDownloadsService {
     return { kind: "file", id: Number(row.id), parentId: row.parentId, name: row.name,
       logicalPath, isFolder: false, storagePath: row.storagePath,
       storageLocationId: row.storageLocationId, relativeObjectKey: row.relativeObjectKey,
+      contentGeneration: row.contentGeneration ?? null,
       size: parseDatabaseSize(row.size, "Invalid file size metadata") };
   }
 
@@ -339,6 +341,7 @@ export class ArchiveDownloadsService {
       current.storagePath !== member.storagePath ||
       current.storageLocationId !== member.storageLocationId ||
       current.relativeObjectKey !== member.relativeObjectKey ||
+      (current.contentGeneration ?? null) !== member.contentGeneration ||
       parseDatabaseSize(current.size, "Invalid file size metadata") !== member.size)
       throw new ConflictException("Archive file changed");
     if (current.parentId !== null) await this.ancestors(userId, current.parentId);

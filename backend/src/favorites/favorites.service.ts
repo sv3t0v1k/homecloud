@@ -389,8 +389,18 @@ export class FavoritesService {
     }
 
     const { libraryId, nodeId } = target;
-    if (!access.has(libraryId))
-      access.set(libraryId, await readLibraryAccess(manager, libraryId));
+    if (!access.has(libraryId)) {
+      // Serialize this read cut against a disable; re-check the indexed ACL
+      // only under the current enabled row. Existing pins remain stored.
+      const [enabled] = await manager.query(
+        "SELECT id FROM external_libraries WHERE id=$1::uuid AND enabled AND management_pending IS NULL FOR SHARE",
+        [libraryId],
+      );
+      access.set(
+        libraryId,
+        enabled ? await readLibraryAccess(manager, libraryId) : undefined,
+      );
+    }
     const permissions = access.get(libraryId);
     if (!permissions) return;
     let entry: ExternalRow | undefined;

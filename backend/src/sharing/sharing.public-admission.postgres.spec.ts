@@ -1,3 +1,4 @@
+import { CreateFileActivity1792833600000 } from "../migrations/1792833600000-CreateFileActivity";
 import { ForbiddenException, HttpException, NotFoundException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import * as bcrypt from "bcryptjs";
@@ -92,6 +93,8 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
     await db.query(`CREATE SCHEMA "${schema}"`);
     schemaCreated = true;
     await db.synchronize();
+    const activityMigration=db.createQueryRunner();
+    try { await new CreateFileActivity1792833600000().up(activityMigration); } finally { await activityMigration.release(); }
     temporaryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hc-public-admission-")));
     memberPath = path.join(temporaryRoot, "member.bin");
     [oldHash, newHash] = await Promise.all([
@@ -127,7 +130,7 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
   beforeEach(async () => {
     usePolicy({ ALLOWED_SHARE_MIME_TYPES: "application/octet-stream,text/plain", MAX_SHARE_SIZE: "100000" });
     openFile.mockClear();
-    await db.query(`TRUNCATE share_links, refresh_tokens, files, folders, users, storage_locations RESTART IDENTITY`);
+    await db.query(`TRUNCATE file_activity, recent_files, share_links, refresh_tokens, files, folders, users, storage_locations RESTART IDENTITY`);
     await db.getRepository(StorageLocationEntity).insert({
       id: storageId,
       machineKey: "fixture",

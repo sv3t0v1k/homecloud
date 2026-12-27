@@ -9,7 +9,57 @@ DECLARE
   has_copy_gate boolean;
   has_copy_journal boolean;
   copy_migration_count bigint := 0;
+  version_migration_count bigint := 0;
+  version_tables integer;
+  has_version_publication boolean := false;
+  terminal_sql text;
 BEGIN
+  -- Historical schemas are supported; a partially restored version journal is
+  -- not an empty journal. Physical cleanup and pending replacement cannot be
+  -- reconstructed from a metadata/legacy-storage archive alone.
+  version_tables := (to_regclass('public.file_versions') IS NOT NULL)::int
+    + (to_regclass('public.file_version_operations') IS NOT NULL)::int
+    + (to_regclass('public.file_version_cleanup') IS NOT NULL)::int;
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $version_identity$
+      SELECT count(*) FROM public.migrations WHERE timestamp=1792833700000 OR name='CreateFileVersions1792833700000'
+    $version_identity$ INTO version_migration_count;
+  END IF;
+  IF version_tables=0 THEN
+    IF version_migration_count<>0 THEN RAISE EXCEPTION 'Missing file version journal'; END IF;
+  ELSE
+    IF version_tables<>3 OR version_migration_count<>1 THEN
+      RAISE EXCEPTION 'Unqualified file version journal';
+    END IF;
+    EXECUTE $version_exact$
+      SELECT count(*) FROM public.migrations WHERE timestamp=1792833700000 AND name='CreateFileVersions1792833700000'
+    $version_exact$ INTO pending_count;
+    IF pending_count<>1 THEN RAISE EXCEPTION 'Invalid file version migration identity'; END IF;
+    EXECUTE $version_pending$
+      SELECT count(*) FROM public.file_version_operations
+      WHERE ((state='committed' AND "resultGeneration" IS NOT NULL)
+        OR (state='cancelled' AND "resultGeneration" IS NULL)) IS NOT TRUE
+    $version_pending$ INTO pending_count;
+    IF pending_count<>0 THEN RAISE EXCEPTION 'Unsupported pending file version operations'; END IF;
+    EXECUTE 'SELECT count(*) FROM public.file_version_cleanup' INTO pending_count;
+    IF pending_count<>0 THEN RAISE EXCEPTION 'Unsupported pending file version cleanup'; END IF;
+  END IF;
+  -- Only the exact version-publication migration enables owner cancellation.
+  -- Historical public cancellation is evaluated with its original predicate.
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $version_publication_inventory$
+      SELECT count(*) FROM public.migrations WHERE timestamp=1792833710000 OR name='EnableSsdVersionPublication1792833710000'
+    $version_publication_inventory$ INTO pending_count;
+    IF pending_count <> 0 THEN
+      IF pending_count <> 1 OR version_tables <> 3 THEN
+        RAISE EXCEPTION 'Invalid file version publication inventory';
+      END IF;
+      EXECUTE $version_publication_exact$
+        SELECT count(*)=1 FROM public.migrations WHERE timestamp=1792833710000 AND name='EnableSsdVersionPublication1792833710000'
+      $version_publication_exact$ INTO has_version_publication;
+      IF NOT has_version_publication THEN RAISE EXCEPTION 'Invalid file version publication identity'; END IF;
+    END IF;
+  END IF;
   -- A reference-only archive cannot recover an uncertain NAS side effect.
   -- Support historical pre-v3 schemas, never accept a v3 migration/table mismatch.
   IF to_regclass('public.migrations') IS NOT NULL THEN
@@ -31,6 +81,51 @@ BEGIN
       INTO pending_count;
     IF pending_count <> 0 THEN RAISE EXCEPTION 'Unsupported pending NFS append operations'; END IF;
   END IF;
+  -- Namespace operations are external to ordinary database/byte backup.
+  -- Stable trash is allowed in a backup; uncertain/pending authority state
+  -- is not. A destructive restore needs separate native journal proof and
+  -- therefore refuses any enrolled/previously managed source in stage one.
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $management_identity$SELECT count(*) FROM public.migrations WHERE timestamp=1792834000000 OR name='ExternalLibraryManagement1792834000000'$management_identity$ INTO pending_count;
+    IF to_regclass('public.external_library_management_operations') IS NULL THEN
+      IF pending_count<>0 OR to_regclass('public.external_library_management_refusals') IS NOT NULL OR EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND ((table_name='external_libraries' AND column_name IN ('management_enabled','management_pending')) OR (table_name='external_library_acl' AND column_name='manage_users'))) THEN RAISE EXCEPTION 'Missing external management journal'; END IF;
+    ELSE
+      IF pending_count<>1 OR to_regclass('public.external_library_management_refusals') IS NULL THEN RAISE EXCEPTION 'Unqualified external management journal'; END IF;
+      EXECUTE $management_exact$SELECT count(*) FROM public.migrations WHERE timestamp=1792834000000 AND name='ExternalLibraryManagement1792834000000'$management_exact$ INTO pending_count;
+      IF pending_count<>1 THEN RAISE EXCEPTION 'Invalid external management migration identity'; END IF;
+      EXECUTE 'SELECT count(*) FROM public.external_library_management_operations WHERE phase IS NULL OR phase NOT IN (''reconciled'',''rejected'')' INTO pending_count;
+      IF pending_count<>0 THEN RAISE EXCEPTION 'Unsupported pending external management operations'; END IF;
+      EXECUTE 'SELECT count(*) FROM public.external_libraries WHERE management_pending IS NOT NULL' INTO pending_count;
+      IF pending_count<>0 THEN RAISE EXCEPTION 'Unreconciled external management fence'; END IF;
+      IF current_setting('homecloud.management_restore',true)='on' THEN
+        EXECUTE 'SELECT (SELECT count(*) FROM public.external_libraries WHERE management_enabled) + (SELECT count(*) FROM public.external_library_management_operations) + (SELECT count(*) FROM public.external_library_management_refusals)' INTO pending_count;
+        IF pending_count<>0 THEN RAISE EXCEPTION 'Managed external source requires separately qualified native journal restore'; END IF;
+      END IF;
+    END IF;
+  ELSIF to_regclass('public.external_library_management_operations') IS NOT NULL OR to_regclass('public.external_library_management_refusals') IS NOT NULL THEN
+    RAISE EXCEPTION 'Missing external management migration inventory';
+  END IF;
+  -- A resumable capture is private to the storage authority, not contained
+  -- in the database/storage backup. Active state must be reconciled first.
+  -- Historical schemas are accepted only with no capture table or migration.
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $capture_identity$SELECT count(*) FROM public.migrations WHERE timestamp=1792834200000 OR name='ExternalLibraryReplacementCapture1792834200000'$capture_identity$ INTO pending_count;
+    IF to_regclass('public.external_library_replacement_captures') IS NULL THEN
+      IF pending_count<>0 THEN RAISE EXCEPTION 'Missing external replacement capture journal'; END IF;
+    ELSE
+      IF pending_count<>1 THEN RAISE EXCEPTION 'Unqualified external replacement capture journal'; END IF;
+      EXECUTE $capture_exact$SELECT count(*) FROM public.migrations WHERE timestamp=1792834200000 AND name='ExternalLibraryReplacementCapture1792834200000'$capture_exact$ INTO pending_count;
+      IF pending_count<>1 THEN RAISE EXCEPTION 'Invalid external replacement capture migration identity'; END IF;
+      EXECUTE 'SELECT count(*) FROM public.external_library_replacement_captures WHERE phase IS NULL OR phase NOT IN (''cancelled'',''finished'')' INTO pending_count;
+      IF pending_count<>0 THEN RAISE EXCEPTION 'Unsupported pending external replacement captures'; END IF;
+      IF current_setting('homecloud.management_restore',true)='on' THEN
+        EXECUTE 'SELECT count(*) FROM public.external_library_replacement_captures' INTO pending_count;
+        IF pending_count<>0 THEN RAISE EXCEPTION 'External replacement capture requires separately qualified native journal restore'; END IF;
+      END IF;
+    END IF;
+  ELSIF to_regclass('public.external_library_replacement_captures') IS NOT NULL THEN
+    RAISE EXCEPTION 'Missing external replacement capture migration inventory';
+  END IF;
   IF to_regclass('public.upload_workspaces') IS NOT NULL THEN
     EXECUTE 'SELECT count(*) FROM public.upload_sessions WHERE status IN (''pending'',''uploading'') AND ("workspaceId" IS NULL OR "workspaceId" <> ''87798389-88af-4ea5-a3e7-8e69a3c7bb01''::uuid)' INTO pending_count;
     IF pending_count <> 0 THEN
@@ -50,7 +145,7 @@ BEGIN
     IF has_cleanup AND has_cancellation THEN
       -- A cancellation has no File receipt. Its session, quota reservation
       -- and mutable chunk rows must all have reached their terminal state.
-      EXECUTE $terminal$
+      terminal_sql := $terminal$
         SELECT count(*) FROM public.ssd_finalization_operations o
         WHERE (o."cleanupState" = 'cleaned' AND (
           (o.state = 'committed' AND o."cancellationTransaction" IS NULL) OR (
@@ -78,7 +173,29 @@ BEGIN
             )
           )
         )) IS NOT TRUE
-      $terminal$ INTO pending_count;
+      $terminal$;
+      IF has_version_publication THEN
+        terminal_sql := replace(terminal_sql, 's.origin = ''public''', $owner_origin$
+          (s.origin='public' OR (s.origin='owner' AND EXISTS (
+            SELECT 1 FROM public.file_version_operations v
+            WHERE v."sessionId"=o."sessionId" AND v."userId"=o."userId"
+              AND v.kind='replace' AND v.state='cancelled' AND v."resultGeneration" IS NULL
+          )))
+        $owner_origin$);
+        terminal_sql := replace(terminal_sql, ')) IS NOT TRUE', $version_terminal$
+          ) AND (o.state <> 'cancelled' OR (
+            NOT EXISTS (SELECT 1 FROM public.file_versions h
+              WHERE h."storagePath" IN (o.binding->>'storagePath',o.binding->>'temporaryPath') OR
+                (h."storageLocationId"::text=o.binding->>'targetStorageId'
+                AND h."relativeObjectKey" IN (o.binding->>'relativeObjectKey',o."userId"::text || '/.' || o.id::text || '.assembling')))
+            AND NOT EXISTS (SELECT 1 FROM public.file_version_cleanup c
+              WHERE c."storagePath" IN (o.binding->>'storagePath',o.binding->>'temporaryPath') OR
+                (c."storageLocationId"::text=o.binding->>'targetStorageId'
+                AND c."relativeObjectKey" IN (o.binding->>'relativeObjectKey',o."userId"::text || '/.' || o.id::text || '.assembling')))
+          ))) IS NOT TRUE
+        $version_terminal$);
+      END IF;
+      EXECUTE terminal_sql INTO pending_count;
     ELSIF has_cleanup THEN
       EXECUTE 'SELECT count(*) FROM public.ssd_finalization_operations WHERE state IS DISTINCT FROM ''committed'' OR "cleanupState" IS DISTINCT FROM ''cleaned''' INTO pending_count;
     ELSE

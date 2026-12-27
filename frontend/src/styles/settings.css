@@ -1,9 +1,9 @@
 /* HomeCloud UI-03: settings workspace */
 
 .liquid-settings-dialog.homecloud-settings {
-  width: min(100%, 860px);
-  max-width: 860px;
-  height: min(650px, 90dvh);
+  width: min(100%, 1120px);
+  max-width: 1120px;
+  height: min(780px, 90dvh);
 
   display: flex;
   flex-direction: column;
@@ -19,7 +19,8 @@
 .homecloud-settings > .settings-layout {
   display: grid;
   grid-template-columns: 196px minmax(0, 1fr);
-  gap: 24px;
+  gap: 20px;
+  align-items: stretch;
 
   flex: 1;
   min-height: 0;
@@ -207,9 +208,37 @@
   margin-top: 16px;
 }
 
-.liquid-settings-dialog.homecloud-settings.homecloud-settings--users {
-  width: min(100%, 1180px);
-  max-width: 1180px;
+/* Keep the same shell for all sections; the panes own their scrollbars. */
+@media (min-width: 701px) {
+  .liquid-settings-dialog.homecloud-settings > .settings-layout { grid-template-columns: clamp(196px, 30vw, 260px) minmax(0, 1fr); gap: 20px; }
+  .homecloud-settings .settings-navigation { min-height: 0; gap: 3px; }
+  .homecloud-settings .settings-admin-navigation { gap: 3px; margin-top: 12px; padding-top: 10px; }
+  .homecloud-settings .settings-nav-button { min-height: 44px; padding: 8px 12px; }
+  .homecloud-settings .settings-pane {
+    padding: 16px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 20px;
+    background: var(--surface-primary);
+    box-shadow: inset 0 1px 1px rgb(255 255 255 / 4.5%);
+  }
+  .liquid-settings-dialog.homecloud-settings .settings-pane > .account-section {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  .liquid-settings-dialog.homecloud-settings .settings-pane > .account-section + .account-section {
+    margin-top: 24px;
+    padding-top: 24px;
+    border-top: 1px solid var(--divider);
+  }
+}
+
+@media (min-width: 950px) {
+  .homecloud-settings > .settings-layout { grid-template-columns: 260px minmax(0, 1fr); }
+  .homecloud-settings .settings-nav-button > span { white-space: nowrap; overflow-wrap: normal; }
+  .homecloud-settings .settings-pane { padding: 24px; }
 }
 
 .admin-users-heading,

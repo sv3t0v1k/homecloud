@@ -1,7 +1,10 @@
+import { recordFileActivity } from "../activity/activity-store";
+import { FILE_VERSION_PUBLICATION, queueVersionedFilesForDeletion } from "./file-version-store";
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "../uploads/owner-admission-replay";
 import { parseDatabaseSize } from "../common/database-size";
 import {
   Injectable,
+  Inject,
   Optional,
   NotFoundException,
   ForbiddenException,
@@ -18,7 +21,7 @@ import { FolderEntity } from "../entities/folder.entity";
 import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { allocateNamespaceName } from "./namespace-name";
-import { searchQuery } from "./search-input";
+import { SEARCH_TYPE_EXTENSIONS, SearchFilters, searchFilters, searchQuery } from "./search-input";
 import { assertVisibleAncestors } from "./file-visibility";
 import { FileCopyAdmissionService } from "./file-copy-admission.service";
 import {
@@ -39,6 +42,7 @@ export class FilesService {
     private usersService: UsersService,
     @Optional()
     private readonly fileCopyAdmission?: FileCopyAdmissionService,
+    @Optional() @Inject(FILE_VERSION_PUBLICATION) private readonly versionPublication=false,
   ) {}
 
   private validateDisplayName(name: string): string {
@@ -447,6 +451,7 @@ export class FilesService {
           "Cannot update folder via files endpoint",
         );
 
+      const previousParent = file.parentId ?? null;
       let destination = parentId === undefined ? file.parentId : parentId;
       if (restore && destination != null) {
         const [active] = await runner.manager.query(
@@ -475,6 +480,9 @@ export class FilesService {
         file.deletedAt = null;
       }
       await runner.manager.save(file);
+      if (!restore && !file.isDeleted && previousParent !== (file.parentId ?? null)) {
+        await recordFileActivity(runner.manager,userId,file.id,"move");
+      }
       await runner.commitTransaction();
       return file;
     } catch (error) {
@@ -529,6 +537,7 @@ export class FilesService {
         throw new NotFoundException("Folder mirror not found");
       }
 
+      const previousParent = folder.parentId ?? null;
       const destination =
         data.parentId !== undefined ? data.parentId : folder.parentId;
       if (data.parentId != null) await this.assertNoCycle(id, data.parentId);
@@ -549,6 +558,9 @@ export class FilesService {
 
       await queryRunner.manager.save(folder);
       await queryRunner.manager.save(mirror);
+      if (!folder.isDeleted && previousParent !== (folder.parentId ?? null)) {
+        await recordFileActivity(queryRunner.manager,userId,mirror.id,"move");
+      }
       await queryRunner.commitTransaction();
       return mirror;
     } catch (error) {
@@ -771,9 +783,10 @@ export class FilesService {
         throw new NotFoundException("File not found");
       }
 
-      fileToDelete = file;
+      const queued=this.versionPublication ? await queueVersionedFilesForDeletion(queryRunner.manager,userId,[id]) : new Set<number>();
+      fileToDelete=queued.has(id)?null:file;
 
-      await this.usersService.decrementStorageUsed(
+      if (!queued.has(id)) await this.usersService.decrementStorageUsed(
         userId,
         file.size,
         queryRunner.manager,
@@ -783,7 +796,7 @@ export class FilesService {
       await queryRunner.commitTransaction();
 
       // Physical deletion AFTER successful commit — safe from rollback
-      if (fileToDelete.storagePath) {
+      if (fileToDelete?.storagePath) {
         try {
           await this.storageService.deleteFile(
             this.storageService.resolveFilePath(fileToDelete, true),
@@ -879,9 +892,10 @@ export class FilesService {
         throw new NotFoundException("Folder mirror not found");
       }
 
-      physicalFilesToDelete = descendantFiles;
+      const queued=this.versionPublication ? await queueVersionedFilesForDeletion(queryRunner.manager,userId,descendantFiles.map(f=>f.id)) : new Set<number>();
+      physicalFilesToDelete = descendantFiles.filter(f=>!queued.has(f.id));
       const allFileRecords = [...descendantFiles, ...folderMirrorFiles];
-      const totalSize = this.sumFileSizes(descendantFiles);
+      const totalSize = this.sumFileSizes(physicalFilesToDelete);
 
       // Atomic quota decrement (inside transaction)
       await this.usersService.decrementStorageUsed(
@@ -1010,8 +1024,10 @@ export class FilesService {
       for (const file of [...directlyTrashedFiles, ...folderFiles]) {
         ordinaryFiles.set(file.id, file);
       }
-      physicalFilesToDelete = [...ordinaryFiles.values()];
-      const allFileRecords = [...physicalFilesToDelete, ...folderMirrors];
+      const allOrdinaryFiles=[...ordinaryFiles.values()];
+      const queued=this.versionPublication ? await queueVersionedFilesForDeletion(queryRunner.manager,userId,allOrdinaryFiles.map(f=>f.id)) : new Set<number>();
+      physicalFilesToDelete = allOrdinaryFiles.filter(f=>!queued.has(f.id));
+      const allFileRecords = [...allOrdinaryFiles, ...folderMirrors];
       const totalSize = this.sumFileSizes(physicalFilesToDelete);
 
       // Atomic quota decrement (inside transaction)
@@ -1360,16 +1376,19 @@ export class FilesService {
     );
   }
 
-  async search(userId: number, query: string, limit = 20, offset = 0) {
-    return this.searchPage(userId, searchQuery(query), limit, offset);
+  async search(userId: number, query: string | null, limit = 20, offset = 0, rawFilters?: SearchFilters) {
+    const filters = searchFilters({ ...rawFilters });
+    const normalized = query === null && Object.keys(filters).length ? null : searchQuery(query);
+    return this.searchPage(userId, normalized, limit, offset, undefined, filters);
   }
 
   private async searchPage(
     userId: number,
-    query: string,
+    query: string | null,
     limit: number,
     offset: number,
     scope?: { parentId: number | null },
+    filters: SearchFilters = {},
   ) {
     if (
       !Number.isSafeInteger(limit) ||
@@ -1381,7 +1400,27 @@ export class FilesService {
     ) {
       throw new BadRequestException("Invalid search pagination");
     }
-    const pattern = `%${query.replace(/[!%_]/g, (char) => `!${char}`)}%`;
+    const pattern = query === null ? null : `%${query.replace(/[!%_]/g, (char) => `!${char}`)}%`;
+    const params: unknown[] = [userId, pattern, limit + 1, offset, scope !== undefined, scope?.parentId ?? null];
+    const bind = (value: unknown) => `$${params.push(value)}`;
+    const filePredicates: string[] = [];
+    const folderPredicates: string[] = [];
+    if (Object.keys(filters).length && filters.type !== "folder") folderPredicates.push("FALSE");
+    if (filters.type === "folder") filePredicates.push("FALSE");
+    const extension = "lower(substring(file.name from '^.+[.]([^.]+)$') COLLATE \"C\")";
+    if (filters.type && filters.type !== "folder") {
+      filePredicates.push(`${extension} = ANY(${bind(SEARCH_TYPE_EXTENSIONS[filters.type].split(" "))}::text[])`);
+    }
+    if (filters.ext !== undefined) filePredicates.push(`${extension} = ${bind(filters.ext)}::text`);
+    if (filters.minBytes !== undefined) filePredicates.push(`file.size >= ${bind(filters.minBytes)}::bigint`);
+    if (filters.maxBytes !== undefined) filePredicates.push(`file.size <= ${bind(filters.maxBytes)}::bigint`);
+    for (const [value, op] of [[filters.modifiedFrom, ">="], [filters.modifiedBefore, "<"]] as const) {
+      if (value === undefined) continue;
+      const bound = `(${bind(value)}::timestamptz AT TIME ZONE 'UTC')`;
+      if (filters.type === "folder") folderPredicates.push(`folder."updatedAt" ${op} ${bound}`);
+      else filePredicates.push(`file."updatedAt" ${op} ${bound}`);
+    }
+    const clauses = (predicates: string[]) => predicates.length ? " AND " + predicates.join(" AND ") : "";
     type SearchRow = {
       kind: "file" | "folder";
       id: number;
@@ -1400,8 +1439,10 @@ export class FilesService {
       rows = await this.fileRepository.manager.transaction(async (manager) => {
         await manager.query("SET LOCAL statement_timeout = '2000ms'");
         return manager.query(
+          // Match assertVisibleAncestors: root-reachable, active own mirror
+          // at the actual parent, with at most 256 folders including root.
           `WITH RECURSIVE visible_folders AS (
-         SELECT root.id FROM folders root
+         SELECT root.id, 1 AS depth FROM folders root
          WHERE root."userId" = $1 AND NOT root."isDeleted"
            AND root."parentId" IS NULL
            AND EXISTS (
@@ -1409,16 +1450,19 @@ export class FilesService {
              WHERE mirror."folderId" = root.id
                AND mirror."userId" = $1
                AND mirror."isFolder" AND NOT mirror."isDeleted"
+               AND mirror."parentId" IS NOT DISTINCT FROM root."parentId"
            )
          UNION ALL
-         SELECT child.id FROM folders child
+         SELECT child.id, parent.depth + 1 FROM folders child
          JOIN visible_folders parent ON child."parentId" = parent.id
          WHERE child."userId" = $1 AND NOT child."isDeleted"
+           AND parent.depth < 256
            AND EXISTS (
              SELECT 1 FROM files mirror
              WHERE mirror."folderId" = child.id
                AND mirror."userId" = $1
                AND mirror."isFolder" AND NOT mirror."isDeleted"
+               AND mirror."parentId" IS NOT DISTINCT FROM child."parentId"
            )
        ), matches AS (
          SELECT 'folder' AS kind, folder.id, folder.name,
@@ -1430,12 +1474,13 @@ export class FilesService {
          FROM folders folder
          JOIN visible_folders visible ON visible.id = folder.id
          JOIN LATERAL (
-           SELECT id FROM files
-           WHERE "folderId" = folder.id AND "userId" = $1
-             AND "isFolder" AND NOT "isDeleted"
-           ORDER BY id LIMIT 1
+           SELECT valid_mirror.id FROM files valid_mirror
+           WHERE valid_mirror."folderId" = folder.id AND valid_mirror."userId" = $1
+             AND valid_mirror."isFolder" AND NOT valid_mirror."isDeleted"
+             AND valid_mirror."parentId" IS NOT DISTINCT FROM folder."parentId"
+           ORDER BY valid_mirror.id LIMIT 1
          ) mirror ON true
-         WHERE folder.name ILIKE $2 ESCAPE '!'
+         WHERE ($2::text IS NULL OR folder.name ILIKE $2 ESCAPE '!')${clauses(folderPredicates)}
          UNION ALL
          SELECT 'file' AS kind, file.id, file.name,
                 file."parentId", file.size, file."mimeType",
@@ -1444,20 +1489,13 @@ export class FilesService {
          FROM files file
          WHERE file."userId" = $1 AND NOT file."isDeleted" AND NOT file."isFolder"
            AND (file."parentId" IS NULL OR file."parentId" IN (SELECT id FROM visible_folders))
-           AND file.name ILIKE $2 ESCAPE '!'
+           AND ($2::text IS NULL OR file.name ILIKE $2 ESCAPE '!')${clauses(filePredicates)}
        )
        SELECT * FROM matches
        WHERE ($5::boolean = false OR (kind = 'file' AND "parentId" IS NOT DISTINCT FROM $6::integer))
        ORDER BY CASE kind WHEN 'folder' THEN 0 ELSE 1 END, name, id
        LIMIT $3 OFFSET $4`,
-          [
-            userId,
-            pattern,
-            limit + 1,
-            offset,
-            scope !== undefined,
-            scope?.parentId ?? null,
-          ],
+          params,
         );
       });
     } catch (error) {

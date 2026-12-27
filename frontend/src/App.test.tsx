@@ -6,7 +6,7 @@ import {
   type AxiosResponse,
   type InternalAxiosRequestConfig,
 } from 'axios'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 
 import App from './App'
@@ -16,6 +16,55 @@ import { publishSessionExpired } from './auth/sessionEvents'
 import { tokenStorage } from './auth/tokenStorage'
 
 describe('authentication UX', () => {
+  it.each([['Избранное', 'Избранное', 'Сохраните нужное под рукой'], ['Недавние и история', 'Активность', 'Недавних просмотров пока нет']])('opens %s as a modal and preserves the workspace', async (launcher, title, empty) => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    apiClient.defaults.adapter = async config => config.url?.startsWith('/activity/') ? response(config, { success: true, data: { items: [], hasMore: false } }) : config.url === '/favorites' || config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    renderApp('/files')
+    const user = userEvent.setup()
+    const opener = await screen.findByRole('button', { name: launcher })
+    const workspace = document.querySelector('.workspace > .files-page') ?? document.querySelector('.workspace')
+    await user.click(opener)
+    const dialog = screen.getByRole('dialog', { name: title })
+    expect(await screen.findByText(empty)).toBeInTheDocument()
+    expect(workspace?.isConnected).toBe(true)
+    expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(true)
+    expect(dialog).toContainElement(document.activeElement as HTMLElement)
+    await user.keyboard('{Escape}')
+    expect(dialog).not.toBeInTheDocument()
+    expect(opener).toHaveFocus()
+    expect(workspace?.isConnected).toBe(true)
+    expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(false)
+  })
+
+  it('keeps the activity modal open while its object menu and preview are dismissed', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    const item = { id: '1', fileId: 7, name: 'Report.txt', size: '15', mimeType: 'text/plain', updatedAt: '2026-12-27T00:00:00Z', occurredAt: '2026-12-27T00:00:00Z' }
+    apiClient.defaults.adapter = async config => config.url?.startsWith('/activity/') ? response(config, { success: true, data: { items: [item], hasMore: false } }) : config.url === '/favorites' || config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    renderApp('/files')
+    const user = userEvent.setup()
+    const opener = await screen.findByRole('button', { name: 'Недавние и история' })
+    await user.click(opener)
+    const dialog = screen.getByRole('dialog', { name: 'Активность' })
+    const menuButton = await screen.findByRole('button', { name: 'Действия: Report.txt' })
+    await user.click(menuButton)
+    expect(screen.getByRole('menuitem', { name: 'Просмотр' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(dialog).toBeInTheDocument()
+    expect(menuButton).toHaveFocus()
+    await user.click(screen.getByRole('button', { name: 'Просмотреть Report.txt' }))
+    const preview = await screen.findByRole('dialog', { name: 'Просмотр: Report.txt' })
+    expect(preview).toContainElement(document.activeElement as HTMLElement)
+    expect(dialog).not.toHaveAttribute('aria-modal')
+    await user.keyboard('{Escape}')
+    expect(dialog).toBeInTheDocument()
+    expect(dialog).toHaveAttribute('aria-modal', 'true')
+    expect(dialog).toContainElement(document.activeElement as HTMLElement)
+    await user.keyboard('{Escape}')
+    expect(opener).toHaveFocus()
+  })
+
   it('opens trash as a modal without a sidebar and restores focus on Escape', async () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
@@ -37,6 +86,75 @@ describe('authentication UX', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(opener).toHaveFocus()
     expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(false)
+  })
+
+  it('waits for a verified empty trash, holds it for two seconds, then restores focus', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    let emptied = false
+    let finishReload: (() => void) | undefined
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/empty-trash') {
+        emptied = true
+        return response(config, { success: true, data: {} })
+      }
+      if (config.url === '/files/trash') {
+        if (emptied) await new Promise<void>(resolve => { finishReload = resolve })
+        return response(config, { success: true, data: {
+          files: emptied ? [] : [{ id: 4, name: 'old.txt', deletedAt: null }], folders: [],
+        } })
+      }
+      return isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    }
+    renderApp('/files')
+    const user = userEvent.setup()
+    const opener = await screen.findByRole('button', { name: 'Открыть корзину' })
+    await user.click(opener)
+    await user.click(await screen.findByRole('button', { name: 'Очистить корзину' }))
+    vi.useFakeTimers()
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Удалить всё навсегда' })) })
+      expect(finishReload).toBeTypeOf('function')
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+      expect(screen.getByRole('dialog', { name: 'Корзина' })).toBeInTheDocument()
+      expect(screen.queryByText('Корзина пуста')).not.toBeInTheDocument()
+      await act(async () => { finishReload!() })
+      expect(screen.getByText('Корзина пуста')).toBeInTheDocument()
+      await act(async () => { await vi.advanceTimersByTimeAsync(1999) })
+      expect(screen.getByRole('dialog', { name: 'Корзина' })).toBeInTheDocument()
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      expect(screen.queryByRole('dialog', { name: 'Корзина' })).not.toBeInTheDocument()
+      expect(opener).toHaveFocus()
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each(['failed', 'still-nonempty', 'refetch-failed'] as const)('does not close the trash on a %s deletion outcome', async (outcome) => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    let emptied = false
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/empty-trash') {
+        if (outcome === 'failed') throw responseError(config, 500, 'failed')
+        emptied = true
+        return response(config, { success: true, data: {} })
+      }
+      if (config.url === '/files/trash') {
+        if (emptied && outcome === 'refetch-failed') throw responseError(config, 500, 'failed')
+        return response(config, { success: true, data: { files: [{ id: emptied ? 5 : 4, name: emptied ? 'new.txt' : 'old.txt', deletedAt: null }], folders: [] } })
+      }
+      return isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    }
+    renderApp('/files')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Открыть корзину' }))
+    await user.click(await screen.findByRole('button', { name: 'Очистить корзину' }))
+    vi.useFakeTimers()
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Удалить всё навсегда' })) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+      expect(screen.getByRole('dialog', { name: 'Корзина' })).toBeInTheDocument()
+      expect(screen.getByText(outcome === 'still-nonempty' ? 'new.txt' : 'old.txt')).toBeInTheDocument()
+    } finally { vi.useRealTimers() }
   })
 
   it('keeps trash open when a nested destructive confirmation is cancelled', async () => {

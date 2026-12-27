@@ -1,3 +1,4 @@
+import { ActivitySummarySection } from '../activity/ActivitySummarySection'
 import { ActiveSessionsSection } from './ActiveSessionsSection'
 import { UploadMaintenanceSection } from './UploadMaintenanceSection'
 import { SiteMaintenanceSection } from './SiteMaintenanceSection'
@@ -15,11 +16,12 @@ import { changePassword, getStorageInfo, updateProfile, type StorageInfo } from 
 import { UpdatesSection } from './UpdatesSection'
 import { UsersSection } from './UsersSection'
 import { StorageDiagnosticsSection } from './StorageDiagnosticsSection'
+import { StorageAnalyzerSection, AdminStorageDistribution } from './StorageAnalyzerSection'
 import { ShareAppearanceSection } from './ShareAppearanceSection'
 
 import { AdminLibraries } from '../external-libraries/ExternalLibrariesPage'
 
-type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance' | 'libraries' | 'maintenance' | 'storage-diagnostics'
+type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance' | 'libraries' | 'maintenance' | 'storage-diagnostics' | 'activity-summary'
 
 const personalSections = [
   { id: 'profile', label: 'Профиль', icon: 'user' },
@@ -30,10 +32,11 @@ const personalSections = [
 export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void; onLibrariesChanged?(): void }) {
   const session = useSession()
   const [section, setSection] = useState<SettingsSection>('profile')
+  const [serverStorageTab, setServerStorageTab] = useState<'diagnostics' | 'distribution'>('diagnostics')
   const [canUpdate, setCanUpdate] = useState(false)
   const isAdmin = session.user?.role === 'ADMIN'
   const activeSection =
-    (section === 'updates' && !canUpdate) || ((section === 'users' || section === 'share-appearance' || section === 'libraries' || section === 'maintenance' || section === 'storage-diagnostics') && !isAdmin) ? 'profile' : section
+    (section === 'updates' && !canUpdate) || ((section === 'users' || section === 'share-appearance' || section === 'libraries' || section === 'maintenance' || section === 'storage-diagnostics' || section === 'activity-summary') && !isAdmin) ? 'profile' : section
   const lock = useRef(false)
   const close = () => { if (!lock.current) onClose() }
   const dialogRef = useDialogFocus(close)
@@ -149,6 +152,8 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
                 aria-pressed={activeSection === 'maintenance'} className="settings-nav-button" disabled={busy}
                 onClick={event => { event.currentTarget.focus(); selectSection('maintenance') }} type="button"
               ><Icon name="upload" /><span>Обслуживание</span></button> : null}
+              {isAdmin ? <button aria-pressed={activeSection === 'activity-summary'} className="settings-nav-button" disabled={busy}
+                onClick={event => { event.currentTarget.focus(); selectSection('activity-summary') }} type="button"><Icon name="clock" /><span>Активность сервера</span></button> : null}
               {isAdmin ? <button aria-pressed={activeSection === 'storage-diagnostics'} className="settings-nav-button" disabled={busy}
                 onClick={event => { event.currentTarget.focus(); selectSection('storage-diagnostics') }} type="button"><Icon name="folder" /><span>Хранилище сервера</span></button> : null}
               {isAdmin ? <button
@@ -203,14 +208,15 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
         </section>
         ) : null}
         {activeSection === 'storage' ? (
-        <section aria-label="Хранилище" className="account-section"><h3>Хранилище</h3>{storage ? <><p>Свободно {formatBytes(storage.storageAvailable ?? remainingBytes(storage.storageQuota, storage.storageUsed, storage.storageReserved))}. Использовано {formatBytes(storage.storageUsed)} из {formatBytes(storage.storageQuota)}. Файлов: {storage.fileCount}. Папок: {storage.folderCount}.</p>{showReserved ? <p>Ещё {formatBytes(storage.storageReserved)} зарезервировано активными загрузками и копированиями.</p> : null}{percent !== null ? <progress aria-label="Использование хранилища" className="upload-progress-bar" max={100} value={percent} /> : null}</> : !storageError ? <p role="status">Получаем информацию о хранилище…</p> : null}{storageError ? <><p role="alert">{storageError}</p><button className="button button--ghost" onClick={() => setRefresh((value) => value + 1)} type="button">Повторить загрузку квоты</button></> : null}</section>
+        <section aria-label="Хранилище" className="account-section"><h3>Хранилище</h3>{storage ? <><p>Свободно {formatBytes(storage.storageAvailable ?? remainingBytes(storage.storageQuota, storage.storageUsed, storage.storageReserved))}. Использовано {formatBytes(storage.storageUsed)} из {formatBytes(storage.storageQuota)}. Файлов: {storage.fileCount}. Папок: {storage.folderCount}.</p>{showReserved ? <p>Ещё {formatBytes(storage.storageReserved)} зарезервировано активными загрузками и копированиями.</p> : null}{percent !== null ? <progress aria-label="Использование хранилища" className="upload-progress-bar" max={100} value={percent} /> : null}</> : !storageError ? <p role="status">Получаем информацию о хранилище…</p> : null}{storageError ? <><p role="alert">{storageError}</p><button className="button button--ghost" onClick={() => setRefresh((value) => value + 1)} type="button">Повторить загрузку квоты</button></> : null}<StorageAnalyzerSection key={session.user?.id} /></section>
         ) : null}
         <UpdatesSection
           visible={activeSection === 'updates'}
           onAccessChange={setCanUpdate}
           showAccessError={isAdmin}
         />
-        {activeSection === 'storage-diagnostics' && isAdmin ? <StorageDiagnosticsSection key={session.user?.id} /> : null}
+        {activeSection === 'activity-summary' && isAdmin ? <ActivitySummarySection key={session.user?.id} /> : null}
+        {activeSection === 'storage-diagnostics' && isAdmin ? <><div className="storage-analyzer-tabs storage-analyzer-tabs--server" role="group" aria-label="Хранилище сервера"><button type="button" aria-pressed={serverStorageTab === 'diagnostics'} onClick={() => setServerStorageTab('diagnostics')}>Диагностика</button><button type="button" aria-pressed={serverStorageTab === 'distribution'} onClick={() => setServerStorageTab('distribution')}>Распределение</button></div>{serverStorageTab === 'diagnostics' ? <StorageDiagnosticsSection key={session.user?.id} /> : <AdminStorageDistribution key={session.user?.id} />}</> : null}
         {activeSection === 'users' && isAdmin ? <UsersSection
           onMutationBusyChange={setMutationBusy}
           currentUserId={session.user?.id}

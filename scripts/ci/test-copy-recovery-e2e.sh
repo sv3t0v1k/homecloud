@@ -746,6 +746,21 @@ guard_refuses \
   "UPDATE migrations SET name='InvalidCopyMigration' WHERE timestamp=1792831300000;" \
   "Invalid file copy migration identity"
 
+echo "=== RESUMABLE EXTERNAL REPLACEMENT CAPTURE GUARD ==="
+capture_fixture=$(cat <<'CAPTURE_SQL'
+UPDATE file_copy_operations SET state='released' WHERE state='reserved';
+INSERT INTO external_libraries(id,name,source_identity) VALUES('7b5cf001-bc96-4dfa-886c-5480a0781420','Synthetic capture fixture','native-fixture');
+INSERT INTO external_library_replacement_captures(operation_id,library_id,owner_id,source_identity,client_input,request,authority_fingerprint)
+VALUES('7b5cf001-bc96-4dfa-886c-5480a0781421','7b5cf001-bc96-4dfa-886c-5480a0781420',1,'native-fixture','{}','{}',repeat('a',64));
+CAPTURE_SQL
+)
+guard_refuses "$capture_fixture" "Unsupported pending external replacement captures"
+guard_allows "$capture_fixture UPDATE external_library_replacement_captures SET phase='cancelled' WHERE operation_id='7b5cf001-bc96-4dfa-886c-5480a0781421';"
+guard_refuses "$capture_fixture UPDATE external_library_replacement_captures SET phase='finished' WHERE operation_id='7b5cf001-bc96-4dfa-886c-5480a0781421'; SET homecloud.management_restore='on';" "External replacement capture requires separately qualified native journal restore"
+guard_refuses "DROP TABLE external_library_replacement_captures;" "Missing external replacement capture journal"
+guard_refuses "UPDATE migrations SET name='InvalidReplacementCapture' WHERE timestamp=1792834200000;" "Invalid external replacement capture migration identity"
+echo "PASS: resumable external capture guard"
+
 echo "=== PUBLIC SSD CANCELLATION GUARD ==="
 
 # Model inconsistent archives without disabling any triggers on the real
@@ -930,7 +945,7 @@ validator_sql -c "
 test "$(validator_sql -c \
   "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
 
-echo "=== VALIDATOR CASE 2: CURRENT 29-TABLE SCHEMA ==="
+echo "=== VALIDATOR CASE 2: CURRENT 35-TABLE SCHEMA ==="
 
 validate_restored_database current
 
@@ -1011,13 +1026,39 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 52
+    "SELECT count(*) FROM migrations;")" = 61
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_admission WHERE id=true;")" = 1
+
+  validator_sql -c 'ALTER TABLE external_libraries ALTER COLUMN enabled SET DEFAULT false' >/dev/null
+  validator_refuses current "External library catalog differs from confirmed schema"
+  validator_sql -c 'ALTER TABLE external_libraries ALTER COLUMN enabled SET DEFAULT true' >/dev/null
+  validate_restored_database current
+
+  # A previous signed TEST backup had the exact preceding schema. It passes
+  # historical preflight but must still migrate before current-schema use.
+  validator_sql -c "DROP TABLE external_library_replacement_captures; DELETE FROM migrations WHERE timestamp=1792834200000 AND name='ExternalLibraryReplacementCapture1792834200000'" >/dev/null
+  test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 60
+  validate_restored_database historical
+  validator_refuses current "Migration compatibility failed: expected current 38-table schema"
+  validator_sql -c "ALTER TABLE external_libraries DROP CONSTRAINT external_libraries_management_pending_fk;
+    DROP TABLE external_library_management_operations,external_library_management_refusals;
+    ALTER TABLE external_libraries DROP COLUMN management_pending,DROP COLUMN management_enabled;
+    ALTER TABLE external_library_acl DROP COLUMN manage_users;
+    DELETE FROM migrations WHERE (timestamp=1792834000000 AND name='ExternalLibraryManagement1792834000000') OR (timestamp=1792834100000 AND name='ExternalLibraryReplacement1792834100000')" >/dev/null
+  test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 58
+  validate_restored_database historical
+  validator_refuses current "Migration compatibility failed: expected current 38-table schema"
+  validator_sql -c "ALTER TABLE external_libraries DROP COLUMN enabled;
+    DELETE FROM migrations WHERE timestamp=1792833900000 AND name='ExternalLibraryEnabled1792833900000'" >/dev/null
+  test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 57
+  validate_restored_database historical
+  validator_refuses current "Migration compatibility failed: expected current 38-table schema"
+  echo "EXTERNAL_LIBRARY_ENABLED_HISTORICAL_57_ACCEPTED_CURRENT_REJECTED"
 )
 
 echo "PASS: real pg_dump / psql replay preserves qualified schema"
@@ -1059,14 +1100,14 @@ validator_sql -c '
 echo "=== VALIDATOR PREVIEW: MISSING IDENTITY COLUMN ==="
 
 validator_sql -c '
-  ALTER TABLE files DROP COLUMN "contentSha256";
+  ALTER TABLE files RENAME COLUMN "contentSha256" TO "fixtureMissingContentSha256";
 ' >/dev/null
 
 validator_refuses current \
   "Current schema preview identity columns are missing"
 
 validator_sql -c '
-  ALTER TABLE files ADD COLUMN "contentSha256" varchar(64);
+  ALTER TABLE files RENAME COLUMN "fixtureMissingContentSha256" TO "contentSha256";
 ' >/dev/null
 
 echo "=== VALIDATOR PREVIEW: DISABLED SECURITY TRIGGER ==="
@@ -1329,7 +1370,14 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "CreateNfsAppendOperations1792833400000");
+        assert.equal(row.name, "ExternalLibraryReplacementCapture1792834200000");
+        for (const migration of ["ExternalLibraryReplacementCapture1792834200000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryManagement1792834000000", "ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
+          const [current] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+          assert.equal(current.name, migration);
+          await db.undoLastMigration({ transaction: "all" });
+        }
+        const [nfs] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(nfs.name, "CreateNfsAppendOperations1792833400000");
         await db.undoLastMigration({ transaction: "all" });
         const [favorites] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(favorites.name, "CreateUserFavorites1792833300000");
@@ -1467,7 +1515,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 52
+    'SELECT count(*) FROM public.migrations')" = 61
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1489,7 +1537,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_52_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_61_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1506,7 +1554,7 @@ echo "=== VALIDATOR CASE 7: HISTORICAL IS NOT CURRENT ==="
 
 validator_refuses \
   current \
-  "Migration compatibility failed: expected current 30-table schema"
+  "Migration compatibility failed: expected current 38-table schema"
 
 echo "=== VERIFY ORIGINAL E2E DATABASE UNCHANGED ==="
 
@@ -1517,7 +1565,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 52
+  "SELECT count(*) FROM migrations")" = 61
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

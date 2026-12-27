@@ -146,6 +146,10 @@ postgres("Public SSD cancellation guards", () => {
   }
 
   async function moveToOwnerAdmissionRollbackBoundary() {
+    for (const migration of ["ExternalLibraryReplacementCapture1792834200000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryManagement1792834000000", "ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
+      expect(await newestMigration()).toBe(migration);
+      await db.undoLastMigration();
+    }
     expect(await newestMigration()).toBe("CreateNfsAppendOperations1792833400000");
     await db.undoLastMigration();
     expect(await newestMigration()).toBe("CreateUserFavorites1792833300000");
@@ -197,7 +201,7 @@ postgres("Public SSD cancellation guards", () => {
     await db.undoLastMigration();
     expect(await newestMigration()).toBe("ExternalLibraryDeliveries1792832800000");
     const applied = await db.runMigrations();
-    expect(applied.map(migration => migration.name)).toEqual(["OwnerAdmissionReceipts1792832900000", "UploadAdmissionSettings1792833000000", "NativeDownloadContinuation1792833100000", "ActiveSessionManagement1792833200000", "CreateUserFavorites1792833300000", "CreateNfsAppendOperations1792833400000"]);
+    expect(applied.map(migration => migration.name)).toEqual(["OwnerAdmissionReceipts1792832900000", "UploadAdmissionSettings1792833000000", "NativeDownloadContinuation1792833100000", "ActiveSessionManagement1792833200000", "CreateUserFavorites1792833300000", "CreateNfsAppendOperations1792833400000", "SearchMetadataIndexes1792833500000", "CreateFileActivity1792833600000", "CreateFileVersions1792833700000", "EnableSsdVersionPublication1792833710000", "StorageAnalyzerIndexes1792833800000", "ExternalLibraryEnabled1792833900000", "ExternalLibraryManagement1792834000000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryReplacementCapture1792834200000"]);
     await expect(replay()).resolves.toBeUndefined();
     await record();
     await expect(replay()).resolves.toBe(1);
@@ -306,7 +310,7 @@ postgres("Public SSD cancellation guards", () => {
   it("rejects cancellation for private sessions", async () => {
     await reserve("published", true);
     await revoke();
-    await expect(begin()).rejects.toThrow("uncommitted public session");
+    await expect(begin()).rejects.toThrow("SSD cancellation requires an uncommitted public or exact owner version session");
   });
 
   it("preserves commit, cleanup and normal File updates but never cancels a committed operation", async () => {
@@ -342,10 +346,24 @@ postgres("Public SSD cancellation guards", () => {
     await db.undoLastMigration();
     await expect(db.query(`UPDATE ssd_finalization_operations SET state='cancelling'`))
       .rejects.toThrow("Invalid finalization transition");
+    await expect(db.runMigrations()).rejects.toThrow("Unfinished SSD publication prevents version guard migration");
+    // The historical public cancellation guard is restored first; resolve the
+    // exact pending session legitimately before reapplying version publication.
+    const allMigrations = [...db.migrations];
+    const historicalMigrations = allMigrations.filter(m => !["SearchMetadataIndexes1792833500000", "CreateFileActivity1792833600000", "CreateFileVersions1792833700000", "EnableSsdVersionPublication1792833710000", "StorageAnalyzerIndexes1792833800000", "ExternalLibraryEnabled1792833900000", "ExternalLibraryManagement1792834000000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryReplacementCapture1792834200000"].includes(m.name ?? m.constructor.name));
+    db.migrations.splice(0, db.migrations.length, ...historicalMigrations);
+    try {
+      await db.runMigrations();
+      expect(await newestMigration()).toBe("CreateNfsAppendOperations1792833400000");
+      await revoke();
+      await begin();
+      await terminal();
+      expect(await db.query("SELECT state FROM ssd_finalization_operations")).toEqual([{ state: "cancelled" }]);
+    } finally {
+      db.migrations.splice(0, db.migrations.length, ...allMigrations);
+    }
     await db.runMigrations();
-    await revoke();
-    await begin();
-    await terminal();
+    expect(await newestMigration()).toBe("ExternalLibraryReplacementCapture1792834200000");
     expect(await db.query("SELECT state FROM ssd_finalization_operations")).toEqual([{ state: "cancelled" }]);
   });
 });

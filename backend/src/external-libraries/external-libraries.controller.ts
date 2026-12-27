@@ -30,7 +30,11 @@ import { once } from "node:events";
 import { NFS_READ_LIMIT } from "./nfs/nfs-worker-core";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { JwtGuard } from "../auth/guards/jwt.guard";
-import { captureLibraryOffice, officePreviews, recheckLibraryOffice } from "../previews/office-preview";
+import {
+  captureLibraryOffice,
+  officePreviews,
+  recheckLibraryOffice,
+} from "../previews/office-preview";
 import {
   ExternalLibraryGuestService,
   externalGuestToken,
@@ -87,6 +91,240 @@ export class ExternalLibrariesController {
     return this.libraries.enroll(req.user, input);
   }
 
+  @Put("admin/:id/enabled")
+  setEnabled(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.setEnabled(req.user, id, input);
+  }
+
+  @Put("admin/:id/management")
+  @Header("Cache-Control", "private, no-store")
+  configureManagement(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.configureManagement(req.user, id, input);
+  }
+  @Put("admin/:id/folders/:folder/management")
+  @Header("Cache-Control", "private, no-store")
+  managementPolicy(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.setManagementPolicy(req.user, id, folder, input);
+  }
+  @Post("admin/:id/management/recover")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  managementRecover(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.adminRecoverManagement(req.user, id, input);
+  }
+  @Post(":id/manage")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  manage(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.manage(req.user, id, input);
+  }
+  @Post(":id/manage/captures")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  beginReplacementCapture(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.beginReplacementCapture(req.user, id, input);
+  }
+  @Get(":id/manage/captures/:operationId")
+  @Header("Cache-Control", "private, no-store")
+  replacementCaptureStatus(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("operationId") operationId: string,
+  ) {
+    return this.libraries.replacementCaptureAction(
+      req.user,
+      id,
+      operationId,
+      "status",
+    );
+  }
+  @Post(":id/manage/captures/:operationId/chunk")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  replacementCaptureChunk(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("operationId") operationId: string,
+  ) {
+    if (Object.keys(req.query ?? {}).length !== 0)
+      throw new BadRequestException();
+    const occurrences = (name: string) =>
+      req.rawHeaders.filter((v, i) => i % 2 === 0 && v.toLowerCase() === name)
+        .length;
+    if (
+      [
+        "content-type",
+        "content-length",
+        "x-replacement-offset",
+        "x-replacement-sha256",
+      ].some((n) => occurrences(n) !== 1) ||
+      [
+        "content-encoding",
+        "transfer-encoding",
+        "x-replacement-operation",
+        "x-replacement-generation",
+        "x-replacement-source",
+        "x-upload-request",
+        "x-upload-name",
+        "x-homecloud-nfs-append-action",
+        "x-homecloud-nfs-append-operation",
+        "x-homecloud-nfs-append-revision",
+      ].some((n) => occurrences(n) > 0) ||
+      req.get("content-type") !== "application/octet-stream"
+    )
+      throw new BadRequestException("Invalid capture chunk");
+    const length = req.get("content-length") ?? "",
+      offset = req.get("x-replacement-offset") ?? "",
+      sha256 = req.get("x-replacement-sha256") ?? "";
+    if (
+      !/^[1-9][0-9]{0,7}$/.test(length) ||
+      Number(length) > 8 * 1024 ** 2 ||
+      !/^(?:0|[1-9][0-9]{0,15})$/.test(offset) ||
+      !Number.isSafeInteger(Number(offset)) ||
+      !/^[a-f0-9]{64}$/.test(sha256)
+    )
+      throw new BadRequestException("Invalid capture chunk");
+    return this.libraries.replacementCaptureAction(
+      req.user,
+      id,
+      operationId,
+      "chunk",
+      { offset: Number(offset), bytes: Number(length), sha256, body: req },
+    );
+  }
+  @Post(":id/manage/captures/:operationId/:action")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  replacementCaptureAction(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("operationId") operationId: string,
+    @Param("action") action: string,
+  ) {
+    if (Object.keys(req.query ?? {}).length !== 0)
+      throw new BadRequestException();
+    if (action === "finish")
+      return this.libraries.finishReplacementCapture(req.user, id, operationId);
+    if (action === "cancel" || action === "resume" || action === "verify")
+      return this.libraries.replacementCaptureAction(
+        req.user,
+        id,
+        operationId,
+        action,
+      );
+    throw new NotFoundException();
+  }
+
+  @Post(":id/manage/replace")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  replaceManaged(@Req() req: AccountRequest, @Param("id") id: string) {
+    const occurrences = (name: string) =>
+      req.rawHeaders.filter(
+        (value, index) => index % 2 === 0 && value.toLowerCase() === name,
+      ).length;
+    const exactHeaders = [
+      "content-type",
+      "content-length",
+      "x-replacement-operation",
+      "x-replacement-generation",
+      "x-replacement-source",
+      "x-replacement-sha256",
+    ];
+    const forbidden = [
+      "transfer-encoding",
+      "content-encoding",
+      "x-upload-request",
+      "x-upload-name",
+      "x-homecloud-nfs-append-action",
+      "x-homecloud-nfs-append-operation",
+      "x-homecloud-nfs-append-revision",
+    ];
+    if (
+      exactHeaders.some((name) => occurrences(name) !== 1) ||
+      forbidden.some(
+        (name) => occurrences(name) > 0 || req.get(name) !== undefined,
+      ) ||
+      Object.keys(req.query ?? {}).length !== 0
+    )
+      throw new BadRequestException("Invalid replacement stream");
+    const length = req.get("content-length") ?? "";
+    if (
+      req.get("content-type") !== "application/octet-stream" ||
+      req.headers["transfer-encoding"] !== undefined ||
+      !/^(?:0|[1-9][0-9]{0,9})$/.test(length) ||
+      Number(length) > 1024 ** 3
+    )
+      throw new BadRequestException("Invalid replacement stream");
+    return this.libraries.replaceManaged(
+      req.user,
+      id,
+      {
+        operation: "replace",
+        operationId: req.get("x-replacement-operation"),
+        expectedGeneration: req.get("x-replacement-generation"),
+        sourceId: req.get("x-replacement-source"),
+        contentBytes: Number(length),
+        contentSha256: req.get("x-replacement-sha256"),
+      },
+      req,
+    );
+  }
+  @Get(":id/manage/:operationId")
+  @Header("Cache-Control", "private, no-store")
+  managementStatus(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("operationId") operationId: string,
+  ) {
+    return this.libraries.managementStatus(req.user, id, operationId);
+  }
+  @Get(":id/trash")
+  @Header("Cache-Control", "private, no-store")
+  managementTrash(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Query("offset") raw: unknown,
+  ) {
+    if (
+      raw !== undefined &&
+      (typeof raw !== "string" ||
+        !/^(0|[1-9][0-9]{0,9})$/.test(raw) ||
+        Number(raw) > 2147483500)
+    )
+      throw new BadRequestException("Invalid offset");
+    return this.libraries.managementTrash(
+      req.user,
+      id,
+      raw === undefined ? 0 : Number(raw),
+    );
+  }
+
   @Post("admin/:id/scan")
   scan(@Req() req: AccountRequest, @Param("id") id: string) {
     return this.libraries.reindex(req.user, id);
@@ -98,8 +336,16 @@ export class ExternalLibrariesController {
     @Req() req: AccountRequest,
     @Param("id") id: string,
     @Query("offset") offset: unknown,
+    @Query("parent") parent?: unknown,
+    @Query("q") q?: unknown,
   ) {
-    return this.libraries.adminFolders(req.user, id, offsetOf(offset));
+    return this.libraries.adminFolders(
+      req.user,
+      id,
+      offsetOf(offset),
+      parent,
+      q,
+    );
   }
 
   @Put("admin/:id/folders/:folder/policy")
@@ -206,25 +452,56 @@ export class ExternalLibraryDownloadsController {
   @Header("Cache-Control", "private, no-store")
   @Header("Vary", "Authorization")
   @Header("X-Content-Type-Options", "nosniff")
-  async office(@Req() req: AccountRequest, @Res() res: Response, @Param("id") id: string,
-    @Param("file") file: string, @Query("favoriteVersion") version?: unknown) {
-    if (!req.user.authFamilyId) throw new UnauthorizedException("Office preview requires an active login");
-    if (version !== undefined && (typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version)))
+  async office(
+    @Req() req: AccountRequest,
+    @Res() res: Response,
+    @Param("id") id: string,
+    @Param("file") file: string,
+    @Query("favoriteVersion") version?: unknown,
+  ) {
+    if (!req.user.authFamilyId)
+      throw new UnauthorizedException(
+        "Office preview requires an active login",
+      );
+    if (
+      version !== undefined &&
+      (typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version))
+    )
       throw new BadRequestException("Invalid favorite version");
     const favoriteVersion = typeof version === "string" ? version : undefined;
     const controller = new AbortController();
     const close = () => controller.abort();
     res.once("close", close);
     if (res.destroyed) close();
-    const open = () => this.libraries.openDownload(req.user, id, file, favoriteVersion);
-    const scope = ["library", req.user.userId, id, file, favoriteVersion ?? null];
+    const open = () =>
+      this.libraries.openDownload(req.user, id, file, favoriteVersion);
+    const scope = [
+      "library",
+      req.user.userId,
+      id,
+      file,
+      favoriteVersion ?? null,
+    ];
     try {
-      const pdf = await officePreviews.get(signal => captureLibraryOffice(open, scope, signal),
-        (source, signal) => recheckLibraryOffice(source, open, scope, signal), controller.signal);
-      if (!controller.signal.aborted && !res.destroyed) res.set({ "Content-Type": "application/pdf", "Content-Length": String(pdf.length),
-        "Content-Security-Policy": "sandbox; default-src 'none'", "Content-Disposition": "inline" }).send(pdf);
-    } catch (error) { if (!controller.signal.aborted) throw error; }
-    finally { res.off("close", close); }
+      const pdf = await officePreviews.get(
+        (signal) => captureLibraryOffice(open, scope, signal),
+        (source, signal) => recheckLibraryOffice(source, open, scope, signal),
+        controller.signal,
+      );
+      if (!controller.signal.aborted && !res.destroyed)
+        res
+          .set({
+            "Content-Type": "application/pdf",
+            "Content-Length": String(pdf.length),
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "Content-Disposition": "inline",
+          })
+          .send(pdf);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      res.off("close", close);
+    }
   }
 
   @Post(":id/:file/prepare")
@@ -251,6 +528,7 @@ export class ExternalLibraryDownloadsController {
       favoriteVersion,
     );
     const nfsVersion = "nfs" in allowed ? allowed.nfs.version : undefined;
+    const localIdentity = "nfs" in allowed ? undefined : allowed.identity;
     if ("nfs" in allowed) allowed.nfs.close();
     else allowed.lease.close();
     const ticket = this.tickets.issue(
@@ -260,6 +538,7 @@ export class ExternalLibraryDownloadsController {
       Date.now(),
       favoriteVersion,
       nfsVersion,
+      localIdentity,
     );
     res.cookie(downloadCookie, ticket.secret, {
       ...this.cookieOptions(ticket.id),
@@ -295,6 +574,16 @@ export class ExternalLibraryDownloadsController {
       target.favoriteVersion,
       target.nfsVersion,
     );
+    if (
+      "nfs" in prepared
+        ? target.localIdentity !== undefined || target.nfsVersion === undefined
+        : target.nfsVersion !== undefined ||
+          target.localIdentity !== prepared.identity
+    ) {
+      if ("nfs" in prepared) prepared.nfs.close();
+      else prepared.lease.close();
+      throw new NotFoundException();
+    }
     await streamLibraryOriginal(prepared, req, res);
   }
 

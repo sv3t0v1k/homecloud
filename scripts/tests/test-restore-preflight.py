@@ -20,7 +20,8 @@ CORE = 'users files folders share_links upload_sessions refresh_tokens migration
 COPY_CURRENT = CORE + ' upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations'
 PREVIEW = COPY_CURRENT + ' user_deletion_operations'
 VIEWER = PREVIEW + ' viewer_capabilities'
-CURRENT = VIEWER + ' public_share_appearance public_folder_showcase external_libraries external_library_nodes external_library_acl external_library_links external_library_uploads owner_admission_receipts upload_admission_settings user_favorites nfs_append_operations'
+PREVIOUS = VIEWER + ' public_share_appearance public_folder_showcase external_libraries external_library_nodes external_library_acl external_library_links external_library_uploads owner_admission_receipts upload_admission_settings user_favorites nfs_append_operations file_activity recent_files file_versions file_version_operations file_version_cleanup'
+CURRENT = PREVIOUS + ' external_library_management_operations external_library_management_refusals external_library_replacement_captures'
 MIGRATIONS = []
 for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     timestamp = path.name.split('-', 1)[0]
@@ -28,7 +29,7 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 52 or MIGRATIONS[-11:] != [
+if len(MIGRATIONS) != 61 or MIGRATIONS[-20:] != [
     "1792832400000:PublicShareAppearance1792832400000",
     "1792832500000:FinalizeOwnerSsdFilename1792832500000",
     "1792832600000:PublicFolderShowcase1792832600000",
@@ -40,6 +41,15 @@ if len(MIGRATIONS) != 52 or MIGRATIONS[-11:] != [
     "1792833200000:ActiveSessionManagement1792833200000",
     "1792833300000:CreateUserFavorites1792833300000",
     "1792833400000:CreateNfsAppendOperations1792833400000",
+    "1792833500000:SearchMetadataIndexes1792833500000",
+    "1792833600000:CreateFileActivity1792833600000",
+    "1792833700000:CreateFileVersions1792833700000",
+    "1792833710000:EnableSsdVersionPublication1792833710000",
+    "1792833800000:StorageAnalyzerIndexes1792833800000",
+    "1792833900000:ExternalLibraryEnabled1792833900000",
+    "1792834000000:ExternalLibraryManagement1792834000000",
+    "1792834100000:ExternalLibraryReplacement1792834100000",
+    "1792834200000:ExternalLibraryReplacementCapture1792834200000",
 ]:
     raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -67,6 +77,9 @@ if MIGRATIONS[40] != '1792832300000:CancelPublicSsdFinalization1792832300000':
 
 PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
 
+RELEASE_CATALOG = "e686745983fc79b4c0b186d865765b32000375136e6c692123603193551e7d8a"
+RELEASE_PREVIEW_CATALOG = PREVIEW_CATALOG.replace("42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a", "32c8541ea71e180f556af0339894f8a8d6398a3336a451044e0c3c2da937a0f9")
+
 def inventory(rows):
     return json.dumps([
         len(rows),
@@ -82,11 +95,11 @@ class RestorePreflight(unittest.TestCase):
                     destructive=False, final_rc=0, ownership_fail=False,
                     migration_fail=False, columns_fail=False, backend_volumes=False,
                     legacy_copy=False, legacy_admin=False, legacy_session=False,
-                    legacy_preview=False, legacy_viewer=False, legacy_bound_viewer=False,
+                    legacy_preview=False, legacy_viewer=False, legacy_bound_viewer=False, legacy_112=False,
                     missing_ssd_migration=False,
                     preview_catalog_fail=False, viewer_reset_fail=False, external_reset_fail=False):
         if tables is None:
-            tables = PREVIEW if legacy_preview else VIEWER if legacy_viewer or legacy_bound_viewer else CURRENT
+            tables = PREVIEW if legacy_preview else VIEWER if legacy_viewer or legacy_bound_viewer else PREVIOUS if legacy_112 else CURRENT
         source = (ROOT / 'scripts/restore.sh').read_text()
         start = source.index('# The dump is SQL, not a list of table names.')
         end = source.index('# Security: scan a storage', start)
@@ -107,7 +120,11 @@ class RestorePreflight(unittest.TestCase):
                                     legacy_session else tables),
                        TEST_MIGRATIONS=inventory((MIGRATIONS[:40] + MIGRATIONS[-1:]) if missing_ssd_migration else MIGRATIONS),
                        TEST_CURRENT=CURRENT,
+                       TEST_PRIOR_RELEASE_MIGRATIONS=inventory(MIGRATIONS[:-3]),
+                       TEST_MANAGEMENT_MIGRATIONS=inventory(MIGRATIONS[:-2]),
+                       TEST_REPLACEMENT_MIGRATIONS=inventory(MIGRATIONS[:-1]),
                        TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
+                       TEST_RELEASE_PREVIEW_CATALOG=RELEASE_PREVIEW_CATALOG, TEST_RELEASE_CATALOG=RELEASE_CATALOG,
                        TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
                        TEST_VIEWER_RESET_FAIL=str(int(viewer_reset_fail)),
                        TEST_EXTERNAL_RESET_FAIL=str(int(external_reset_fail)),
@@ -117,7 +134,8 @@ class RestorePreflight(unittest.TestCase):
                            SESSION_MIGRATIONS if legacy_session else
                            MIGRATIONS[:35] if legacy_preview else
                            MIGRATIONS[:37] if legacy_viewer else
-                           MIGRATIONS[:38] if legacy_bound_viewer else MIGRATIONS
+                           MIGRATIONS[:38] if legacy_bound_viewer else
+                           MIGRATIONS[:-3] if legacy_112 else MIGRATIONS
                        ),
                        TEST_REPLAY_FAIL=str(int(replay_fail)), TEST_PENDING_FAIL=str(int(pending_fail)),
                        TEST_OWNERSHIP_FAIL=str(int(ownership_fail)), TEST_MIGRATION_FAIL=str(int(migration_fail)),
@@ -172,12 +190,15 @@ docker() {
              [ -f "$TEST_TMP/migrated" ]; then
             printf 'invalid\n'
           else
-            printf '%s\n' "$TEST_PREVIEW_CATALOG"
+            if [ -f "$TEST_TMP/migrated" ] || [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MIGRATIONS" ] || [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_PRIOR_RELEASE_MIGRATIONS" ]; then
+              printf '%s\n' "$TEST_RELEASE_PREVIEW_CATALOG"
+            else printf '%s\n' "$TEST_PREVIEW_CATALOG"; fi
           fi ;;
         *"WHERE false"*) [ "$TEST_COLUMNS_FAIL" = 0 ] || return 10 ;;
         *"SELECT count(*) FROM public.migrations"*) printf '1\n' ;;
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
         *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
+        *"Exact HomeCloud 1.1.2 activity and version catalog"*) printf '%s\n' "$TEST_RELEASE_CATALOG" ;;
         *"Exact active session management catalog"*) printf 't\n' ;;
         *"Exact NFS append operation catalog"*) printf '06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514\n' ;;
         *"Exact user favorites catalog"*) printf '758e7c3f76c05f5de3a1c8756e6696e7360950ee8ee88d46210167228ba0f590\n' ;;
@@ -186,7 +207,13 @@ docker() {
         *"Exact upload admission settings singleton"*) printf 't\n' ;;
         *"Exact owner admission receipt catalog"*) printf '1bdfd91f551015019257a4e953cbeb8fca8f7327107d3862661ccb7908c5fc78\n' ;;
         *"Exact external library delivery catalog"*) printf 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a\n' ;;
-        *"Exact external library catalog"*) printf '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895\n' ;;
+        *"Exact external library catalog"*)
+          if [ -f "$TEST_TMP/migrated" ] || [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MIGRATIONS" ]; then
+            printf '7e8f316bac6d715604ba0e86a2a33175b72f9b6fa27067c8cf56b0d46d588ef3\n'
+          elif [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_REPLACEMENT_MIGRATIONS" ]; then printf '4b8c54543474795200e25f7d9a3e573c3467c04138f358efdc46b4e00fb9b237\n'
+          elif [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MANAGEMENT_MIGRATIONS" ]; then printf 'f80f6e717d52f97d541bff8fd892357db430b478c3519da649cb30ce08ffe951\n'
+          elif [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_PRIOR_RELEASE_MIGRATIONS" ]; then printf '99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888\n'
+          else printf '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895\n'; fi ;;
         *"Exact public folder showcase catalog"*) printf 't\n' ;;
         *"Exact SSD final filename guard"*) printf 't\n' ;;
         *"pg_catalog.pg_attribute"*"public.viewer_capabilities"*) printf 't\n' ;;
@@ -341,6 +368,12 @@ docker() {
     def test_historical_schema_preflight(self):
         result, calls = self.run_fixture(tables=CORE)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_production_changes(calls)
+
+    def test_previous_test_112_replays_library_enabled_migration(self):
+        result, calls = self.run_fixture(legacy_112=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(call.startswith('run ') for call in calls))
         self.assert_no_production_changes(calls)
 
     def test_sql_error_blocks_before_production(self):

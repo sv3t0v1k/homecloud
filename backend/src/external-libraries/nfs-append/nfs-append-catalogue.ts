@@ -50,6 +50,8 @@ export class NfsAppendCatalogue {
     binding: NfsNodeBinding,
   ): Promise<boolean> {
     if (!this.signedTarget(binding)) return false;
+    const [mode] = await manager.query("SELECT (management_enabled OR EXISTS(SELECT 1 FROM external_library_management_operations WHERE library_id=$1) OR EXISTS(SELECT 1 FROM external_library_acl WHERE library_id=$1 AND manage_users IS NOT NULL)) AS management_enabled FROM external_libraries WHERE id=$1::uuid", [binding.library.id]);
+    if (!mode || mode.management_enabled !== false) return false;
     const access = await readLibraryAccess(manager, binding.library.id);
     if (!access?.canUpload(binding.key, String(actor.userId))) return false;
     // Inheritance is not sufficient for NFS append. Only an explicit ACL
@@ -88,7 +90,7 @@ export class NfsAppendCatalogue {
     const l = exclusive
       ? (
           await manager.query<NfsNodeBinding["library"][]>(
-            "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
+            "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid AND enabled AND management_pending IS NULL FOR UPDATE",
             [binding.library.id],
           )
         )[0]
@@ -183,7 +185,7 @@ export class NfsAppendCatalogue {
     if (!externalLibraryId.test(id) || !/^[a-f0-9]{64}$/.test(key)) denied();
     return this.db.transaction(async (manager) => {
       await assertNfsActor(manager, actor);
-      const library = await readNfsGeneration(manager, id, true);
+      const library = await readNfsGeneration(manager, id, true, true);
       const p = this.registry.registered(library.source_identity)?.source;
       if (p?.version !== 3 || key !== libraryPathKey([p.uploadDirectory]))
         denied();

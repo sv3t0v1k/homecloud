@@ -62,8 +62,8 @@ export function LibraryGuestPage() {
     </div></header>
     {(!valid || error) ? <p role="alert" className="inline-alert">{error || 'Ссылка недоступна.'}</p> : null}
     {locked && valid ? <form className="external-libraries__form" onSubmit={(event)=>void unlock(event)}>
-      <label>Пароль ссылки<input type="password" value={password} onChange={(event)=>setPassword(event.currentTarget.value)} autoComplete="off" required /></label>
-      <button className="button button--primary" type="submit" disabled={busy}>Открыть</button>
+      <label className="field">Пароль ссылки<input className="input" type="password" value={password} onChange={(event)=>setPassword(event.currentTarget.value)} autoComplete="off" required /></label>
+      <button className="button button--primary" type="submit" disabled={busy}>Открыть доступ</button>
     </form> : null}
     {valid && !mode && !locked && !error ? <p role="status">Проверяем ссылку…</p> : null}
     {mode?.deposit ? <LibraryUpload key={base} path={base+'/upload'} guest onUploaded={()=>{if(mode.read)setSerial((n)=>n+1)}} /> : null}

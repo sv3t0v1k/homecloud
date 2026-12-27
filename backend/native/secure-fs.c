@@ -495,6 +495,27 @@ static napi_value remove_owned(napi_env e,napi_callback_info info) {
  if(rc==0)rc=unlinkat(p,leaf,0);int err=errno;close(current);
  if(rc==0){rc=fsync(p);err=errno;}close(p);errno=err;return rc<0?fail(e):nothing(e);
 }
+/* Historical legacy content may have been created with mode 0644. The
+ * version-only primitive permits non-owner READ bits, never write, execute
+ * or special bits; the original strict SSD/copy removeOwned is unchanged. */
+static int version_owned_stat(int fd,struct stat *st) {
+ if(fstat(fd,st)<0)return -1;
+ if(!S_ISREG(st->st_mode) || st->st_uid!=geteuid() || st->st_nlink!=1 || (st->st_mode&07033)){
+   errno=EPERM;return -1;
+ }
+ return 0;
+}
+static napi_value remove_version_owned(napi_env e,napi_callback_info info) {
+ napi_value v[3];root_cap *c=args(e,info,v,3);char s[4096],*leaf;int32_t anchor;struct stat a,b;if(!c)return fail(e);
+ if(text_arg(e,v[1],s,sizeof(s))<0 || !key_ok(s) || exact_descriptor(e,v[2],&anchor)<0){errno=EINVAL;return fail(e);}
+ if(version_owned_stat(anchor,&a)<0)return fail(e);
+ int p=parent(c->fd,s,&leaf);if(p<0)return fail(e);
+ int current=safe_open(p,leaf,O_RDONLY);if(current<0){int err=errno;close(p);errno=err;return fail(e);}
+ int rc=version_owned_stat(current,&b);
+ if(rc==0 && (a.st_dev!=b.st_dev || a.st_ino!=b.st_ino)){errno=EPERM;rc=-1;}
+ if(rc==0)rc=unlinkat(p,leaf,0);int err=errno;close(current);
+ if(rc==0){rc=fsync(p);err=errno;}close(p);errno=err;return rc<0?fail(e):nothing(e);
+}
 /* Optional Linux writeback scheduling only. Never a durability primitive:
  * the original writer retains its full fsync and all journal/identity checks.
  * The syscall may block, so run on a worker with an owned duplicate FD. */
@@ -570,7 +591,7 @@ static napi_value hint_writeback(napi_env e,napi_callback_info info) {
 }
 static napi_value init(napi_env e,napi_value exports) {
  napi_property_descriptor props[]={
- {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"openAnonymousSsdTemporary",0,open_anonymous_ssd_temporary,0,0,0,napi_default,0},{"sealSsdTemporary",0,seal_ssd_temporary,0,0,0,napi_default,0},{"linkSsdTemporary",0,link_ssd_temporary,0,0,0,napi_default,0},{"readSsdTemporarySeal",0,read_ssd_temporary_seal,0,0,0,napi_default,0},{"ssdTemporaryBirth",0,ssd_temporary_birth,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"lockShared",0,lock_shared,0,0,0,napi_default,0},{"lockDirectory",0,lock_directory,0,0,0,napi_default,0},{"ssdStartupLease",0,ssd_startup_lease,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"hintWriteback",0,hint_writeback,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
+ {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"openAnonymousSsdTemporary",0,open_anonymous_ssd_temporary,0,0,0,napi_default,0},{"sealSsdTemporary",0,seal_ssd_temporary,0,0,0,napi_default,0},{"linkSsdTemporary",0,link_ssd_temporary,0,0,0,napi_default,0},{"readSsdTemporarySeal",0,read_ssd_temporary_seal,0,0,0,napi_default,0},{"ssdTemporaryBirth",0,ssd_temporary_birth,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"lockShared",0,lock_shared,0,0,0,napi_default,0},{"lockDirectory",0,lock_directory,0,0,0,napi_default,0},{"ssdStartupLease",0,ssd_startup_lease,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"removeVersionOwned",0,remove_version_owned,0,0,0,napi_default,0},{"hintWriteback",0,hint_writeback,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
  napi_define_properties(e,exports,sizeof(props)/sizeof(props[0]),props);return exports;
 }
 NAPI_MODULE(NODE_GYP_MODULE_NAME,init)

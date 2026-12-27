@@ -490,6 +490,7 @@ postgres(
           available: true,
           registered: false,
           readOnly: true,
+          appendOnly: true,
         },
       ]);
       expect(admin.body.libraries[0]).toMatchObject({

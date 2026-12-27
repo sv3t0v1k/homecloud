@@ -4,6 +4,7 @@ import { PdfViewer } from '../files/PdfViewer'
 import { tokenStorage } from '../auth/tokenStorage'
 import { isOfficeCandidate, OFFICE_PREVIEW_LIMIT_TEXT } from '../files/officePreview'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
+import { Icon } from '../ui/Icon'
 import type { PdfDocumentHandle } from '../files/pdfRuntime'
 import { downloadLibraryFile, fetchLibraryPreview, type LibraryPreview, type LibraryPreviewNode } from './libraryContent'
 import './library-preview.css'
@@ -68,19 +69,20 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVers
     <div ref={dialog} className="dialog-surface preview-dialog library-preview" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
       <header className="library-preview__header">
         <h2 id={titleId}>{name}</h2>
-        <LiquidCloseButton ref={closeButton} aria-label="Закрыть просмотр" title="Закрыть просмотр" onClick={onClose} />
+        <div className="library-preview__controls">
+          <button className="icon-button liquid-icon-control library-preview__download" type="button" aria-label="Скачать оригинал" title="Скачать оригинал" aria-busy={downloading} disabled={downloading} onClick={() => void download()}><Icon name="download" /></button>
+          <LiquidCloseButton ref={closeButton} aria-label="Закрыть просмотр" title="Закрыть просмотр" onClick={onClose} />
+        </div>
       </header>
       <div className="library-preview__surface">
         {'loading' in load && <p role="status">Загружаем предпросмотр…</p>}
         {'error' in load && <p role="alert">{failureText}{isOfficeCandidate(name) ? ' ' + OFFICE_PREVIEW_LIMIT_TEXT : ''}</p>}
         {'content' in load && <LibraryContent content={load.content} name={name} />}
       </div>
-      <footer className="library-preview__footer">
+      {(downloadError||downloading)&&<footer className="library-preview__footer">
         {downloadError && <p role="alert">Не удалось начать скачивание. Возможно, файл или права изменились.</p>}
-        <button className="button button--primary" type="button" disabled={downloading} onClick={() => void download()}>
-          {downloading ? 'Готовим файл…' : 'Скачать оригинал'}
-        </button>
-      </footer>
+        {downloading&&<p role="status">Готовим файл…</p>}
+      </footer>}
     </div>
   </div>
 }

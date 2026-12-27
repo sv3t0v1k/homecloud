@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { FileEntity } from "../entities/file.entity";
 import {
   FinalizationFilesystem,
@@ -41,6 +42,7 @@ export class SsdCrossFsFinalizer {
     )
       throw new Error("Invalid isolated finalization request");
     const release = acquireFinalizationSlot();
+    const startedAt=performance.now();
     let fd: number | undefined;
     try {
       const id = randomUUID();
@@ -85,7 +87,7 @@ export class SsdCrossFsFinalizer {
       this.filesystem.publish(binding);
       await this.store.transition(id, "publishing", "published");
       this.filesystem.assertBinding(binding);
-      return await this.store.commit(id);
+      return await this.store.commit(id,startedAt);
     } finally {
       try {
         // assemble drains any pending write before returning or throwing.

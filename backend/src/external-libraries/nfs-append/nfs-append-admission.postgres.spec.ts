@@ -10,7 +10,7 @@ import { UploadWorkspaceEntity } from "../../entities/upload-workspace.entity";
 import { UploadSessionEntity } from "../../entities/upload-session.entity";
 import { UploadChunkEntity } from "../../entities/upload-chunk.entity";
 import { CreateNfsAppendOperations1792833400000 } from "../../migrations/1792833400000-CreateNfsAppendOperations";
-import { createExternalLibrarySchema } from "../library-schema-v1";
+import { createLibraryTables } from "../library-store";
 import { libraryPathKey } from "../library-store";
 import { parseNfsAppendProfile } from "./nfs-append-profile";
 import { createNfsAppendAdmission } from "./nfs-append-admission";
@@ -92,7 +92,7 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
     await db.query(`CREATE TABLE users(id INTEGER PRIMARY KEY,"isActive" boolean NOT NULL,"sessionVersion" bigint NOT NULL,"legacyAccessRevoked" boolean NOT NULL,role text NOT NULL);
       CREATE TABLE refresh_tokens(id serial PRIMARY KEY,user_id int NOT NULL,"authFamilyId" uuid,revoked boolean NOT NULL,expires_at timestamp NOT NULL);
       CREATE TABLE upload_admission_settings(id int PRIMARY KEY,manual_paused boolean NOT NULL); INSERT INTO upload_admission_settings VALUES(1,false)`);
-    await createExternalLibrarySchema(db.manager);
+    await createLibraryTables(db.manager);
     const runner = db.createQueryRunner();
     try {
       await new CreateNfsAppendOperations1792833400000().up(runner);
@@ -102,7 +102,7 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
   });
   beforeEach(async () => {
     await db.query(
-      `TRUNCATE nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users; UPDATE upload_admission_settings SET manual_paused=false; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
+      `TRUNCATE external_library_replacement_captures,external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users; UPDATE upload_admission_settings SET manual_paused=false; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
     );
     await db.query(
       "INSERT INTO refresh_tokens(user_id,\"authFamilyId\",revoked,expires_at) VALUES(1,$1,false,now()+interval '1 hour')",
@@ -131,7 +131,7 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
   afterAll(async () => {
     if (db?.isInitialized) {
       await db.query(
-        "DROP TABLE IF EXISTS nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users,upload_admission_settings",
+        "DROP TABLE IF EXISTS external_library_replacement_captures,external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users,upload_admission_settings",
       );
       await db.destroy();
     }

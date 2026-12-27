@@ -29,7 +29,7 @@ describeDatabase("private archive: real PostgreSQL manifest and ZIP", () => {
     await db.query(`CREATE TABLE files (id integer PRIMARY KEY, "parentId" integer, "folderId" integer,
       name text NOT NULL, "userId" integer NOT NULL, "isDeleted" boolean NOT NULL,
       "isFolder" boolean NOT NULL, size bigint, "storagePath" text,
-      "storageLocationId" text, "relativeObjectKey" text)`);
+      "storageLocationId" text, "relativeObjectKey" text, "contentGeneration" uuid)`);
     const runner = db.createQueryRunner();
     await new CreateArchiveDownloadCapabilities1792831200000().up(runner);
     await runner.release();

@@ -26,3 +26,18 @@ export interface SearchPage {
   offset: number
   hasMore: boolean
 }
+
+export type SearchType = 'document' | 'image' | 'video' | 'audio' | 'archive' | 'code' | 'cad' | 'folder'
+export interface SearchFilters {
+  type?: SearchType
+  ext?: string
+  minBytes?: string
+  maxBytes?: string
+  modifiedFrom?: string
+  modifiedBefore?: string
+}
+export interface SearchLocation {
+  query: string | null
+  offset: number
+  filters?: SearchFilters
+}

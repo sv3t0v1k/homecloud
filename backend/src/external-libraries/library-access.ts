@@ -10,6 +10,7 @@ export interface LibraryFolderPolicy {
   /** Omitted inherits; an explicitly empty list denies upload for the branch. */
   readonly uploadUserIds?: readonly string[];
   readonly publishUserIds?: readonly string[];
+  readonly manageUserIds?: readonly string[];
   readonly suspended?: boolean;
 }
 
@@ -34,6 +35,7 @@ export class LibraryAccess {
   private readonly effective = new Map<string, EffectiveRule>();
   private readonly uploaders = new Map<string, ReadonlySet<string>>();
   private readonly publishers = new Map<string, ReadonlySet<string>>();
+  private readonly managers = new Map<string, ReadonlySet<string>>();
 
   constructor(policies: readonly LibraryFolderPolicy[]) {
     const byId = new Map<string, LibraryFolderPolicy>();
@@ -82,6 +84,12 @@ export class LibraryAccess {
           policy.id,
           policy.parentId,
           policy.publishUserIds,
+        );
+        this.inherit(
+          this.managers,
+          policy.id,
+          policy.parentId,
+          policy.manageUserIds,
         );
       }
       for (const child of this.children.get(id) ?? []) queue.push(child);
@@ -140,6 +148,61 @@ export class LibraryAccess {
       this.canRead(folderId, userId) &&
       this.uploaders.get(folderId)?.has(userId) === true
     );
+  }
+
+  canManage(folderId: string, userId: string | null): boolean {
+    return (
+      userId !== null &&
+      this.canRead(folderId, userId) &&
+      this.managers.get(folderId)?.has(userId) === true
+    );
+  }
+
+  // Access after a move must not increase or decrease for anyone, including
+  // a user absent from the current request. An inherited branch can move
+  // only between parents with exactly equal effective rights.
+  samePolicy(left: string, right: string): boolean {
+    const l = this.effective.get(left),
+      r = this.effective.get(right);
+    if (!l || !r || l.suspended || r.suspended) return false;
+    const eq = (
+      a: ReadonlySet<string> | undefined,
+      b: ReadonlySet<string> | undefined,
+    ) =>
+      (a?.size ?? 0) === (b?.size ?? 0) &&
+      [...(a ?? [])].every((x) => b?.has(x));
+    const readers =
+      typeof l.readers === "string" || typeof r.readers === "string"
+        ? l.readers === r.readers
+        : eq(l.readers, r.readers);
+    return (
+      readers &&
+      eq(this.uploaders.get(left), this.uploaders.get(right)) &&
+      eq(this.publishers.get(left), this.publishers.get(right)) &&
+      eq(this.managers.get(left), this.managers.get(right))
+    );
+  }
+  canManageSubtree(
+    folderId: string,
+    destinationParent: string,
+    userId: string | null,
+  ): boolean {
+    const sourceParent = this.folders.get(folderId);
+    if (
+      !sourceParent ||
+      !this.canManage(sourceParent, userId) ||
+      !this.canManage(destinationParent, userId) ||
+      !this.samePolicy(sourceParent, destinationParent)
+    )
+      return false;
+    const queue = [folderId];
+    for (let i = 0; i < queue.length; i++) {
+      const current = queue[i]!;
+      if (current === destinationParent || !this.canManage(current, userId))
+        return false;
+      queue.push(...(this.children.get(current) ?? []));
+    }
+    return true;
   }
 
   visibleChildren(folderId: string, userId: string | null): string[] {

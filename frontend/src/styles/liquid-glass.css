@@ -8,7 +8,12 @@
     --lg-dialog: rgb(36 38 31 / 94%);
     --lg-transfer: rgb(42 38 29 / 86%);
     --lg-active: rgb(116 151 49 / 35%);
-    --lg-wave:
+    /* Стеклянный образ дома и хранилища. Одна статичная картинка 3:1;
+       маски отделяют читаемые действия и матовый список от фона. */
+    --lg-wave-vertical: linear-gradient(to bottom, transparent 36%, var(--bg-app) 96%);
+    --lg-wave-horizontal: linear-gradient(to right, var(--bg-app) 28%, rgb(22 23 21 / 80%) 47%, rgb(22 23 21 / 38%) 73%, var(--bg-app) 91%);
+    --lg-wave: var(--lg-wave-vertical), var(--lg-wave-horizontal), url("./liquid-hero.webp");
+    --lg-auth-wave:
       linear-gradient(to bottom, transparent 53%, var(--bg-app) 100%),
       linear-gradient(to right, var(--bg-app) 0%, transparent 64%),
       url("./liquid-wave.svg");
@@ -39,6 +44,7 @@
   @media (prefers-reduced-transparency: reduce), (forced-colors: active) {
     :root {
       --lg-wave: none;
+      --lg-auth-wave: none;
       --lg-optics: none;
       --lg-blur: none;
       --lg-sheen: none;
@@ -58,7 +64,8 @@
   .ux-v2 .app-frame {
     padding-top: 8px;
     background: var(--lg-wave);
-    background-size: 100% 280px;
+    background-size: 100% 280px, 100% 280px, auto 280px;
+    background-position: top left, top left, right 145px top;
     background-repeat: no-repeat;
   }
 
@@ -85,7 +92,7 @@
   .ux-v2 .spotlight-launcher-slot > .global-search-launcher,
   .ux-v2 .files-page .directory-toolbar .view-switch,
   .ux-v2 .workspace-dock .trash-launcher,
-  .ux-v2 .dialog-surface .dialog-header > .liquid-close-button,
+  .ux-v2 .dialog-surface .dialog-header > .liquid-close-button:not(.liquid-close-button--compact),
   .ux-v2 .liquid-selection-dock .selection-dock-action {
     background: var(--lg-sheen), var(--lg-control);
     border-color: rgb(244 255 221 / 35%);
@@ -135,7 +142,7 @@
 
   .ux-v2 .directory-filter-input::placeholder { color: var(--text-secondary); }
 
-  .ux-v2 .files-page .files-page-header .upload-control > .action-menu > .button--primary,
+  .workspace-add-button.button--primary,
   .ux-v2 .spotlight-search .search-submit,
   .liquid-auth-card .auth-form > .button--primary {
     background-color: var(--accent);
@@ -188,7 +195,7 @@
   }
 
   .liquid-auth-page::before {
-    background: var(--lg-wave);
+    background: var(--lg-auth-wave);
     background-size: max(100%, 920px) 76%;
     background-position: 70% 36%;
     background-repeat: no-repeat;
@@ -196,18 +203,37 @@
 
   @media (max-width: 900px) {
     /* На телефоне волна прокручивается вместе с папкой. Под строками остаётся графит. */
-    .ux-v2 .app-frame { background-size: 100% 218px; }
+    :root {
+      --lg-wave-vertical: linear-gradient(to bottom, transparent 30%, var(--bg-app) 96%);
+      --lg-wave-horizontal: linear-gradient(to right, var(--bg-app) 4%, rgb(22 23 21 / 80%) 32%, rgb(22 23 21 / 38%) 92%);
+    }
+    .ux-v2 .app-frame,
+    .ux-v2 .workspace {
+      background-size: 100% 250px, 100% 250px, auto 250px;
+      background-repeat: no-repeat;
+    }
+    .ux-v2 .app-frame {
+      background-position: top left, top left, top right;
+    }
     .ux-v2 .workspace {
       background-color: var(--bg-app);
       background-image: var(--lg-wave);
-      background-position: right -64px;
-      background-size: 100% 218px;
-      background-repeat: no-repeat;
+      background-position: left -64px, left -64px, right -64px;
       background-attachment: local;
     }
   }
 
   @media (max-width: 600px) {
+    :root {
+      --lg-wave-vertical: linear-gradient(to bottom, transparent 25%, var(--bg-app) 97%);
+      --lg-wave-horizontal: linear-gradient(to right, rgb(22 23 21 / 96%) 0%, rgb(22 23 21 / 80%) 44%, rgb(22 23 21 / 25%) 95%);
+    }
+    .ux-v2 .app-frame {
+      background-position: top left, top left, right -58px top;
+    }
+    .ux-v2 .workspace {
+      background-position: left -64px, left -64px, right -58px top -64px;
+    }
     .ux-v2 .topbar { margin-inline: 6px; padding-inline: 9px 5px; gap: 5px; }
     .ux-v2 .topbar .account-area { flex-shrink: 0; gap: 5px; }
     .ux-v2 .topbar .brand { gap: 6px; }

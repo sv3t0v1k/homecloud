@@ -15,9 +15,11 @@ type State =
 export function TrashPage({
   embedded = false,
   onConfirmationChange,
+  onAutoClose,
 }: {
   embedded?: boolean
   onConfirmationChange?(open: boolean): void
+  onAutoClose?(): void
 } = {}) {
   const [state, setState] = useState<State>({ status: 'loading' })
   const [reloadKey, setReloadKey] = useState(0)
@@ -27,15 +29,29 @@ export function TrashPage({
   const [batchNotice, setBatchNotice] = useState<{ message: string; failed: boolean } | null>(null)
   const generation = useRef(0)
   const pendingRef = useRef<string | null>(null)
+  const closeAfterDeletion = useRef(false)
+  const [verifiedEmptyAfterDeletion, setVerifiedEmptyAfterDeletion] = useState(false)
+
+  useEffect(() => {
+    if (!verifiedEmptyAfterDeletion || !onAutoClose) return
+    const timer = window.setTimeout(onAutoClose, 2000)
+    return () => window.clearTimeout(timer)
+  }, [verifiedEmptyAfterDeletion, onAutoClose])
 
   useEffect(() => { onConfirmationChange?.(confirmation !== null); return () => onConfirmationChange?.(false) }, [confirmation, onConfirmationChange])
   useEffect(() => {
     const current = ++generation.current
     const controller = new AbortController()
     getTrash(controller.signal).then((contents) => {
-      if (current === generation.current && !controller.signal.aborted) setState({ status: 'ready', contents, warning: null })
+      if (current !== generation.current || controller.signal.aborted) return
+      const wasDeletion = closeAfterDeletion.current
+      closeAfterDeletion.current = false
+      setState({ status: 'ready', contents, warning: null })
+      setVerifiedEmptyAfterDeletion(wasDeletion && !contents.files.length && !contents.folders.length)
     }).catch((error: unknown) => {
       if (current !== generation.current || controller.signal.aborted) return
+      closeAfterDeletion.current = false
+      setVerifiedEmptyAfterDeletion(false)
       const message = safeOperationError(error, 'Не удалось загрузить корзину.')
       setState((previous) => previous.status === 'ready' ? { ...previous, warning: message } : { status: 'error', message })
     })
@@ -62,12 +78,15 @@ export function TrashPage({
 
   async function mutate(key: string, operation: () => Promise<unknown>, remove?: FileTarget) {
     if (pendingRef.current) return
+    closeAfterDeletion.current = false
+    setVerifiedEmptyAfterDeletion(false)
     pendingRef.current = key
     setPending(key)
     setBatchNotice(null)
     try {
       await operation()
       if (remove) removeItems([remove])
+      closeAfterDeletion.current = key === 'empty' || key.startsWith('delete:')
       refresh()
     } catch (error) {
       setState((previous) => previous.status === 'ready' ? { ...previous, warning: safeOperationError(error, 'Не удалось выполнить операцию.') } : previous)
@@ -79,6 +98,8 @@ export function TrashPage({
 
   async function mutateSelected(operation: 'restore' | 'delete', targets: FileTarget[]) {
     if (pendingRef.current || !targets.length) return
+    closeAfterDeletion.current = false
+    setVerifiedEmptyAfterDeletion(false)
     pendingRef.current = 'bulk'
     setPending('bulk')
     setBatchNotice(null)
@@ -86,6 +107,7 @@ export function TrashPage({
       const request = operation === 'restore' ? restoreTrashItem : permanentlyDelete
       const outcome = await runFileBatch(targets, ({ kind, id }) => request(kind, id))
       if (outcome.succeeded.length) removeItems(outcome.succeeded)
+      closeAfterDeletion.current = operation === 'delete' && outcome.failed === null
       refresh()
       const summary = fileBatchMessage(operation === 'restore' ? 'Восстановлено' : 'Удалено навсегда', outcome)
       setBatchNotice({

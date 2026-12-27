@@ -1,5 +1,6 @@
 import { NextFunction, Request, Response } from "express";
 import { performance } from "node:perf_hooks";
+import { earlyStorageTransferRoute } from "../../diagnostics/storage-transfer-routes";
 import {
   REQUEST_ID_HEADER,
   requestContext,
@@ -14,6 +15,7 @@ export interface RequestObserver {
     route: string,
     status: number,
     durationMs: number,
+    earlyTransferRoute?: string,
   ): void;
 }
 export function requestRoute(request: Request): string {
@@ -70,7 +72,19 @@ export function requestObservability(
               errorClass: requestContext.getStore()?.errorClass,
             },
           );
-          observer?.finish(method, route, statusCode, durationMs);
+          // Keep the logger/operational histogram route unmatched. Only the
+          // transfer status counter gets the bounded early-rejection template.
+          const earlyTransferRoute =
+            route === "unmatched" && statusCode >= 400
+              ? earlyStorageTransferRoute(method, request.originalUrl)
+              : undefined;
+          observer?.finish(
+            method,
+            route,
+            statusCode,
+            durationMs,
+            earlyTransferRoute,
+          );
         });
       };
       response.once("finish", finish);

@@ -16,7 +16,7 @@ import { StorageService } from "../storage/storage.service";
 import { streamArchiveMembers } from "../common/archive-stream";
 
 type Folder = { id: number; parentId: number | null; name: string; userId: number; isDeleted: boolean; mirrorId: number };
-type File = { id: number; parentId: number | null; name: string; userId: number; isDeleted: boolean; isFolder: boolean; size: number; storagePath: string | null; storageLocationId: null; relativeObjectKey: null };
+type File = { id: number; parentId: number | null; name: string; userId: number; isDeleted: boolean; isFolder: boolean; size: number; storagePath: string | null; storageLocationId: null; relativeObjectKey: null; contentGeneration?: string | null };
 
 describe("private selection ZIP", () => {
   let root: string;
@@ -226,6 +226,15 @@ describe("private selection ZIP", () => {
       expect(grants.size).toBe(0);
       await request(app.getHttpServer()).get(url).set("Cookie", cookie).expect(404);
     } finally { await app.close(); }
+  });
+
+  it("rejects an old archive ticket even when a restored content placement and size coincide", async () => {
+    const item=files.find(value=>value.id===11)!;
+    item.contentGeneration="00000000-0000-4000-8000-000000000001";
+    const grant=await service.prepare(1,selection(file(11)));
+    const {userId,manifest}=await service.authorize(grant.id,grant.token,true);
+    item.contentGeneration="00000000-0000-4000-8000-000000000002";
+    await expect(service.stream(userId,manifest,new PassThrough())).rejects.toMatchObject({status:409});
   });
 
   it("refuses a removed file or a changed folder after ticket issuance", async () => {

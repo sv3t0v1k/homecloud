@@ -12,6 +12,7 @@ import {
   User,
   LogOut,
   Folder,
+  Server,
   File,
   Image,
   FileText,
@@ -31,6 +32,7 @@ import {
   ChevronRight,
   ChevronLeft,
   Check,
+  CheckCheck,
   Link,
   Copy,
   Edit2,
@@ -48,6 +50,7 @@ import {
   Keyboard,
   RotateCw,
   Star,
+  Clock,
   Maximize,
   Minimize,
   MoveHorizontal,
@@ -70,6 +73,7 @@ type IconName =
   | 'user'
   | 'logout'
   | 'folder'
+  | 'server'
   | 'file'
   | 'image'
   | 'text'
@@ -89,6 +93,7 @@ type IconName =
   | 'chevron'
   | 'chevron-left'
   | 'check'
+  | 'check-check'
   | 'link'
   | 'copy'
   | 'edit'
@@ -106,6 +111,7 @@ type IconName =
   | 'keyboard'
   | 'refresh'
   | 'star'
+  | 'clock'
   | 'fullscreen'
   | 'fullscreen-exit'
   | 'fit-width'
@@ -116,6 +122,7 @@ type IconName =
 
 const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = {
   star: Star,
+  clock: Clock,
   fullscreen: Maximize,
   'fullscreen-exit': Minimize,
   'fit-width': MoveHorizontal,
@@ -135,6 +142,7 @@ const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = 
   user: User,
   logout: LogOut,
   folder: Folder,
+  server: Server,
   file: File,
   image: Image,
   text: FileText,
@@ -154,6 +162,7 @@ const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = 
   chevron: ChevronRight,
   'chevron-left': ChevronLeft,
   check: Check,
+  "check-check": CheckCheck,
   link: Link,
   copy: Copy,
   edit: Edit2,

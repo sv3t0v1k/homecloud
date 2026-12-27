@@ -1,3 +1,5 @@
+import { assertVersionRequestActive } from "../files/file-version-request";
+import { reserveFileReplacement, requireVersionActor, type ReplacementAdmission } from "../files/file-version-store";
 import { recordStorageBytes } from "../diagnostics/storage-telemetry";
 import { findOwnerAdmissionReceipt, recordOwnerAdmissionReceipt, type OwnerAdmissionOperation } from "./owner-admission-replay";
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
@@ -6,6 +8,7 @@ import { DataSource, EntityManager, In, LessThanOrEqual } from "typeorm";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { UploadSessionEntity } from "../entities/upload-session.entity";
 import { UploadChunkEntity } from "../entities/upload-chunk.entity";
 import { UploadWorkspaceEntity, SSD_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
@@ -57,7 +60,7 @@ export class SsdUploadsService {
   private readonly logger = new Logger(SsdUploadsService.name);
   private readonly prepared: PreparedSsdWorkspace;
   private readonly ingress = new SsdIngressCohort<SsdRootLease>();
-  private readonly capabilities = new WeakMap<SsdIngressCapability, { userId: number; uploadId: string; users: number; releaseRequested: boolean; enterCommit(): Promise<() => void> }>();
+  private readonly capabilities = new WeakMap<SsdIngressCapability, { userId: number; uploadId: string; users: number; releaseRequested: boolean; startedAt:number; enterCommit(): Promise<() => void> }>();
   private readonly maxChunkSize: number;
   private readonly maxFileSize: number;
   private readonly maxTotalSize: number;
@@ -240,8 +243,9 @@ export class SsdUploadsService {
     const [settings] = await manager.query("SELECT current_setting('fsync') fsync,current_setting('full_page_writes') pages");
     if (settings.fsync !== "on" || settings.pages !== "on") throw new ServiceUnavailableException("Durable database settings required");
   }
-  async createUploadSession(userId: number, filename: string, totalSize: number, chunkSize: number, parentId?: number | null, expectedSha256?: string, access?: PublicUploadAccess, operation?: OwnerAdmissionOperation): Promise<UploadSessionEntity> {
+  async createUploadSession(userId: number, filename: string, totalSize: number, chunkSize: number, parentId?: number | null, expectedSha256?: string, access?: PublicUploadAccess, operation?: OwnerAdmissionOperation, replacement?: ReplacementAdmission): Promise<UploadSessionEntity> {
     this.requireEnabled();
+    if (replacement && (!operation || access)) throw new BadRequestException("Replacement requires owner request identity");
     if (operation && (access || operation.ownerId !== userId || operation.kind !== "session")) throw new BadRequestException("Invalid owner upload operation");
     if (typeof filename !== "string" || !filename.trim() || [".", ".."].includes(filename) || filename.length > 255 || filename.includes("/") || filename.includes("\\") || [...filename].some((character) => { const code = character.charCodeAt(0); return code < 32 || (code >= 127 && code <= 159); })) throw new BadRequestException("Invalid filename");
     if (!expectedSha256 || expectedSha256.length !== 64 || !/^[a-f0-9]{64}$/.test(expectedSha256)) throw new BadRequestException("SSD uploads require whole-file SHA256");
@@ -259,6 +263,8 @@ export class SsdUploadsService {
           throw new ForbiddenException("User not found");
         }
 
+        if(replacement?.actor) await requireVersionActor(manager,userId,replacement.actor);
+        assertVersionRequestActive(replacement?.signal);
         const priorOwnerId = await findOwnerAdmissionReceipt(manager, operation);
         if (priorOwnerId !== undefined) {
           if (parentId && !(await manager.findOne(FolderEntity, { where: { id: parentId, userId, isDeleted: false } })))
@@ -313,13 +319,18 @@ export class SsdUploadsService {
         }
 
         if (parentId && !(await manager.findOne(FolderEntity, { where: { id: parentId, userId, isDeleted: false } }))) throw new ForbiddenException("Target folder unavailable");
+        assertVersionRequestActive(replacement?.signal);
         const saved = await manager.save(manager.create(UploadSessionEntity, {
           origin: access ? "public" : "owner",
           shareLinkId: access?.shareLinkId ?? null,
           shareRootFolderId: access?.shareRootFolderId ?? null,
           userId, uploadId, filename, totalSize, chunkSize, totalChunks: Math.ceil(totalSize / chunkSize), uploadedSize: 0, uploadedCount: 0, accountingInitialized: true, workspaceId: SSD_UPLOAD_WORKSPACE.id, tempPath: path.join(capability.root, uploadId), expectedSha256, parentId: parentId ?? null, status: "pending", expiresAt: new Date(Date.now() + this.ttlMs) }));
+        if (replacement && operation) await reserveFileReplacement(manager, {
+          ...replacement, userId, sessionId:saved.id, requestId:operation.key.slice(14),
+        });
         await access?.receipt?.(manager, saved);
         await recordOwnerAdmissionReceipt(manager, operation, saved.id);
+        assertVersionRequestActive(replacement?.signal);
         return saved;
       });
       if (session.status === "completed" || session.status === "aborted") return session;
@@ -377,7 +388,7 @@ export class SsdUploadsService {
           if (state.users === 0) { this.capabilities.delete(capability); release(); }
         },
       };
-      this.capabilities.set(capability, { userId, uploadId, users: 0, releaseRequested: false,
+      this.capabilities.set(capability, { userId, uploadId, users: 0, releaseRequested: false, startedAt:performance.now(),
         enterCommit: lock.enterCommit });
       return capability;
     } catch (error) { release(); throw error; }
@@ -472,7 +483,7 @@ export class SsdUploadsService {
         current.status = "uploading";
         return manager.save(current);
       });
-      if (newCommittedBytes > 0) recordStorageBytes("intake", newCommittedBytes);
+      if (newCommittedBytes > 0) recordStorageBytes("intake", newCommittedBytes,capabilityState.startedAt);
       return result;
     } finally {
       try {
@@ -589,6 +600,13 @@ export class SsdUploadsService {
       : await this.getUploadSession(userId, uploadId, access);
     if (!session) throw new NotFoundException("Upload session not found");
     if (expiredOnly) this.prepared.resolve(session, SSD_UPLOAD_WORKSPACE);
+    if (!access && this.store.versioningEnabled) {
+      const cancellation=await this.store.requestVersionCancellation(userId,session.id,expiredOnly);
+      if(cancellation) {
+        await SsdFinalizationRecovery.cancelPublic(cancellation,this.store,this.filesystem());
+        return;
+      }
+    }
     const { lock, missing } = await this.abortLease(session.tempPath);
     try {
       await this.db.transaction(async (manager) => {
@@ -702,6 +720,13 @@ export class SsdUploadsService {
         this.logger.warn("Public SSD cancellation retained; busy or inspection required");
       }
     }
+    if (this.store.versioningEnabled) {
+      const replacementCancellation=await this.store.versionCancellationCandidate();
+      if(replacementCancellation) {
+        try { await SsdFinalizationRecovery.cancelPublic(replacementCancellation,this.store,this.filesystem()); cleaned++; }
+        catch { this.logger.warn("SSD replacement cancellation retained; busy or inspection required"); }
+      }
+    }
     const sessions = await this.db.getRepository(UploadSessionEntity).find({ where: { workspaceId: SSD_UPLOAD_WORKSPACE.id, status: In(["pending", "uploading"]), expiresAt: LessThanOrEqual(new Date()) }, take: 128 });
     for (const session of sessions) {
       try { await this.abortUpload(session.userId, session.uploadId, true); cleaned++; }
@@ -712,6 +737,12 @@ export class SsdUploadsService {
   async onModuleInit(): Promise<void> {
     if (!this.enabled || this.startupAttempted || this.recoveryMode !== "once") return;
     this.startupAttempted = true;
+    if(this.store.versioningEnabled) {
+      try {
+        const cancellation=await this.store.versionCancellationCandidate();
+        if(cancellation) await SsdFinalizationRecovery.cancelPublic(cancellation,this.store,this.filesystem());
+      } catch { this.logger.warn("SSD replacement cancellation retained for inspection"); }
+    }
     // One bounded pass. Historical journals rejected by SSD store remain barriers.
     const rows = await this.db.query(`SELECT op.id FROM ssd_finalization_operations op
       JOIN upload_sessions s ON s.id=op."sessionId"

@@ -601,7 +601,7 @@
 and (min-width: 601px) {
   .ux-v2 .trash-dialog > .dialog-header {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 128px;
+    grid-template-columns: minmax(0, 1fr) var(--liquid-close-size);
     align-items: center;
   }
 
@@ -612,8 +612,8 @@ and (min-width: 601px) {
 
   .ux-v2 .trash-dialog > .dialog-header
   > .liquid-close-button:is(:hover, :focus-visible) {
-    width: var(--liquid-close-expanded-width);
-    gap: 8px;
+    width: var(--liquid-close-size);
+    gap: 0;
 
     background-color: var(--surface-elevated);
 
@@ -720,13 +720,13 @@ and (min-width: 601px) {
 @media (hover: hover) and (pointer: fine)
 and (min-width: 601px) {
   .ux-v2 .preview-dialog > .dialog-header {
-    grid-template-columns: minmax(0, 1fr) 128px;
+    grid-template-columns: minmax(0, 1fr) var(--liquid-close-size);
   }
 
   .ux-v2 .preview-dialog > .dialog-header
   > .liquid-close-button:is(:hover, :focus-visible) {
-    width: var(--liquid-close-expanded-width);
-    gap: 8px;
+    width: var(--liquid-close-size);
+    gap: 0;
 
     background-color: var(--surface-elevated);
 
@@ -1019,14 +1019,14 @@ and (min-width: 601px) {
 @media (hover: hover) and (pointer: fine)
 and (min-width: 601px) {
   .ux-v2 .liquid-operation-dialog > .dialog-header {
-    grid-template-columns: minmax(0, 1fr) 128px;
+    grid-template-columns: minmax(0, 1fr) var(--liquid-close-size);
   }
 
   .ux-v2 .liquid-operation-dialog
   > .dialog-header
   > .liquid-close-button:is(:hover, :focus-visible) {
-    width: var(--liquid-close-expanded-width);
-    gap: 8px;
+    width: var(--liquid-close-size);
+    gap: 0;
 
     background-color: var(--surface-elevated);
 
@@ -1258,15 +1258,15 @@ and (min-width: 601px) {
 @media (hover: hover) and (pointer: fine)
 and (min-width: 601px) {
   .liquid-settings-dialog > .dialog-header {
-    grid-template-columns: minmax(0, 1fr) 128px;
+    grid-template-columns: minmax(0, 1fr) var(--liquid-close-size);
   }
 
   .liquid-settings-dialog > .dialog-header
   > .liquid-close-button:not(:disabled):is(
     :hover, :focus-visible
   ) {
-    width: var(--liquid-close-expanded-width);
-    gap: 8px;
+    width: var(--liquid-close-size);
+    gap: 0;
 
     background-color: var(--surface-elevated);
 
@@ -1297,15 +1297,18 @@ and (min-width: 601px) {
     box-shadow 250ms ease;
 }
 
+.dialog-surface .input:focus,
 .liquid-settings-dialog .input:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
+.dialog-surface .button,
 .liquid-settings-dialog .button {
-  border-radius: 999px;
+  border-radius: var(--control-radius-pill);
 }
 
+.dialog-surface .button--primary,
 .liquid-settings-dialog .button--primary {
   background-image: linear-gradient(
     160deg,
@@ -1583,3 +1586,63 @@ and (min-width: 601px) {
     overflow-wrap: anywhere;
   }
 }
+
+/* Compact, responsive managed-file version history. */
+.file-version-panel { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; min-width:0; }
+.version-summary { display:grid; gap:4px; min-width:0; }
+.version-object-name { display:block; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.version-limit { display:grid; grid-template-columns:minmax(0,1fr) 64px auto; align-items:center; gap:8px; }
+.version-limit .input { min-width:0; padding-inline:8px; }
+.version-hint { margin:0; font-size:.85em; line-height:1.4; }
+.version-history-list { list-style:none; padding:0; margin:0; display:grid; gap:5px; max-height:min(34vh,320px); overflow:auto; }
+.version-history-row { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; padding:8px; border-radius:12px; border:1px solid color-mix(in srgb,currentColor 12%,transparent); }
+.version-history-row>span { display:grid; gap:3px; min-width:0; overflow:hidden; }
+.version-history-row strong,.version-history-row small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.version-history-row small { opacity:.72; }
+.version-history-actions { display:flex; flex:0 0 auto; gap:4px; }
+.version-history-actions .icon-button { min-width:34px; min-height:34px; }
+.version-confirmation,.version-replace { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; min-width:0; }
+.version-confirmation p,.version-replace p { margin:0; }
+.version-replace .field-label { min-width:0; }
+.version-replace input[type=file] { display:block; width:100%; min-width:0; max-width:100%; margin-top:5px; }
+@media (max-width:390px) { .version-limit { grid-template-columns:minmax(0,1fr) 64px; } .version-limit button { grid-column:1/-1; } .version-history-row { padding:6px; } }
+
+/* Unified file-version editor and explicit upload collision choice. */
+.version-current { background:var(--accent-soft); border-color:var(--accent-muted); padding:12px; }
+.version-history-row :is(strong, small) { white-space: normal; overflow-wrap: anywhere; }
+.version-history-actions .icon-button { min-width: 44px; min-height: 44px; }
+.version-current > svg { color:var(--accent); flex-shrink:0; }
+.version-section-heading { margin:4px 0 0; font-size:12px; color:var(--text-secondary); font-weight:650; }
+.version-upload-selection,.version-collision { display:grid; gap:12px; min-width:0; }
+.version-upload-selection { padding:12px; background:var(--surface-primary); border-radius:14px; }
+.version-collision-values { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.version-collision-values p { margin:0; padding:10px; background:var(--surface-primary); border-radius:12px; }
+.version-collision-values strong { display:block; font-variant-numeric:tabular-nums; }
+.version-collision p { margin:0; overflow-wrap:anywhere; }
+.version-collision .version-object-name { white-space:normal; overflow-wrap:anywhere; }
+.version-collision-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.version-collision-actions .button--primary { grid-column:1/-1; }
+.version-collision-actions button { min-width:0; white-space:normal; }
+
+/* Canonical neutral circular actions: close, download and expand. */
+.liquid-icon-control,
+.dialog-surface .liquid-icon-control,
+.ux-v2 .dialog-surface .liquid-icon-control,
+.ux-v2 .dialog-surface .dialog-header > .liquid-icon-control,
+.ux-v2 .dialog-surface .liquid-icon-control:is(:hover,:focus-visible),
+.liquid-settings-dialog > .dialog-header > .liquid-icon-control:not(:disabled):is(:hover,:focus-visible) {
+  display:grid;place-items:center;box-sizing:border-box;
+  width:var(--control-size);min-width:var(--control-size);max-width:var(--control-size);
+  height:var(--control-size);flex:0 0 var(--control-size);
+  padding:0;gap:0;border-radius:50%;border:1px solid transparent;
+  background:var(--control-neutral-rest);box-shadow:none;
+  color:var(--text-primary);
+  transition:background-color var(--liquid-close-fade-motion);
+}
+.ux-v2 .dialog-surface .liquid-icon-control:not(:disabled):is(:hover,:focus-visible),
+.dialog-surface .liquid-icon-control:not(:disabled):is(:hover,:focus-visible),
+.liquid-icon-control:not(:disabled):is(:hover,:focus-visible) {
+  border-color:transparent;background:var(--control-neutral-hover);box-shadow:none;
+}
+.liquid-icon-control > svg {width:var(--control-icon-size);height:var(--control-icon-size);}
+@media (prefers-reduced-motion:reduce){.liquid-icon-control{transition:none;}}

@@ -63,6 +63,50 @@ describe('FileBrowserPage', () => {
     expect(previewRequests).toBe(0)
   })
 
+  it('opens one unified version window from both file action menus', async () => {
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/files') return ok(config, [file(7, 'report.txt', 10)])
+      if (config.url === '/files/folders') return ok(config, [])
+      if (config.url === '/file-versions/7') return ok(config, {fileId:7,name:'report.txt',parentId:null,generation:null,size:10,limit:3,busy:false,versions:[]})
+      throw Error(`Unexpected ${config.url}`)
+    }
+    renderPage('/files')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', {name:'Действия: report.txt'}))
+    expect(screen.queryByRole('menuitem',{name:'История версий'})).toBeNull()
+    expect(screen.queryByRole('menuitem',{name:'Заменить файл'})).toBeNull()
+    await user.click(screen.getByRole('menuitem',{name:'Версии файла'}))
+    expect(await screen.findByRole('button',{name:'Загрузить новую версию'})).toBeEnabled()
+    expect(screen.getByRole('dialog',{name:'Версии файла'})).toHaveTextContent('Текущая версия')
+    await user.click(screen.getByRole('button',{name:'Закрыть'}))
+    fireEvent.contextMenu(screen.getByRole('button',{name:'report.txt'}).closest('tr')!)
+    expect(screen.getByRole('menuitem',{name:'Версии файла'})).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem',{name:'Заменить файл'})).toBeNull()
+  })
+
+  it('asks before admission for a same-name upload, and cancellation creates no session', async () => {
+    const calls: string[] = []
+    apiClient.defaults.adapter = async config => {
+      calls.push(config.url!)
+      if (config.url === '/files') return ok(config, [file(7, 'report.txt', 10)])
+      if (config.url === '/files/folders' || config.url === '/uploads/sessions') return ok(config, [])
+      if (config.url === '/file-versions/7') return ok(config, {fileId:7,name:'report.txt',parentId:null,generation:null,size:10,limit:3,busy:false,versions:[]})
+      throw Error(`Unexpected ${config.url}`)
+    }
+    renderPage('/files')
+    const user = userEvent.setup()
+    await screen.findByRole('button',{name:'report.txt'})
+    await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), new File(['updated'],'report.txt'))
+    const dialog = await screen.findByRole('dialog',{name:'Файл с таким именем уже есть'})
+    expect(within(dialog).getByRole('button',{name:'Сохранить новой версией'})).toBeEnabled()
+    expect(within(dialog).getByRole('button',{name:'Сохранить оба'})).toBeEnabled()
+    expect(calls.filter(x=>x.startsWith('/uploads/session/'))).toEqual([])
+    await user.click(within(dialog).getByRole('button',{name:'Отмена'}))
+    await waitFor(()=>expect(screen.queryByRole('dialog',{name:'Файл с таким именем уже есть'})).toBeNull())
+    expect(calls).not.toContain('/uploads/session')
+    expect(calls).not.toContain('/uploads/session/version-admit/complete')
+  })
+
   it('uses lazy thumbnails for GIF and supported videos while leaving other formats as icons', async () => {
     const formats = ['image/gif', 'video/mp4', 'video/webm', 'video/quicktime', 'video/x-msvideo', 'image/svg+xml']
     const observe = vi.fn()
@@ -222,9 +266,9 @@ describe('FileBrowserPage', () => {
       name: 'Скачать ZIP',
     })).not.toBeInTheDocument()
 
-    await user.click(within(dock).getByRole('button', {
-      name: 'Выбрать всё',
-    }))
+    const selectAll = within(dock).getByRole('button', { name: 'Выбрать всё' })
+    expect(selectAll.querySelector('svg')).toHaveClass('lucide-check-check')
+    await user.click(selectAll)
 
     expect(within(dock).getByText('Выбрано: 2')).toBeInTheDocument()
 
@@ -449,7 +493,11 @@ describe('FileBrowserPage', () => {
     expect(await screen.findByRole('button', { name: 'new.png' })).toBeInTheDocument()
     expect(sessionPayloads).toEqual([{ filename: 'new.png', totalSize: 4, chunkSize: 10 * 1024 * 1024, parentId: 9 }])
     await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), selected)
+    const conflict = await screen.findByRole('dialog',{name:'Файл с таким именем уже есть'})
+    expect(sessionPayloads).toHaveLength(1)
+    await user.click(within(conflict).getByRole('button',{name:'Сохранить оба'}))
     await waitFor(() => expect(sessionPayloads).toHaveLength(2))
+    expect(sessionPayloads[1]).not.toHaveProperty('replacementFileId')
   })
 
   it('resolves each restored destination once and keeps identical filenames distinguishable', async () => {

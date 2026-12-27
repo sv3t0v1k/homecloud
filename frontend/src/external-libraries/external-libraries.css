@@ -14,25 +14,73 @@
 .external-libraries__policy{display:grid;gap:.65rem;max-width:38rem}
 .external-libraries__policy button{justify-self:start}
 
-.external-library-shelf{display:grid;gap:.45rem;margin-block:0 .9rem;min-width:0}
-.external-library-shelf h3{margin:0;color:var(--text-secondary);font-size:.875rem}
-.external-library-shelf__rows{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.5rem;list-style:none;padding:0;margin:0}
-.external-library-shelf__rows li{min-width:0}
-
-/* Authenticated libraries share the files workspace's row and control styles. */
-.library-mount {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  padding: 0 var(--space-3);
+/* Compact source cards above personal files. No expansion for a single library. */
+.external-library-shelf {
+  display:grid;gap:7px;margin:0 0 18px;min-width:0;
 }
-.library-mount .file-icon { margin: 0; }
-.library-mount .file-name { display: flex; align-items: center; max-width: none; text-decoration: none; }
-.library-mount__name, .library-mount small { color: var(--text-secondary); overflow-wrap: anywhere; }
-.library-mount small { text-align: right; }
-.library-mount .library-mount__mode { display: block; text-align: left; color: var(--text-muted); }
+.external-library-shelf h3 {
+  margin:0;color:var(--text-secondary);font-size:13px;font-weight:650;letter-spacing:.015em;
+}
+.external-library-shelf__rows {
+  display:flex;flex-wrap:wrap;gap:8px;list-style:none;padding:2px 2px 4px;margin:0;min-width:0;max-width:100%;
+}
+.library-mount {
+  display:grid;grid-template-columns:minmax(0,1fr) 44px;align-items:center;gap:5px;
+  min-width:0;max-width:100%;width:242px;min-height:62px;padding:7px 5px 7px 10px;
+  margin:0;box-sizing:border-box;border:1px solid rgb(225 239 186 / 19%);border-radius:16px;
+  background:linear-gradient(145deg,rgb(255 255 220 / 5%),transparent 65%),rgb(32 34 27 / 84%);
+  box-shadow:inset 0 1px 0 rgb(235 255 210 / 11%),0 4px 12px rgb(0 0 0 / 18%);
+}
+.library-mount[data-available="false"] {grid-template-columns:minmax(0,1fr);}
+.library-mount .library-mount__open {
+  display:grid;grid-template-columns:36px minmax(0,1fr);align-items:center;gap:9px;
+  min-width:0;max-width:100%;min-height:44px;padding:4px 0;color:var(--text-primary);
+  font-size:14px;line-height:1.15;font-weight:650;text-decoration:none;
+  border-radius:11px;
+}
+.library-mount__open:hover:not(.library-mount__open--offline) .library-mount__name {color:var(--accent);}
+.library-mount .library-mount__icon {
+  width:36px;height:36px;flex:none;margin:0;border-radius:11px;
+  background:rgb(109 138 55 / 16%);color:var(--accent);display:grid;place-items:center;
+}
+.library-mount .library-mount__icon svg {width:22px;height:22px;stroke-width:1.5;}
+.library-mount__copy {display:grid;gap:5px;min-width:0;}
+.library-mount__name {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.library-mount__mode {
+  justify-self:start;max-width:100%;box-sizing:border-box;padding:3px 6px;border-radius:6px;line-height:1;
+  font-size:10px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  background:rgb(173 175 164 / 9%);color:#c3c6b7;
+}
+.library-mount__mode[data-mode="rights"] {background:rgb(137 164 74 / 13%);color:#bad184;}
+.library-mount__mode[data-mode="offline"] {background:var(--surface-secondary);color:var(--text-secondary);}
+.library-mount[data-available="false"] .library-mount__icon {color:var(--text-muted);background:var(--surface-secondary);}
+.library-mount[data-available="false"] .library-mount__name {color:var(--text-secondary);}
+.library-mount .action-menu {justify-self:end;}
+.library-mount .action-menu > button {width:44px;height:44px;min-width:44px;min-height:44px;}
+.library-mount :is(.library-mount__open,.action-menu > button):focus-visible {
+  outline:2px solid var(--accent);outline-offset:-2px;
+}
+@media (max-width:600px) {
+  .external-library-shelf {margin-bottom:12px;}
+  .external-library-shelf__rows {
+    flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x proximity;
+    scrollbar-width:thin;scrollbar-color:#555a44 transparent;padding-bottom:7px;overscroll-behavior-inline:contain;
+    scroll-padding-inline:2px;
+  }
+  .library-mount {flex:0 0 220px;width:220px;scroll-snap-align:start;}
+}
+@media (prefers-reduced-motion:reduce) {
+  .external-library-shelf__rows {scroll-behavior:auto;}
+}
+@media (prefers-reduced-transparency:reduce),(forced-colors:active) {
+  .library-mount {background:var(--surface-primary);box-shadow:none;border-color:var(--border-control);}
+  .library-mount .library-mount__icon,.library-mount__mode {background:var(--surface-secondary);}
+}
+@media (forced-colors:active) {
+  .library-mount {border-color:CanvasText;}
+  .library-mount :is(.library-mount__open,.action-menu > button):focus-visible {outline-color:Highlight;}
+}
+
 .library-directory__hint { color: var(--text-muted); margin: var(--space-1) 0 0; font-size: 13px; }
 .library-directory .files-page-header .page-heading { min-width: 0; overflow-wrap: anywhere; }
 .library-directory .breadcrumbs li { max-width: 100%; min-width: 0; }
@@ -101,3 +149,50 @@
   .nas-enrollment__receipt dt:not(:first-child) { margin-top: var(--space-2); }
   .nas-enrollment__actions .button { white-space: normal; }
 }
+
+/* Explicit upload action is in the folder header, never hidden inside ⋯.
+   Match the file workspace's Liquid Glass primary control without adding
+   a second menu or changing the contextual actions on child folders. */
+.library-directory.files-page .files-page-header .library-directory__toolbar {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:var(--space-2);
+  flex-wrap:wrap;
+  min-width:0;
+}
+@media (max-width:350px) {
+  /* Preserve room for both full-size controls when the narrowest screens also have sharing/favorite actions. */
+  .library-directory.files-page .files-page-header:has(.workspace-add-button):has(.library-directory__toolbar > .action-menu ~ .action-menu) {
+    grid-template-columns:minmax(0,1fr);
+    gap:var(--space-2);
+  }
+  .library-directory.files-page .files-page-header:has(.workspace-add-button):has(.library-directory__toolbar > .action-menu ~ .action-menu) .library-directory__toolbar {
+    justify-content:flex-start;
+  }
+}
+
+.library-directory .library-directory__hint {letter-spacing:normal;line-height:1.4;}
+
+.library-folder-dialog input[type="file"],.library-management-dialog input[type="file"] {
+  width:100%;min-width:0;max-width:100%;color:var(--text-secondary);font:inherit;
+  border:1px solid var(--border-subtle);border-radius:var(--radius-md);
+  padding:6px;background:var(--surface-secondary);
+}
+.library-folder-dialog input[type="file"]::file-selector-button,.library-management-dialog input[type="file"]::file-selector-button {
+  appearance:none;font:inherit;font-weight:600;color:var(--text-primary);
+  background:var(--surface-elevated);border:1px solid var(--border-subtle);
+  border-radius:var(--radius-md);padding:9px 14px;margin-inline-end:12px;cursor:pointer;
+}
+.library-folder-dialog input[type="file"]:not(:disabled)::file-selector-button:hover,.library-management-dialog input[type="file"]:not(:disabled)::file-selector-button:hover {
+  border-color:var(--border-strong);background:var(--liquid-close-glass),var(--surface-elevated);
+}
+.library-folder-dialog .external-libraries__actions {justify-content:flex-end;align-items:center;}
+.library-folder-dialog .external-libraries__actions>.button {min-height:44px;}
+
+/* Shared form treatment for external guest and owner dialogs. */
+.external-libraries__form {max-width:32rem;align-items:end;padding:var(--space-4);border:1px solid var(--border-subtle);border-radius:var(--radius-xl);background:var(--surface-primary);}
+.external-libraries__form .field {flex:1 1 200px;min-width:0;margin:0;}
+.external-libraries__form .input,.library-folder-dialog .input {min-height:var(--control-size);border-radius:var(--control-radius-field);font-size:16px;background:var(--surface-primary);}
+.external-libraries__form .button {border-radius:var(--control-radius-pill);min-height:var(--control-size);white-space:nowrap;}
+@media(max-width:600px){.external-libraries__form {align-items:stretch;}.external-libraries__form .field,.external-libraries__form .button {flex-basis:100%;}}

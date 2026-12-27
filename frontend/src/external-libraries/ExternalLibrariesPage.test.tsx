@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { ApiError } from '../api/errors'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { apiRequest } from '../api/client'
 import { ExternalLibrariesPage, LibraryShelf, AdminLibraries } from './ExternalLibrariesPage'
 
@@ -54,7 +55,7 @@ it('recovers the library shelf independently of personal files', async () => {
   render(<MemoryRouter><LibraryShelf /></MemoryRouter>)
   fireEvent.click(await screen.findByRole('button', { name: 'Повторить загрузку библиотек' }))
   expect(apiRequest).toHaveBeenCalledTimes(2)
-  expect(screen.queryByRole('region', { name: 'Внешние библиотеки' })).toBeNull()
+  expect(screen.queryByRole('region', { name: 'Библиотеки' })).toBeNull()
 })
 
 it('labels explicitly append-capable sources and libraries without changing read-only permissions', async () => {
@@ -64,13 +65,14 @@ it('labels explicitly append-capable sources and libraries without changing read
   ],libraries:[{id:'one',name:'Append',indexed:true,scanning:false,readOnly:true,appendOnly:true},
     {id:'two',name:'Reader',indexed:true,scanning:false,readOnly:true}]})
   render(<MemoryRouter><AdminLibraries onMutationBusyChange={()=>{}} /></MemoryRouter>)
+  fireEvent.click(await screen.findByRole('button', {name:'Подключить'}))
   expect(await screen.findByRole('option',{name:'append · NFS, добавление новых файлов по правам'})).toBeVisible()
   expect(screen.getByRole('option',{name:'reader · NFS, только чтение'})).toBeVisible()
   const append = screen.getByRole('article', { name: 'Append' })
   const reader = screen.getByRole('article', { name: 'Reader' })
-  expect(within(append).getByRole('heading', { name: 'Append' })).toBeVisible()
+  expect(within(append).getByText('Append')).toBeVisible()
   expect(within(append).getByText('NFS, добавление новых файлов по правам')).toBeVisible()
-  expect(within(reader).getByRole('heading', { name: 'Reader' })).toBeVisible()
+  expect(within(reader).getByText('Reader')).toBeVisible()
   expect(within(reader).getByText('NFS, только чтение')).toBeVisible()
 })
 it('labels append-capable library shelf without implying the current user has write permission', async () => {
@@ -79,8 +81,8 @@ it('labels append-capable library shelf without implying the current user has wr
     {id:'two',name:'Reader',available:true,readOnly:true}
   ])
   render(<MemoryRouter><LibraryShelf /></MemoryRouter>)
-  expect(await screen.findByText('NFS · Добавление файлов по правам')).toBeVisible()
-  expect(screen.getByText('NFS · Только чтение')).toBeVisible()
+  expect(await screen.findByText('Добавление по правам')).toBeVisible()
+  expect(screen.getByText('NFS · По правам')).toBeVisible()
 })
 
 it('matches the source and name controls and keeps library enrollment and index requests unchanged', async () => {
@@ -95,13 +97,14 @@ it('matches the source and name controls and keeps library enrollment and index 
   vi.mocked(apiRequest).mockImplementation(async ({ url }) => url === '/external-libraries/admin' ? panel as never : {} as never)
   const onUpdate = vi.fn()
   render(<MemoryRouter><AdminLibraries onMutationBusyChange={() => {}} onUpdate={onUpdate} /></MemoryRouter>)
+  fireEvent.click(await screen.findByRole('button', {name:'Подключить'}))
   const source = await screen.findByRole('combobox', { name: 'Источник' })
   const name = screen.getByRole('textbox', { name: 'Название' })
   expect(source).toHaveClass('input')
   expect(name).toHaveClass('input')
   expect(screen.getByRole('option', { name: 'used' })).toBeDisabled()
   expect(screen.getByRole('option', { name: 'missing' })).toBeDisabled()
-  const submit = screen.getByRole('button', { name: /^Подключить$/ })
+  const submit = screen.getByRole('button', { name: /^Подключить библиотеку$/ })
   expect(submit).toBeDisabled()
   fireEvent.change(source, { target: { value: 'prepared' } })
   expect(submit).toBeDisabled()
@@ -112,8 +115,8 @@ it('matches the source and name controls and keeps library enrollment and index 
   expect(source).toHaveValue('')
   expect(name).toHaveValue('')
   const card = screen.getByRole('article', { name: 'Архив' })
-  expect(within(card).getByRole('button', { name: 'Права по папкам' })).toBeDisabled()
-  fireEvent.click(within(card).getByRole('button', { name: 'Индексировать' }))
+  expect(within(card).getByRole('button', { name: 'Настройки: Архив' })).toBeEnabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Индексировать' }))
   expect(await screen.findByText('Индекс обновлён.')).toBeVisible()
   expect(apiRequest).toHaveBeenCalledWith({ method: 'POST', url: '/external-libraries/admin/existing/scan' })
   expect(onUpdate).toHaveBeenCalledTimes(2)
@@ -125,6 +128,7 @@ it('keeps folder selection and confirmation in the selected library without chan
       { id: 'left', name: 'Альбомы', indexed: true, scanning: false, readOnly: true },
       { id: 'right', name: 'Архив', indexed: true, scanning: false, readOnly: true, appendOnly: true },
     ] } as never
+    if (url === '/external-libraries/admin/left/folders') return {nextOffset:null,entries:[]} as never
     if (url === '/external-libraries/admin/right/folders') return { nextOffset: null, entries: [{
       id: 'root', path: [], identity: 'fixture-identity', replaced: true,
       readMode: 'all', readUsers: null, uploadUsers: [93], publishUsers: [93], appendTarget: true,
@@ -135,20 +139,15 @@ it('keeps folder selection and confirmation in the selected library without chan
   render(<MemoryRouter><AdminLibraries onMutationBusyChange={() => {}} /></MemoryRouter>)
   const selected = await screen.findByRole('article', { name: 'Архив' })
   const other = screen.getByRole('article', { name: 'Альбомы' })
-  const permissions = within(selected).getByRole('button', { name: 'Права по папкам' })
-  expect(permissions).toHaveAttribute('aria-expanded', 'false')
+  const permissions = within(selected).getByRole('button', { name: 'Настройки: Архив' })
   fireEvent.click(permissions)
-  expect(permissions).toHaveAttribute('aria-expanded', 'true')
-  expect(within(other).queryByRole('combobox', { name: 'Папка для настройки' })).not.toBeInTheDocument()
-  const selector = within(selected).getByRole('combobox', { name: 'Папка для настройки' })
-  expect(selector).toHaveClass('input')
-  expect(await within(selector).findByRole('option', { name: 'Корень библиотеки (заменена)' })).toBeVisible()
-  fireEvent.change(selector, { target: { value: 'root' } })
-  const apply = within(selected).getByRole('button', { name: 'Сохранить права' })
+  expect(within(other).queryByRole('button', { name: /Корень библиотеки/ })).not.toBeInTheDocument()
+  fireEvent.click(await screen.findByRole('button', { name: 'Корень библиотеки (заменена)' }))
+  const apply = screen.getByRole('button', { name: 'Сохранить права' })
   expect(apply).toBeDisabled()
   fireEvent.click(apply)
   expect(apiRequest).not.toHaveBeenCalledWith(expect.objectContaining({ method: 'PUT' }))
-  fireEvent.click(within(selected).getByRole('checkbox', { name: 'Применить настройки к новой папке' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Применить настройки к новой папке' }))
   await waitFor(() => expect(apply).toBeEnabled())
   fireEvent.click(apply)
   expect(await screen.findByText('Права сохранены.')).toBeVisible()
@@ -157,4 +156,134 @@ it('keeps folder selection and confirmation in the selected library without chan
     url: '/external-libraries/admin/right/folders/root/policy',
     data: { expectedIdentity: 'fixture-identity', readMode: 'all', readUsers: null, uploadUsers: [93], publishUsers: null },
   })
+})
+
+it('confirms disable, uses exact revision, and reloads authoritative server state', async () => {
+  let enabled = true
+  const path = '/external-libraries/admin'
+  vi.mocked(apiRequest).mockImplementation(async cfg => {
+    if (cfg.url === path) return {sources: [], libraries: [{id:'one',name:'NAS',indexed:true,scanning:false,available:true,enabled,revision:enabled?'7':'8'}]} as never
+    if (cfg.url === path+'/one/enabled') { enabled = false; return {id:'one',enabled,revision:'8'} as never }
+    return {entries:[],nextOffset:null} as never
+  })
+  render(<AdminLibraries onMutationBusyChange={()=>{}}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Настройки: NAS'}))
+  fireEvent.click(screen.getByRole('switch',{name:'Библиотека включена'}))
+  expect(screen.getByRole('dialog',{name:'Отключить библиотеку?'})).toBeVisible()
+  expect(screen.getByText(/Публичные ссылки на файлы этой библиотеки временно станут недоступны/)).toBeVisible()
+  expect(apiRequest).not.toHaveBeenCalledWith(expect.objectContaining({method:'PUT'}))
+  fireEvent.click(screen.getByRole('button',{name:'Отмена'}))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByRole('switch',{name:'Библиотека включена'}))
+  fireEvent.click(screen.getByRole('button',{name:'Отключить библиотеку'}))
+  await screen.findByRole('button',{name:'Включить библиотеку'})
+  expect(apiRequest).toHaveBeenCalledWith({method:'PUT',url:path+'/one/enabled',data:{enabled:false,expectedRevision:'7'}})
+})
+it('reports busy refusal and does not pretend the library was disabled', async () => {
+  vi.mocked(apiRequest).mockImplementation(async cfg => {
+    if(cfg.url?.endsWith('/enabled')) throw new ApiError('busy','busy',409,undefined,'LIBRARY_BUSY')
+    if(cfg.url?.endsWith('/folders')) return {entries:[],nextOffset:null} as never
+    return {sources:[],libraries:[{id:'one',name:'NAS',indexed:true,scanning:false,available:true,enabled:true,revision:'7'}]} as never
+  })
+  render(<AdminLibraries onMutationBusyChange={()=>{}}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Настройки: NAS'}))
+  fireEvent.click(screen.getByRole('switch',{name:'Библиотека включена'}))
+  fireEvent.click(screen.getByRole('button',{name:'Отключить библиотеку'}))
+  expect(await screen.findByRole('alert')).toHaveTextContent(/завершите или отмените/)
+  expect(screen.getByRole('switch',{name:'Библиотека включена'})).toBeChecked()
+})
+
+it('loads only immediate children, pages them, and discards a late search result', async () => {
+  const branch = 'a'.repeat(64), child = 'b'.repeat(64), slow = 'c'.repeat(64)
+  const folder = (id:string,path:string[],hasChildren=false)=>({id,path,hasChildren,identity:id,replaced:false,readMode:null,readUsers:null,uploadUsers:null,publishUsers:null})
+  let resolveSlow!: (value:unknown)=>void
+  const pending = new Promise(resolve=>{resolveSlow=resolve})
+  vi.mocked(apiRequest).mockImplementation(async cfg => {
+    if(cfg.url?.endsWith('/admin')) return {sources:[],libraries:[{id:'one',name:'NAS',indexed:true,scanning:false,available:true,enabled:true,revision:'7'}]} as never
+    if(cfg.url?.endsWith('/users')) return {total:0,items:[]} as never
+    if(cfg.params.q==='slow') return await pending as never
+    if(cfg.params.q==='new') return {entries:[folder(child,['Материалы','Новая'])],nextOffset:null} as never
+    if(cfg.params.parent===branch) return {entries:[folder(child,['Материалы','Новая'])],nextOffset:null} as never
+    if(cfg.params.offset===100) return {entries:[folder(slow,['Ещё'])],nextOffset:null} as never
+    return {entries:[folder('root',[],true),folder(branch,['Материалы'],true)],nextOffset:100} as never
+  })
+  render(<AdminLibraries onMutationBusyChange={()=>{}}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Раскрыть Материалы'}))
+  expect(await screen.findByRole('button',{name:'Новая'})).toBeVisible()
+  expect(apiRequest).toHaveBeenCalledWith(expect.objectContaining({params:{parent:branch,offset:0}}))
+  fireEvent.click(screen.getByRole('button',{name:'Ещё папки'}))
+  expect(await screen.findByRole('button',{name:'Ещё'})).toBeVisible()
+  const search=screen.getByRole('textbox',{name:'Найти папку'})
+  fireEvent.change(search,{target:{value:'slow'}})
+  fireEvent.change(search,{target:{value:'new'}})
+  expect(await screen.findByRole('button',{name:'Новая'})).toBeVisible()
+  resolveSlow({entries:[folder(slow,['Устаревшая'])],nextOffset:null})
+  await pending
+  expect(screen.queryByRole('button',{name:'Устаревшая'})).toBeNull()
+  fireEvent.click(screen.getByRole('button',{name:'Новая'}))
+  expect(await screen.findByRole('button',{name:'Сохранить права'})).toBeEnabled()
+})
+
+it('reselects fresh folder identity after save and never saves from a stale library', async () => {
+  let identity='first'
+  const root=()=>({id:'root',path:[],identity,replaced:false,readMode:'users',readUsers:[1],uploadUsers:null,publishUsers:null,hasChildren:false})
+  vi.mocked(apiRequest).mockImplementation(async cfg=>{
+    if(cfg.url?.endsWith('/admin')) return {sources:[],libraries:[{id:'one',name:'Первый',indexed:true,scanning:false,available:true,enabled:true,revision:'1'},{id:'two',name:'Второй',indexed:true,scanning:false,available:true,enabled:true,revision:'1'}]} as never
+    if(cfg.url?.endsWith('/users')) return {total:1,items:[{id:1,name:'Пользователь',email:'user@example.test',isActive:true}]} as never
+    if(cfg.url?.endsWith('/policy')) {identity='second';return {} as never}
+    if(cfg.url?.includes('/two/folders')) return {entries:[],nextOffset:null} as never
+    return {entries:[root()],nextOffset:null} as never
+  })
+  render(<AdminLibraries onMutationBusyChange={()=>{}}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Корень библиотеки'}))
+  const user=await screen.findByRole('checkbox',{name:/Пользователь/})
+  expect(user).toBeChecked()
+  fireEvent.click(user);expect(user).not.toBeChecked()
+  fireEvent.click(screen.getByRole('button',{name:'Отменить правки'}));expect(user).toBeChecked()
+  const save=screen.getByRole('button',{name:'Сохранить права'})
+  await waitFor(()=>expect(save).toBeEnabled())
+  fireEvent.click(save)
+  expect(await screen.findByText('Права сохранены.')).toBeVisible()
+  expect(screen.queryByRole('button',{name:'Сохранить права'})).toBeNull()
+  fireEvent.click(await screen.findByRole('button',{name:'Корень библиотеки'}))
+  await waitFor(()=>expect(screen.getByRole('button',{name:'Сохранить права'})).toBeEnabled())
+  fireEvent.click(screen.getByRole('button',{name:'Сохранить права'}))
+  await waitFor(()=>expect(apiRequest).toHaveBeenCalledWith(expect.objectContaining({method:'PUT',data:expect.objectContaining({expectedIdentity:'second'})})))
+  await waitFor(()=>expect(screen.getByRole('button',{name:'Настройки: Второй'})).toBeEnabled())
+  fireEvent.click(screen.getByRole('button',{name:'Настройки: Второй'}))
+  expect(await screen.findByText('Нет папок')).toBeVisible()
+  expect(screen.queryByRole('button',{name:'Сохранить права'})).toBeNull()
+})
+
+it('renders compact library shelf cards with a separate access description and retains opaque navigation and menu actions', async()=>{
+ vi.mocked(apiRequest).mockResolvedValue([
+  {id:'one',name:'Медиаархив',available:true,readOnly:true},
+  {id:'two',name:'Проекты',available:true,readOnly:true,appendOnly:true},
+  {id:'three',name:'Резерв',available:true},
+  {id:'four',name:'Неактивный диск',available:false,readOnly:true}
+ ])
+ render(<MemoryRouter><Routes><Route path="/" element={<LibraryShelf/>}/><Route path="/files/libraries/:id" element={<p>Открыт каталог</p>}/></Routes></MemoryRouter>)
+ const shelf=await screen.findByRole('region',{name:'Библиотеки'})
+ const reader=within(shelf).getByRole('link',{name:'Медиаархив'})
+ expect(reader).toHaveAttribute('href','/files/libraries/one')
+ expect(reader).toHaveAccessibleDescription('NFS · По правам')
+ expect(within(shelf).getByRole('link',{name:'Проекты'})).toHaveAccessibleDescription('Добавление по правам')
+ expect(within(shelf).getByRole('link',{name:'Резерв'})).toHaveAccessibleDescription('Доступ по правам')
+ expect(within(shelf).queryByRole('link',{name:'Неактивный диск'})).toBeNull()
+ expect(within(shelf).queryByRole('button',{name:'Действия: Неактивный диск'})).toBeNull()
+ expect(within(shelf).getByText('Диск недоступен')).toBeVisible()
+ expect(reader.querySelector('svg')).toHaveClass('lucide-server')
+ const actions=within(shelf).getByRole('button',{name:'Действия: Медиаархив'})
+ fireEvent.click(actions)
+ const menu=await screen.findByRole('menu')
+ expect(within(menu).queryByRole('menuitem',{name:/Загрузить|Поделиться|Удалить/})).toBeNull()
+ fireEvent.keyDown(menu,{key:'Escape'})
+ expect(actions).toHaveFocus()
+ reader.focus()
+ fireEvent.keyDown(reader,{key:'F10',shiftKey:true})
+ expect(await screen.findByRole('menuitem',{name:'Открыть'})).toBeVisible()
+ fireEvent.keyDown(screen.getByRole('menu'),{key:'Escape'})
+ expect(reader).toHaveFocus()
+ fireEvent.click(reader)
+ expect(await screen.findByText('Открыт каталог')).toBeVisible()
 })

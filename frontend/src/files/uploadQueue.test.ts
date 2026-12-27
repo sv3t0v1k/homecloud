@@ -46,7 +46,7 @@ function fixture(large = false) {
     calls.push(config)
     if (config.url === '/uploads/limits') return large ? { effectiveMaxFileBytes: 300 * mib, maxChunkBytes: 50 * mib, maxChunks: 1000 } : { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000 }
     if (config.url === '/uploads/sessions') { const captured: unknown = JSON.parse(JSON.stringify([...sessions.values()])); await onDiscovery?.(); return captured }
-    if (config.url === '/uploads/session') {
+    if (config.url === '/uploads/session' || config.url === '/uploads/session/version-admit/complete') {
       const data = config.data as { filename: string; totalSize: number; chunkSize: number; parentId?: number }
       const session: TestSession = { uploadId: `u${++sequence}`, ...data, totalChunks: Math.ceil(data.totalSize / data.chunkSize),
         uploadedSize: 0, status: 'pending', expiresAt: '2030-01-01T00:00:00Z', chunks: [] }
@@ -88,7 +88,7 @@ function fixture(large = false) {
     set onDetail(value: typeof onDetail) { onDetail = value },
     set onDiscovery(value: typeof onDiscovery) { onDiscovery = value },
     chunkIndexes: () => calls.filter((call) => call.url?.endsWith('/chunk')).map((call) => Number((call.data as FormData).get('chunkIndex'))),
-    creates: () => calls.filter((call) => call.url === '/uploads/session').length }
+    creates: () => calls.filter((call) => call.url === '/uploads/session'||call.url==='/uploads/session/version-admit/complete').length }
 }
 function queue(storage: Storage | null = null) { const result = new UploadQueue(42, storage); queues.push(result); return result }
 function file(name = 'artifact.bin', size = 10) { return new File([Uint8Array.from({ length: size }, (_, index) => index)], name, { type: 'application/octet-stream', lastModified: 1234 }) }
@@ -113,6 +113,92 @@ beforeEach(() => { vi.stubGlobal('crypto', { subtle: { digest: async (_algorithm
 afterEach(() => { for (const q of queues.splice(0)) q.dispose(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('UploadQueue', () => {
+  it('uses explicit owner replacement identity, full hash and target name even in the legacy queue', async () => {
+    const server=fixture(),original=request.getMockImplementation()!;
+    vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'});
+    request.mockImplementation(async cfg=>cfg.url==='/uploads/limits'?{effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}:original(cfg));
+    const q=queue(window.localStorage);
+    const id=q.enqueueReplacement(ssdFile('different-name.bin',3),{fileId:7,name:'original.bin',generation:null,parentId:2});
+    await vi.waitFor(()=>expect(state(q,id).state).toBe('completed'));
+    const admission=server.calls.find(call=>call.url==='/uploads/session/version-admit/complete')!.data;
+    expect(admission).toMatchObject({filename:'original.bin',replacementFileId:7,replacementGeneration:null,parentId:2,requestKey:expect.stringMatching(/^\d{13}\./),expectedSha256:expect.stringMatching(/^[a-f0-9]{64}$/)});
+    expect(state(q,id)).toMatchObject({name:'original.bin',replacement:true});
+    expect(server.creates()).toBe(1);
+  });
+
+  it('waits for the explicit name-conflict choice before admitting a new upload', async () => {
+    const server=fixture(),original=request.getMockImplementation()!
+    vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'})
+    request.mockImplementation(async cfg=>cfg.url==='/uploads/limits'?{effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}:original(cfg))
+    const q=queue(window.localStorage)
+    const decision=deferred()
+    const picked=q.addOwnerFile(ssdFile('original.bin',3),2,'Мои файлы',async()=>{await decision.promise;return {kind:'replace',target:{fileId:7,name:'original.bin',generation:null,parentId:2}} as const})
+    await Promise.resolve()
+    expect(server.creates()).toBe(0)
+    decision.resolve()
+    const id=await picked
+    await vi.waitFor(()=>expect(state(q,id!).state).toBe('completed'))
+    expect(server.calls.find(call=>call.url==='/uploads/session/version-admit/complete')!.data).toMatchObject({filename:'original.bin',replacementFileId:7,replacementGeneration:null,parentId:2})
+    expect(server.calls.filter(call=>call.url==='/uploads/session')).toHaveLength(0)
+    const cancelled=await q.addOwnerFile(file('other.bin',3),2,undefined,async()=>({kind:'cancel'} as const))
+    expect(cancelled).toBeUndefined()
+    expect(server.creates()).toBe(1)
+    const kept=await q.addOwnerFile(file('original.bin',3),2,undefined,async()=>({kind:'keep'} as const))
+    await vi.waitFor(()=>expect(state(q,kept!).state).toBe('completed'))
+    expect(server.calls.find(call=>call.url==='/uploads/session')!.data).not.toHaveProperty('replacementFileId')
+    expect(server.creates()).toBe(2)
+  })
+
+  it('discovery never implicitly resumes a pending replacement from ordinary upload selection',async()=>{
+    const server=fixture()
+    const existing:TestSession & {replacementFileId:number;replacementGeneration:string;expectedSha256:string}={uploadId:'replacement-existing',filename:'original.bin',parentId:2,totalSize:3,chunkSize:3,totalChunks:1,uploadedSize:0,status:'uploading',expiresAt:'2030-01-01T00:00:00Z',chunks:[],replacementFileId:7,replacementGeneration:'a0000000-0000-4000-8000-000000000001',expectedSha256:'a'.repeat(64)}
+    server.sessions.set(existing.uploadId,existing)
+    const q=queue();await q.discover();const pending=q.getSnapshot()[0]
+    expect(pending).toMatchObject({replacement:true,needsFile:true})
+    const ordinary=await q.addOwnerFile(file('original.bin',3),2)
+    expect(ordinary).not.toBe(pending.id)
+    await vi.waitFor(()=>expect(state(q,ordinary!).state).toBe('completed'))
+    expect(state(q,pending.id)).toMatchObject({replacement:true,needsFile:true,state:'needs-file'})
+    expect(server.calls.find(call=>call.url==='/uploads/session')!.data).not.toHaveProperty('replacementFileId')
+  })
+
+  it('retains exact uncertain replacement across 429 and reload, cancels only the looked-up receipt',async()=>{
+    const server=fixture(),original=request.getMockImplementation()!;
+    vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'});
+    let attempts=0,recover=false,exact:unknown,uploadId='';
+    const laterRefusal=deferred();
+    request.mockImplementation(async cfg=>{
+      if(cfg.url==='/uploads/limits')return {effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}
+      if(cfg.url==='/uploads/session/version-admit/complete'){
+        expect(cfg.timeout).toBe(900_000)
+        const stored=JSON.parse(window.localStorage.getItem('homecloud.uploads.v1.owner.42')!)
+        expect(stored[0]).toMatchObject({creationUncertain:true,admissionPayload:cfg.data})
+        if(++attempts===1){exact=cfg.data;const admitted=await original(cfg) as TestSession;uploadId=admitted.uploadId;throw new ApiError('lost ACK','network')}
+        expect(cfg.data).toEqual(exact);laterRefusal.resolve();throw new ApiError('rate limited','rate-limit',429,'60')
+      }
+      if(cfg.url==='/uploads/version-session/recover'){expect(cfg.data).toEqual(exact);return recover?{found:true,uploadId,status:'pending'}:{found:false}}
+      return original(cfg)
+    })
+    const q=queue(window.localStorage);const id=q.enqueueReplacement(ssdFile('different.bin',3),{fileId:7,name:'original.bin',generation:null,parentId:2})
+    await laterRefusal.promise;q.cancel(id)
+    await vi.waitFor(()=>expect(state(q,id)).toMatchObject({state:'error',cancellationPending:true}))
+    expect(state(q,id).uploadId).toBeUndefined();expect(server.calls.some(call=>call.method==='DELETE')).toBe(false)
+    const saved=JSON.parse(window.localStorage.getItem('homecloud.uploads.v1.owner.42')!);expect(saved[0]).toMatchObject({creationUncertain:true,cancellationPending:true,admissionPayload:exact})
+    q.dispose();const restored=queue(window.localStorage);expect(state(restored,id)).toMatchObject({state:'error',cancellationPending:true});recover=true;restored.cancel(id)
+    await vi.waitFor(()=>expect(state(restored,id).state).toBe('cancelled'))
+    expect(server.calls.filter(call=>call.method==='DELETE').map(call=>call.url)).toEqual([`/uploads/session/${uploadId}`]);expect(server.creates()).toBe(1)
+    expect(window.localStorage.getItem('homecloud.uploads.v1.owner.42')).toBeNull()
+  });
+
+  it('does not send a replacement without durable pre-admission metadata',async()=>{
+    const server=fixture(),original=request.getMockImplementation()!;
+    vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'});
+    request.mockImplementation(async cfg=>cfg.url==='/uploads/limits'?{effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}:original(cfg));
+    const q=queue(null),id=q.enqueueReplacement(ssdFile('different.bin',3),{fileId:7,name:'original.bin',generation:null,parentId:2})
+    await vi.waitFor(()=>expect(state(q,id).state).toBe('error'));expect(server.creates()).toBe(0)
+    q.cancel(id);await vi.waitFor(()=>expect(state(q,id).state).toBe('cancelled'));expect(server.calls.some(call=>call.method==='DELETE')).toBe(false)
+  });
+
   async function heldFinalizer(guest: boolean, retryAfter?: string, code = 'SSD_FINALIZATION_BUSY', ttlMs?: number) {
     const server = fixture(), original = request.getMockImplementation()!
     const first = deferred(), releaseFirst = deferred()
@@ -879,7 +965,9 @@ describe('UploadQueue', () => {
     await expect(restored.addOwnerFile(new File([new Uint8Array(10).fill(85)], 'artifact.bin'), 11)).rejects.toThrow('отличается')
     expect(server.creates()).toBe(1)
     const same = file()
-    const picks = await Promise.all([restored.addOwnerFile(same, 11), restored.addOwnerFile(same, 11)])
+    const resolveConflict = vi.fn(async () => ({kind:'cancel'} as const))
+    const picks = await Promise.all([restored.addOwnerFile(same, 11, undefined, resolveConflict), restored.addOwnerFile(same, 11, undefined, resolveConflict)])
+    expect(resolveConflict).not.toHaveBeenCalled()
     expect(picks).toEqual([id, id])
     await vi.waitFor(() => expect(state(restored, id).state).toBe('completed'))
     expect(server.creates()).toBe(1)

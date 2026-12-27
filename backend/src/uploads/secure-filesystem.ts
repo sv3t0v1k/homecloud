@@ -22,6 +22,7 @@ interface NativeBoundary {
   lockShared(root: object, fd: number): void;
   lockDirectory(root: object, key: string, fd: number): void;
   removeOwned(root: object, key: string, fd: number): void;
+  removeVersionOwned(root: object, key: string, fd: number): void;
   hintWriteback?(root: object, key: string, fd: number, offset: number): Promise<boolean>;
   close(root: object): void;
 }
@@ -164,6 +165,10 @@ export class SecureFilesystem {
   /** Delete one name only while it still identifies the caller's owned FD. */
   removeOwned(absolute: string, fd: number): void {
     native().removeOwned(this.capability, this.key(absolute), fd);
+  }
+  /** Exact version object; also accepts old read-only group/world mode bits. */
+  removeVersionOwned(absolute: string, fd: number): void {
+    native().removeVersionOwned(this.capability, this.key(absolute), fd);
   }
   stat(absolute: string, directory = false): fs.Stats {
     const fd = directory

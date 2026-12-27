@@ -1,4 +1,4 @@
-import { render, screen, cleanup, waitFor } from '@testing-library/react'
+import { render, screen, cleanup, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { StorageDiagnosticsSection } from './StorageDiagnosticsSection'
@@ -33,3 +33,19 @@ describe('storage diagnostics',()=>{
     expect(screen.queryByText('private-path')).not.toBeInTheDocument()
   })
 })
+
+it('retains last observed actual processing speed independently from an idle 60 second rate',async()=>{
+ const sample={last:{bytesPerSecond:2097152,durationMs:750,completedAt:'2026-12-26T01:00:00Z'},averageBytesPerSecond:1572864};
+ apiClient.defaults.adapter=async config=>({data:{success:true,data:{...fixture,ssdEnabled:true,telemetry:{...fixture.telemetry,intakeBytesPerSecond:0,durableBytesPerSecond:0,intakeProcessing:sample,durableProcessing:null}}},status:200,statusText:'OK',headers:{},config});
+ render(<StorageDiagnosticsSection/>);
+ const heading=await screen.findByRole('heading',{name:'Приём на SSD'});
+ const card=heading.closest('article')!;
+ expect(within(card).getByText('Последняя подтверждённая часть')).toBeVisible();
+ expect(within(card).getByText('2 МБ/с')).toBeVisible();
+ expect(within(card).getByText('1,5 МБ/с')).toBeVisible();
+ expect(within(card).getByText('Средняя за 60 с')).toBeVisible();
+ expect(within(card).getByText('0 Б/с')).toBeVisible();
+ expect(card.querySelector('time')).toHaveAttribute('datetime',sample.last.completedAt);
+ const durable=screen.getByRole('heading',{name:'Финальная запись на HDD'}).closest('article')!;
+ expect(within(durable).getAllByText('Нет данных').length).toBeGreaterThan(0);
+});

@@ -228,6 +228,69 @@ def publish_status(identity, status, phase, deps, reason_code=None):
             os.unlink(tmp)
 
 
+# Status remains the existing v1 schema. This closed allowlist is for
+# observational phase updates only, not for granting or recovering admission.
+UPDATE_PROGRESS_PHASES = frozenset({
+    'VERIFY_IMAGES', 'CHECK_COMPATIBILITY', 'PREPARE_RESOURCES', 'DRAIN_UPLOADS',
+    'BACKUP', 'VERIFY_BACKUP', 'APPLY_DEPLOYMENT', 'START_DATABASE', 'START_SERVICES',
+    'START_PREVIEW_WORKER', 'START_BACKEND', 'START_FRONTEND', 'VERIFY_APPLICATION',
+    'START_INGRESS', 'VERIFY_HEALTH', 'COMMIT_STATE',
+})
+UPDATE_TIMING_STAGES = UPDATE_PROGRESS_PHASES | {
+    'FETCH_MANIFEST', 'STAGE_DEPLOYMENT', 'PULL_IMAGE', 'CHECKPOINT_HASH',
+    'PUBLIC_CLOSE', 'PUBLIC_READY', 'FINALIZE', 'RESTORE_PROBE', 'SSD_FORWARD_DATABASE',
+    'SSD_FORWARD_APPLICATION', 'SSD_FORWARD_INGRESS',
+}
+
+
+@contextmanager
+def timed_update_stage(stage, *, bytes_count=None):
+    """Fixed-label monotonic measurements, never recovery or content authority."""
+    require(stage in UPDATE_TIMING_STAGES, 'unknown update timing stage')
+    require(bytes_count is None or (type(bytes_count) is int and bytes_count >= 0),
+            'invalid update timing bytes')
+    started = time.monotonic_ns()
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        elapsed = max(0, (time.monotonic_ns() - started) // 1_000_000)
+        suffix = ' bytes=' + str(bytes_count) if succeeded and bytes_count is not None else ''
+        try:
+            print('UPDATE_TIMING stage={} result={} elapsed_ms={}{}'.format(
+                stage, 'ok' if succeeded else 'failed', elapsed, suffix), file=sys.stderr)
+        except (OSError, ValueError):
+            # Telemetry cannot hide the original error or interrupt recovery.
+            pass
+
+
+def report_update_phase(identity, deps, phase):
+    """Advance only a matching running receipt, not a recovery/terminal state."""
+    require(phase in UPDATE_PROGRESS_PHASES, 'unknown update progress phase')
+    try:
+        current = read_json_root(BASE_DIR / 'status' / 'current.json', 0o640, GID, 4096)
+        if (set(current) != {'format', 'status', 'manifestSha256', 'phase', 'updatedAt'}
+                or current['format'] != STATUS_FORMAT or current['status'] != 'RUNNING'
+                or type(identity) is not str or not HASH.fullmatch(identity)
+                or current['manifestSha256'] != identity
+                or type(current['phase']) is not str or not 0 < len(current['phase']) <= 64
+                or type(current['updatedAt']) is not str or not 0 < len(current['updatedAt']) <= 64
+                or datetime.fromisoformat(current['updatedAt']).utcoffset() is None):
+            return False
+        if current['phase'] != phase:
+            publish_status(identity, 'RUNNING', phase, deps)
+        return True
+    except (OSError, Refusal, ValueError):
+        # Observability must not manufacture a running receipt or turn a
+        # successful service operation into a new mutation/recovery boundary.
+        try:
+            print('UPDATE_PROGRESS_UNAVAILABLE ' + phase, file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+        return False
+
+
 def read_json_root(path, mode, gid, limit=65536, links=(1,)):
     descriptor = os.open(
         path,
@@ -4000,69 +4063,58 @@ def qualify_staged_images(config, deps, lock, staged, refs):
     """Installation only: qualify all downloads before first pull."""
 
     runtime = runtime_qualification(lock)
-    pending = []
-
+    # A single digest-qualified image may supply several roles (notably
+    # backend and preview-worker). Group only exact references inside this
+    # synchronous qualification, never cache across operations or manifests.
+    grouped = {}
     for role, reference in refs.items():
         artifact = runtime[
             'postgres' if role == 'db' else 'backend' if role == 'preview-worker' else role
         ]
-
         if lock.get('format') == 'homecloud-test-bundle-v1':
-            require(
-                artifact['reference'] == reference,
-                'TEST runtime reference differs from signed bundle',
-            )
+            require(artifact['reference'] == reference,
+                    'TEST runtime reference differs from signed bundle')
+        aliases = grouped.setdefault(reference, [])
+        require(not aliases or aliases[0][1] == artifact,
+                'conflicting signed image qualification for shared reference')
+        aliases.append((role, artifact))
 
+    pending = []
+    for reference, aliases in grouped.items():
+        role, artifact = aliases[0]
         try:
-            observed = inspect_candidate_image(
-                config, deps, reference,
-            )
+            observed = inspect_candidate_image(config, deps, reference)
         except Refusal:
             try:
-                size = registry_image_bytes(
-                    deps, reference, artifact,
-                )
+                size = registry_image_bytes(deps, reference, artifact)
             except Exception:
                 raise ResourceRefusal(
                     'RESOURCE_CHECK_FAILED',
                     'signed OCI capacity evidence unavailable',
                 ) from None
-
-            pending.append((
-                role, reference, artifact, size,
-            ))
+            pending.append((reference, aliases, size))
         else:
-            check_image_qualification(observed, artifact)
+            for _, expected in aliases:
+                check_image_qualification(observed, expected)
 
-    # Refusal here must precede any pull.
-    check_pull_capacity(
-        config, deps, [item[3] for item in pending],
-    )
-
-    for index, item in enumerate(pending):
-        role, reference, artifact, _ = item
-
+    # Refusal here must precede any pull; a shared image consumes capacity
+    # only once. All roles retain independent signed qualification checks.
+    check_pull_capacity(config, deps, [item[2] for item in pending])
+    for index, (reference, aliases, _) in enumerate(pending):
+        role, _ = aliases[0]
         if index:
             # Account for actual storage consumption by prior pulls.
-            check_pull_capacity(
-                config, deps,
-                [item[3] for item in pending[index:]],
-            )
-
-        if staged.get('external_binding') is None:
-            compose(staged, deps, 'pull', role)
-        else:
-            argv = staged_external_compose_command(config, staged, lock, 'pull', role)
-            result = deps.run(argv, env=compose_env(staged), timeout=900)
-            require(result.returncode == 0, 'compose failed: pull')
-
-        observed = inspect_candidate_image(
-            config, deps, reference,
-        )
-
-        # Preserve the signed digest/configuration verification.
-        check_image_qualification(observed, artifact)
-
+            check_pull_capacity(config, deps, [item[2] for item in pending[index:]])
+        with timed_update_stage('PULL_IMAGE'):
+            if staged.get('external_binding') is None:
+                compose(staged, deps, 'pull', role)
+            else:
+                argv = staged_external_compose_command(config, staged, lock, 'pull', role)
+                result = deps.run(argv, env=compose_env(staged), timeout=900)
+                require(result.returncode == 0, 'compose failed: pull')
+            observed = inspect_candidate_image(config, deps, reference)
+            for _, expected in aliases:
+                check_image_qualification(observed, expected)
 
 
 def check_staged_postgres(config, deps, compatibility, refs, *, upload_receipt=None):
@@ -5040,6 +5092,223 @@ def drive_nfs_append_precapture_abort(base, prior, *, confirm, persist, start_wr
     return True
 
 
+def drive_nfs_append_empty_abort(base, prior, *, confirm, persist, archive):
+    """Abort only the unacknowledged, empty pre-capture intent.
+
+    The caller proves the exact active writer and absence of any capture,
+    inhibitor or deployment transition under the existing operation locks.
+    No writer is stopped, started or re-enrolled by this path.
+    """
+    generation=validate_append_generation_receipt(base['generation'])
+    require(generation['phase']=='active','empty abort generation is not active')
+    prepared=dict(base,phase='prepared')
+    require(confirm()==generation,'empty abort active generation changed')
+    if prior is None:
+        persist(prepared)
+    else:
+        require(prior==prepared,'empty abort prepared receipt differs')
+    require(confirm()==generation,'empty abort active generation changed before archival')
+    archive()
+    return True
+
+
+def nfs_append_empty_precapture_abort(config,deps,descriptors,entry):
+    """Explicit TEST-safe recovery after host intent, before child capture.
+
+    The durable empty directory is not sufficient on its own. Both signed
+    deployments, exact installed runtime, original registered writer, database
+    migration history, physical SSD authority and admission closure must agree.
+    Consume the intent by preserving it under a distinct archive name; never
+    synthesize capture.json or a retired generation.
+    """
+    verify_ssd_rollback_locks(descriptors)
+    identity=entry['candidate']
+    root=Path(config['compose_project_dir'])
+    stage=root.parent/'.homecloud-updater'/identity
+    directory=BASE_DIR/'checkpoints'/identity
+    receipt_path=BASE_DIR/'status'/('nfs-append-empty-abort-'+identity+'.json')
+    retired_intent=BASE_DIR/'status'/('nfs-append-empty-aborted-intent-'+identity+'.json')
+    marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    for path in (stage,directory,receipt_path,retired_intent):
+        verify_deployment_parents(path)
+    for path in (stage,directory):
+        verify_deployment_directory(path,evidence=True)
+
+    def structure():
+        assert_no_foreign_operation()
+        require(not journal_exists() and not _nfs_profile_present(retired_intent)
+                and not any(_nfs_profile_present(path) for path in
+                            (BASE_DIR/'inbox'/'request.json',BASE_DIR/'status'/'archiving.json',marker))
+                and not any(p.name.startswith(('.checkpoint-inhibit-','ssd-update-start.'))
+                            for p in marker.parent.iterdir())
+                and not any(directory.iterdir())
+                and set(p.name for p in stage.iterdir())=={'repo','runtime.env'}
+                and ssd_rollback_layout(root,stage)[0]=='PREVIOUS_ACTIVE',
+                'empty checkpoint is not a proven pre-capture state')
+    structure()
+    intent,intent_raw=read_checkpoint_intent()
+    require(intent==entry,'empty checkpoint intent differs')
+    key=load_public_key()
+    installed,payload=verify_local_deployment(config,deps,key)
+    require(installed['manifest_sha256']==entry['previous']
+            and read_installed_lock()==(installed,payload),'empty checkpoint installed source differs')
+    staged,_=verify_local_deployment(dict(config,compose_project_dir=str(stage/'repo')),deps,key)
+    require(staged['manifest_sha256']==identity,'empty checkpoint candidate source differs')
+    project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+    upload=read_upload_lifecycle_contract(config,installed)
+    require(upload==entry['upload_contract'] and upload['mode']=='on','empty checkpoint SSD authority differs')
+    external=qualified_external_compose(config,installed)
+    require(external_binding_has_append(external) and external['ssd']==upload,'empty checkpoint source differs')
+    generation_path=append_checkpoint_generation_path(identity)
+    generation_raw=read_upload_config_bytes(generation_path,0o600,8192)
+    generation=json.loads(generation_raw,object_pairs_hook=unique_upload_json)
+    require(type(generation) is dict and set(generation)=={'format','candidate','generation'}
+            and generation['format']=='homecloud-nfs-append-checkpoint-v1'
+            and generation['candidate']==identity and generation_raw==(canonical(generation)+'\n').encode('ascii'),
+            'empty checkpoint writer record differs')
+    old=validate_append_generation_receipt(generation['generation'])
+    require(old['phase']=='active' and old['authoritySha256']==external_authority_sha256(external)
+            and old['bootId']==append_boot_id(),'empty checkpoint writer authority differs')
+    ledger=append_ledger_directory()
+    prior_raw=read_upload_config_bytes(receipt_path,0o600,16384) if _nfs_profile_present(receipt_path) else None
+    prior=json.loads(prior_raw,object_pairs_hook=unique_upload_json) if prior_raw is not None else None
+    require(prior_raw is None or prior_raw==(canonical(prior)+'\n').encode('ascii'),'empty abort receipt encoding differs')
+    base={'format':'homecloud-nfs-append-empty-abort-v1','candidate':identity,
+          'previous':entry['previous'],'intentSha256':hashlib.sha256(intent_raw).hexdigest(),
+          'generation':old}
+
+    def confirm_status():
+        status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+        state=(status.get('status'),status.get('phase'),status.get('reasonCode'))
+        require(status.get('format')==STATUS_FORMAT and status.get('manifestSha256')==identity
+                and (state==('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED')
+                     or (prior_raw is not None and state==('STOP','ROLLBACK','BACKUP_FAILED'))),
+                'empty checkpoint status differs')
+    confirm_status()
+    storage=load_ssd_restart_storage(config,installed)
+    _,inventory,inventory_raw=read_upload_lifecycle_inventory()
+    require(hashlib.sha256(inventory_raw).hexdigest()==upload['inventory_sha256'],'empty checkpoint inventory differs')
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    physical=storage['qualify_upload_physical'](inventory,preflight)
+    live=qualify_upload_runtime(config,deps,installed,project,expected_receipt=upload)
+    compatibility=load_signed_module(config,installed,'update-compatibility.py')
+    check_applied_history(config,deps,compatibility,installed,upload_receipt=upload,
+                          candidate_authority=installed,database_container=live['containers']['db']['container_id'])
+
+    factory,confirm_runtime=bind_ssd_drain_session(config,deps,installed,project,upload)
+    with ssd_update_drain(factory,confirm_runtime,timeout=120) as idle:
+        def confirm():
+            verify_ssd_rollback_locks(descriptors)
+            structure()
+            confirm_status()
+            visible=read_upload_config_bytes(receipt_path,0o600,16384) if _nfs_profile_present(receipt_path) else None
+            require(visible==prior_raw and read_checkpoint_intent()==(intent,intent_raw)
+                    and read_upload_config_bytes(generation_path,0o600,8192)==generation_raw
+                    and read_installed_lock()==(installed,payload)
+                    and verify_recovery_runtime(config,key,signed_updates=True)==(project,runtime_hash)
+                    and read_upload_lifecycle_inventory()[2]==inventory_raw
+                    and qualified_external_compose(config,installed)==external
+                    and storage['qualify_upload_physical'](inventory,preflight)==physical
+                    and qualify_upload_runtime(config,deps,installed,project,expected_receipt=upload)==live,
+                    'empty checkpoint runtime authority changed')
+            require(append_ledger_read(ledger,'active.json')==old
+                    and append_ledger_read(ledger,'retired-'+old['generationId']+'.json') is None
+                    and not _nfs_profile_present(ledger/'retirement.pending.json')
+                    and inspect_qualified_append_writer(config,deps,installed,project,external)['receipt']==old,
+                    'empty checkpoint original writer changed')
+            idle()
+            return old
+
+        def persist(value):
+            nonlocal prior_raw
+            require(prior_raw is None and not _nfs_profile_present(receipt_path),'empty abort receipt appeared')
+            wanted=(canonical(value)+'\n').encode('ascii')
+            write_private_file(receipt_path,wanted,gid=ROOT_GID)
+            require(read_upload_config_bytes(receipt_path,0o600,16384)==wanted,'empty abort receipt not durable')
+            prior_raw=wanted
+
+        def archive():
+            require(prior_raw is not None and read_upload_config_bytes(receipt_path,0o600,16384)==prior_raw
+                    and read_checkpoint_intent()==(intent,intent_raw) and not _nfs_profile_present(retired_intent),
+                    'empty abort durable evidence changed')
+            # Keep RECOVER visible until the consumed intent is durably
+            # archived. An interrupted STOP publication is exactly replayable.
+            structure()
+            require(read_checkpoint_intent()==(intent,intent_raw) and not _nfs_profile_present(retired_intent)
+                    and append_ledger_read(ledger,'active.json')==old
+                    and not _nfs_profile_present(ledger/'retirement.pending.json'),
+                    'empty abort intent or writer changed before archival')
+            idle()
+            os.rename(checkpoint_intent(),retired_intent)
+            fsync_dir(retired_intent.parent)
+            require(read_upload_config_bytes(retired_intent,0o600,4096)==intent_raw
+                    and not _nfs_profile_present(checkpoint_intent()),'empty abort intent not archived')
+            publish_status(identity,'STOP','ROLLBACK',deps,'BACKUP_FAILED')
+
+        drive_nfs_append_empty_abort(base,prior,confirm=confirm,persist=persist,archive=archive)
+    return True
+
+
+def replay_nfs_append_empty_terminal(config,deps,descriptors,identity):
+    """Recognize the already archived empty intent after a lost reply only."""
+    require(type(identity) is str and HASH.fullmatch(identity),'invalid empty abort identity')
+    archived=BASE_DIR/'status'/('nfs-append-empty-aborted-intent-'+identity+'.json')
+    receipt_path=BASE_DIR/'status'/('nfs-append-empty-abort-'+identity+'.json')
+    if _nfs_profile_present(checkpoint_intent()) or not _nfs_profile_present(archived):
+        return False
+    verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
+    require(not journal_exists(),'empty abort terminal foreign journal')
+    status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+    state=(status.get('status'),status.get('phase'),status.get('reasonCode'))
+    require(status.get('format')==STATUS_FORMAT and status.get('manifestSha256')==identity
+            and state in (('STOP','ROLLBACK','BACKUP_FAILED'),
+                          ('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED')),
+            'empty abort terminal status differs')
+    intent_raw=read_upload_config_bytes(archived,0o600,4096)
+    intent=json.loads(intent_raw,object_pairs_hook=unique_upload_json)
+    require(type(intent) is dict and set(intent)=={'candidate','previous','upload_contract'}
+            and intent['candidate']==identity and type(intent['previous']) is str
+            and HASH.fullmatch(intent['previous']) and intent['previous']!=identity,
+            'empty abort archived intent differs')
+    receipt_raw=read_upload_config_bytes(receipt_path,0o600,16384)
+    receipt=json.loads(receipt_raw,object_pairs_hook=unique_upload_json)
+    require(type(receipt) is dict and set(receipt)=={'format','candidate','previous','intentSha256','generation','phase'}
+            and receipt_raw==(canonical(receipt)+'\n').encode('ascii')
+            and receipt['format']=='homecloud-nfs-append-empty-abort-v1'
+            and receipt['candidate']==identity and receipt['previous']==intent['previous']
+            and receipt['phase']=='prepared' and receipt['intentSha256']==hashlib.sha256(intent_raw).hexdigest(),
+            'empty abort terminal receipt differs')
+    old=validate_append_generation_receipt(receipt['generation'])
+    directory=BASE_DIR/'checkpoints'/identity
+    verify_deployment_parents(directory);verify_deployment_directory(directory,evidence=True)
+    require(not any(directory.iterdir()),'empty abort terminal capture appeared')
+    generation_raw=read_upload_config_bytes(append_checkpoint_generation_path(identity),0o600,8192)
+    require(generation_raw==(canonical({'format':'homecloud-nfs-append-checkpoint-v1','candidate':identity,
+             'generation':old})+'\n').encode('ascii'),'empty abort terminal writer differs')
+    key=load_public_key();installed,payload=verify_local_deployment(config,deps,key)
+    require(installed['manifest_sha256']==intent['previous'] and read_installed_lock()==(installed,payload),
+            'empty abort terminal installed source differs')
+    upload=read_upload_lifecycle_contract(config,installed)
+    require(upload==intent['upload_contract'] and upload['mode']=='on','empty abort terminal SSD authority differs')
+    project,_=verify_recovery_runtime(config,key,signed_updates=True)
+    external=qualified_external_compose(config,installed)
+    require(external_binding_has_append(external) and old['phase']=='active'
+            and old['authoritySha256']==external_authority_sha256(external),'empty abort terminal NFS authority differs')
+    ledger=append_ledger_directory()
+    require(append_ledger_read(ledger,'active.json')==old
+            and append_ledger_read(ledger,'retired-'+old['generationId']+'.json') is None
+            and not _nfs_profile_present(ledger/'retirement.pending.json')
+            and inspect_qualified_append_writer(config,deps,installed,project,external)['receipt']==old,
+            'empty abort terminal original writer differs')
+    require(read_upload_config_bytes(archived,0o600,4096)==intent_raw
+            and read_upload_config_bytes(receipt_path,0o600,16384)==receipt_raw
+            and not _nfs_profile_present(checkpoint_intent()),'empty abort terminal evidence changed')
+    fsync_dir(archived.parent)
+    if state==('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED'):
+        publish_status(identity,'STOP','ROLLBACK',deps,'BACKUP_FAILED')
+    return True
+
+
 def nfs_append_precapture_abort(config,deps,descriptors,entry):
     """Explicit resume of the narrow pre-stop failure: no backup or DB cutover.
     All original services must still be healthy and unchanged. Never handles
@@ -5476,7 +5745,10 @@ def recover_checkpoint(
                     and _nfs_profile_present(directory)):
                 verify_deployment_parents(directory)
                 verify_deployment_directory(directory,evidence=True)
-                if set(p.name for p in directory.iterdir())=={'capture.json'}:
+                checkpoint_files=set(p.name for p in directory.iterdir())
+                if not checkpoint_files:
+                    return nfs_append_empty_precapture_abort(config,deps,descriptors,entry)
+                if checkpoint_files=={'capture.json'}:
                     return nfs_append_precapture_abort(config,deps,descriptors,entry)
             # Durable SSD recovery is separate from the legacy activator.
             if journal_exists():
@@ -5573,7 +5845,8 @@ def recover_checkpoint(
             # Lost reply after archival must not erase the proven terminal STOP.
             if resume and not _nfs_profile_present(checkpoint_intent()):
                 try:
-                    if replay_nfs_append_precapture_terminal(config,deps,descriptors,identity):
+                    if (replay_nfs_append_empty_terminal(config,deps,descriptors,identity)
+                            or replay_nfs_append_precapture_terminal(config,deps,descriptors,identity)):
                         return True
                 except Exception:
                     pass  # unproved archived authority remains manual review
@@ -5676,20 +5949,26 @@ def install_signed_bundle(config, deps, descriptors, identity, installed, *, ssd
 
         reason = 'CATALOG_INVALID'
         publish_status(identity, 'RUNNING', 'FETCH_MANIFEST', deps)
-        entry = highest_release(load_release_catalog(config, deps, key, deployment), installed)
+        with timed_update_stage('FETCH_MANIFEST'):
+            entry = highest_release(load_release_catalog(config, deps, key, deployment), installed)
         reason = 'CANDIDATE_CHANGED'
         require(entry is not None and entry['manifestSha256'] == identity, 'requested release is no longer offered')
 
         reason = 'INCOMPATIBLE_DEPLOYMENT'
         publish_status(identity, 'RUNNING', 'STAGE_DEPLOYMENT', deps)
-        candidate, _, _, staged, refs, _ = stage_release(
-            config, deps, key, deployment, installed, entry,
-            **({} if upload is None else {'qualified_ssd_source': upload}))
-        if upload is None:
-            cleanup_failed_retention()
-        qualify_staged_images(config, deps, candidate, staged, refs)
-        check_staged_postgres(config, deps, compatibility, refs,
-                             **({} if upload is None else {'upload_receipt': upload}))
+        with timed_update_stage('STAGE_DEPLOYMENT'):
+            candidate, _, _, staged, refs, _ = stage_release(
+                config, deps, key, deployment, installed, entry,
+                **({} if upload is None else {'qualified_ssd_source': upload}))
+            if upload is None:
+                cleanup_failed_retention()
+        report_update_phase(identity, deps, 'VERIFY_IMAGES')
+        with timed_update_stage('VERIFY_IMAGES'):
+            qualify_staged_images(config, deps, candidate, staged, refs)
+        report_update_phase(identity, deps, 'CHECK_COMPATIBILITY')
+        with timed_update_stage('CHECK_COMPATIBILITY'):
+            check_staged_postgres(config, deps, compatibility, refs,
+                                 **({} if upload is None else {'upload_receipt': upload}))
     except Exception as error:
         if getattr(error, 'code', '') in ('INVALID_MIGRATION_HISTORY', 'MIGRATION_HISTORY_CHANGED'):
             reason = 'INCOMPATIBLE_MIGRATIONS'
@@ -6046,6 +6325,11 @@ def rollback_names(backup_id):
 
 
 def verify_rollback_artifact(path, expected_size, expected_digest):
+    with timed_update_stage('CHECKPOINT_HASH', bytes_count=expected_size):
+        return _verify_rollback_artifact_bytes(path, expected_size, expected_digest)
+
+
+def _verify_rollback_artifact_bytes(path, expected_size, expected_digest):
     deadline = time.monotonic() + resource_duration(
         expected_size, MIB,
     )
@@ -7619,15 +7903,20 @@ def drive_ssd_forward_startup(config, deps, public_der, entry, descriptors, reco
     current = dict(entry)
     for phase in SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(current['step']):]:
         require(current['step'] == phase, 'SSD forward phase changed')
-        proof = verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
         if phase == 'COMPLETE':
+            verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
             return current
-        require(reconcile[phase](dict(current), json.loads(canonical(proof))) is True,
-                'SSD forward phase not confirmed: ' + phase)
-        require(verify_ssd_forward_startup(config, deps, public_der, current, descriptors) == proof,
-                'SSD forward authority changed during phase: ' + phase)
-        current = advance_ssd_forward_journal(
-            current, SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(phase) + 1], descriptors)
+        report_update_phase(current['candidate'], deps, {
+            'DATABASE': 'START_DATABASE', 'APPLICATION': 'START_SERVICES', 'INGRESS': 'START_INGRESS',
+        }[phase])
+        with timed_update_stage('SSD_FORWARD_' + phase):
+            proof = verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
+            require(reconcile[phase](dict(current), json.loads(canonical(proof))) is True,
+                    'SSD forward phase not confirmed: ' + phase)
+            require(verify_ssd_forward_startup(config, deps, public_der, current, descriptors) == proof,
+                    'SSD forward authority changed during phase: ' + phase)
+            current = advance_ssd_forward_journal(
+                current, SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(phase) + 1], descriptors)
     raise Refusal('SSD forward transaction ended without COMPLETE')
 
 
@@ -7843,8 +8132,14 @@ def reconcile_ssd_forward_application(config, deps, public_der, entry, descripto
     authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
     roles = ssd_candidate_app_roles(config, deps, authority)
     for role in roles:
-        reconcile_bound_ssd_service(config, deps, public_der, entry, descriptors, role)
-    return bool(verify_ssd_application_ready(config, deps, public_der, entry, descriptors))
+        phase = {'preview-worker': 'START_PREVIEW_WORKER', 'backend': 'START_BACKEND',
+                 'frontend': 'START_FRONTEND'}[role]
+        report_update_phase(entry['candidate'], deps, phase)
+        with timed_update_stage(phase):
+            reconcile_bound_ssd_service(config, deps, public_der, entry, descriptors, role)
+    report_update_phase(entry['candidate'], deps, 'VERIFY_APPLICATION')
+    with timed_update_stage('VERIFY_APPLICATION'):
+        return bool(verify_ssd_application_ready(config, deps, public_der, entry, descriptors))
 
 
 def reconcile_ssd_forward_ingress(config, deps, public_der, entry, descriptors):
@@ -8035,8 +8330,11 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
                 'SSD historical terminal receipt does not match installed generation')
         return True
 
-    binding, payload, previous, candidate, old_payload = qualify_ssd_terminal_state(
-        config, deps, public_der, entry, descriptors, retired=retired, published=published)
+    report_update_phase(entry['candidate'], deps, 'VERIFY_HEALTH')
+    with timed_update_stage('VERIFY_HEALTH'):
+        binding, payload, previous, candidate, old_payload = qualify_ssd_terminal_state(
+            config, deps, public_der, entry, descriptors, retired=retired, published=published)
+    report_update_phase(entry['candidate'], deps, 'COMMIT_STATE')
     marker = CONFIG_PATH.parent / 'maintenance' / 'maintenance.inhibit'
     body = (canonical(binding) + '\n').encode()
     original_result = (previous, old_payload)
@@ -8119,7 +8417,9 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
     clear_checkpoint_intent()
     require(not os.path.lexists(checkpoint_intent()), 'SSD terminal checkpoint retirement failed')
     if os.path.lexists(site_edge_active_path()):
-        try: open_active_site_edge(config,deps,descriptors)
+        try:
+            with timed_update_stage('PUBLIC_READY'):
+                open_active_site_edge(config,deps,descriptors)
         except (Refusal,OSError,subprocess.SubprocessError):
             print('SITE_EDGE_READY_RETRY',file=sys.stderr)
     return True
@@ -8148,11 +8448,14 @@ def execute_bound_ssd_forward_transaction(config, deps, public_der, identity, de
             'SSD forward driver refuses foreign or rolling-back transaction')
     if not os.path.lexists(ssd_terminal_receipt_path(entry)):
         if entry['step'] == 'DEPLOY':
-            entry = transition_ssd_pre_database_deployment(
-                config, deps, public_der, entry, descriptors)
-            entry = publish_ssd_database_boundary(config, deps, public_der, entry, descriptors)
+            report_update_phase(identity, deps, 'APPLY_DEPLOYMENT')
+            with timed_update_stage('APPLY_DEPLOYMENT'):
+                entry = transition_ssd_pre_database_deployment(
+                    config, deps, public_der, entry, descriptors)
+                entry = publish_ssd_database_boundary(config, deps, public_der, entry, descriptors)
         entry = drive_ssd_candidate_to_completion(config, deps, public_der, entry, descriptors)
-    return finalize_ssd_candidate(config, deps, public_der, entry, descriptors)
+    with timed_update_stage('FINALIZE'):
+        return finalize_ssd_candidate(config, deps, public_der, entry, descriptors)
 
 
 def qualify_ssd_rollback_restart(config, deps, public_der, entry, descriptors, *, running=False):
@@ -9510,9 +9813,10 @@ def complete_ssd_checkpoint_transaction(config, deps, descriptors, installed, de
                                        candidate_lock=candidate)
             database_bytes = database_size(config, deps, upload_receipt=upload)
             dump = directory / ('homecloud_db_' + backup['backup_id'] + '.sql.gz')
-            validate_db(docker_prefix(config), refs['db'], dump,
-                        lambda rows: check_history(installed, rows),
-                        database_bytes=database_bytes, restore_timeout=plan['restore_seconds'])
+            with timed_update_stage('RESTORE_PROBE'):
+                validate_db(docker_prefix(config), refs['db'], dump,
+                            lambda rows: check_history(installed, rows),
+                            database_bytes=database_bytes, restore_timeout=plan['restore_seconds'])
             root_fence()
             validated = dict(admission)
 
@@ -9555,6 +9859,7 @@ def complete_ssd_checkpoint_transaction(config, deps, descriptors, installed, de
 
 
 SSD_DRAIN_HANDOFF_PROTOCOL = 'ssd-drain-private-fd-v1'
+SSD_APPEND_CHECKPOINT_DRAIN_TIMEOUT = 120
 SSD_UPDATE_ADMISSION_LOCK_KEY = 1792832600  # backend/src/uploads/ssd-update-admission.ts
 
 
@@ -9566,9 +9871,11 @@ class SSDDrainPostgresSession:
     All SQL here is constant, read-only apart from advisory locks/settings.
     """
 
-    def __init__(self, argv, env, deadline, *, external=False, append=False):
+    def __init__(self, argv, env, deadline, *, external=False, append=False, management=False, management_restore=False):
         self.external = external
         self.append = append
+        self.management = management
+        self.management_restore = management_restore
         require(time.monotonic() < deadline, 'SSD drain connection deadline expired')
         self.process = subprocess.Popen(
             argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -9641,6 +9948,10 @@ class SSDDrainPostgresSession:
                "WHERE state IN ('capturing','prepared','uncertain'))"
                if getattr(self, 'external', False) else "")
             + (" OR EXISTS (SELECT 1 FROM public.nfs_append_operations WHERE phase IS NULL OR phase NOT IN ('done','cancelled'))" if getattr(self,'append',False) else "")
+            + (" OR EXISTS (SELECT 1 FROM public.external_library_management_operations WHERE phase IS NULL OR phase NOT IN ('reconciled','rejected')) OR EXISTS (SELECT 1 FROM public.external_libraries WHERE management_pending IS NOT NULL)"
+               if getattr(self,'management',False) else "")
+            + (" OR EXISTS (SELECT 1 FROM public.external_library_management_operations) OR EXISTS (SELECT 1 FROM public.external_library_management_refusals) OR EXISTS (SELECT 1 FROM public.external_libraries WHERE management_enabled)"
+               if getattr(self,'management_restore',False) else "")
             + " THEN 'busy' ELSE 'idle' END", deadline)
         require(value in (b'busy', b'idle'), 'invalid SSD drain writer state')
         return value.decode('ascii')
@@ -9661,7 +9972,7 @@ class SSDDrainPostgresSession:
             self.process.stdout.close()
 
 
-def bind_ssd_drain_session(config, deps, installed, project, upload, *, site_edge=False):
+def bind_ssd_drain_session(config, deps, installed, project, upload, *, site_edge=False, management_restore=False):
     """Provide one exact installed PostgreSQL target, not update admission.
 
     Site-edge enrollment explicitly reuses the same shared upload admission lock
@@ -9704,6 +10015,9 @@ def bind_ssd_drain_session(config, deps, installed, project, upload, *, site_edg
         external = qualified_external_compose(config, installed)
         options = {'external': True} if external is not None else {}
         if external_binding_has_append(external):options['append']=True
+        if 'ExternalLibraryManagement1792834000000' in installed.get('schema_migrations', []):
+            options['management']=True
+            if management_restore: options['management_restore']=True
         return SSDDrainPostgresSession(argv, compose_env(config), deadline, **options)
 
     return open_session, confirm_runtime
@@ -9843,6 +10157,14 @@ def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase,
         finally:
             active = False
 
+def checkpoint_drain_options(external):
+    # Only signed v3 checkpoints have the extra generation receipt and exact
+    # writer retirement. Keep the existing default for other checkpoints and
+    # for the independent ordinary backup/restore admission path.
+    return ({'timeout': SSD_APPEND_CHECKPOINT_DRAIN_TIMEOUT}
+            if external_binding_has_append(external) else {})
+
+
 
 def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs, *, ssd_forward=False):
     require(
@@ -9907,9 +10229,9 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             cleanup_failed_retention()
 
         options = {'upload_receipt': upload} if ssd else {}
-        plan = plan_update_resources(
-            config, deps, identity, staged, **options,
-        )
+        report_update_phase(identity, deps, 'PREPARE_RESOURCES')
+        with timed_update_stage('PREPARE_RESOURCES'):
+            plan = plan_update_resources(config, deps, identity, staged, **options)
 
     except Exception as error:
         reason = (
@@ -9936,10 +10258,14 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
         started = time.monotonic()
 
         if ssd:
-            project, _ = verify_recovery_runtime(config, key, signed_updates=True)
-            factory, confirm_runtime = bind_ssd_drain_session(
-                config, deps, installed, project, upload)
-            with ssd_update_drain(factory, confirm_runtime) as confirm_idle:
+            report_update_phase(identity, deps, 'DRAIN_UPLOADS')
+            with ExitStack() as drain:
+                with timed_update_stage('DRAIN_UPLOADS'):
+                    project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+                    factory, confirm_runtime = bind_ssd_drain_session(
+                        config, deps, installed, project, upload)
+                    confirm_idle = drain.enter_context(ssd_update_drain(
+                        factory, confirm_runtime, **checkpoint_drain_options(external)))
                 phases = iter(('before-intent', 'before-stop', 'writers-fenced'))
                 seen = []
 
@@ -9954,22 +10280,26 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
                         retire_qualified_append_generation(config,deps,installed,project,external,confirm_idle)
                     seen.append(phase)
 
-                backup = checkpoint_call(
-                    config, key, deployment, installed,
-                    descriptors, identity, 'capture', plan=plan,
-                    allow_ssd_capture=True, drain_handoff=handoff, expected_external=external)
+                with timed_update_stage('BACKUP'):
+                    backup = checkpoint_call(
+                        config, key, deployment, installed,
+                        descriptors, identity, 'capture', plan=plan,
+                        allow_ssd_capture=True, drain_handoff=handoff, expected_external=external)
                 require(seen == ['before-intent', 'before-stop', 'writers-fenced']
                         and os.path.lexists(checkpoint_intent()),
                         'SSD drain checkpoint handoff did not complete')
 
         else:
-            backup = checkpoint_call(config, key, deployment, installed,
-                                     descriptors, identity, 'capture', plan=plan)
+            with timed_update_stage('BACKUP'):
+                backup = checkpoint_call(config, key, deployment, installed,
+                                         descriptors, identity, 'capture', plan=plan)
 
+        report_update_phase(identity, deps, 'VERIFY_BACKUP')
         if ssd:
-            complete_ssd_checkpoint_transaction(
-                config, deps, descriptors, installed, deployment, key,
-                candidate, staged, refs, upload, backup, plan, validate_db, check_history)
+            with timed_update_stage('VERIFY_BACKUP'):
+                complete_ssd_checkpoint_transaction(
+                    config, deps, descriptors, installed, deployment, key,
+                    candidate, staged, refs, upload, backup, plan, validate_db, check_history)
             pending = read_bundle_journal(ssd_recovery=True)
             require(pending is not None and pending['candidate'] == identity,
                     'SSD cutover journal missing')
@@ -10013,12 +10343,13 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
 
         started = time.monotonic()
 
-        validate_db(
-            docker_prefix(config), refs['db'], dump,
-            lambda rows: check_history(installed, rows),
-            database_bytes=db_bytes,
-            restore_timeout=plan['restore_seconds'],
-        )
+        with timed_update_stage('RESTORE_PROBE'):
+            validate_db(
+                docker_prefix(config), refs['db'], dump,
+                lambda rows: check_history(installed, rows),
+                database_bytes=db_bytes,
+                restore_timeout=plan['restore_seconds'],
+            )
 
         restore_ms = max(
             1, int((time.monotonic() - started) * 1000),
@@ -10293,7 +10624,8 @@ def resume_ssd(deps, *, channel):
             require(not _nfs_profile_present(checkpoint_intent()) and not journal_exists(),
                     'SSD resume missing bound checkpoint with active authority')
             status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
-            require(replay_nfs_append_precapture_terminal(config,deps,descriptors,status.get('manifestSha256')),
+            require(replay_nfs_append_empty_terminal(config,deps,descriptors,status.get('manifestSha256'))
+                    or replay_nfs_append_precapture_terminal(config,deps,descriptors,status.get('manifestSha256')),
                     'SSD resume requires bound checkpoint or exact archived abort')
             return True
         require(intent.get('upload_contract', {}).get('mode') == 'on',
@@ -13943,7 +14275,8 @@ def close_active_site_edge(config,deps,*,lock_fds=None):
     if lock_fds is not None: verify_ssd_rollback_locks(lock_fds)
     handler=SignedSiteEdgeHandoff(config,deps,lock_fds)
     actual=start_active_site_edge(config,deps,edge,handler)
-    handler.close_outer_and_probe(edge['intent'],edge,actual)
+    with timed_update_stage('PUBLIC_CLOSE'):
+        handler.close_outer_and_probe(edge['intent'],edge,actual)
     return True
 
 
@@ -14224,6 +14557,96 @@ def create_marker(identity, archive_name):
             os.unlink(temporary)
 
 
+def archive_path_proven_absent(path):
+    """Only ENOENT below a verified existing ancestor proves no owned work.
+
+    Do not let lexists()/exists() turn an inaccessible or symlinked parent
+    into a positive absence proof for the timer shortcut.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        parent = path.parent
+        while True:
+            try:
+                verify_deployment_directory(parent)
+            except FileNotFoundError:
+                require(parent != parent.parent, 'archive state root missing')
+                parent = parent.parent
+                continue
+            verify_deployment_parents(parent)
+            return True
+    # Retention pairs can be incomplete, but a present unsafe member is
+    # still ambiguous rather than evidence for the shortcut.
+    verify_deployment_parents(path)
+    require(info.st_uid == ROOT_UID and not stat.S_IMODE(info.st_mode) & 0o7022,
+            'unsafe present archive state')
+    if stat.S_ISDIR(info.st_mode):
+        verify_deployment_directory(path)
+    else:
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                'unsafe present archive state')
+    return False
+
+
+def ssd_archive_no_work(config, descriptors, identity):
+    """Read-only fast path: no receipt rotation or eligible retention work.
+
+    This is not a runtime qualification, does not cache authority, and may
+    not authorize any repair, deletion, or publication. Uncertain observations
+    retain the normal qualified archive path. The caller still reconciles the
+    NFS writer, site edge, and separately qualified release discovery.
+    """
+    try:
+        # The request directory is intentionally group-writable by the
+        # backend. Validate its exact installer contract instead of treating
+        # an inaccessible parent as an absent request.
+        for directory in (BASE_DIR, BASE_DIR / 'status'):
+            verify_deployment_parents(directory)
+            verify_deployment_directory(directory)
+        inbox = BASE_DIR / 'inbox'
+        info = inbox.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == ROOT_UID
+                and info.st_gid == GID and stat.S_IMODE(info.st_mode) == 0o770
+                and inbox.resolve(strict=True) == inbox, 'unsafe archive inbox')
+        if hasattr(os, 'listxattr'):
+            require(not any(attr in ('system.posix_acl_access', 'system.posix_acl_default')
+                            for attr in os.listxattr(inbox, follow_symlinks=False)),
+                    'unsafe archive inbox ACL')
+        pending = (journal_path(), checkpoint_intent(), BASE_DIR / 'status/current.json',
+                   BASE_DIR / 'status/archiving.json', ssd_retention_path(),
+                   failed_retention_path(), retention_registry_path(), site_edge_pending_path(),
+                   nas_pending_state())
+        if not all(archive_path_proven_absent(path) for path in pending):
+            return False
+        try:
+            (inbox / 'request.json').lstat()
+            return False
+        except FileNotFoundError:
+            require(os.path.samestat(info, inbox.lstat()), 'archive inbox changed')
+        verify_ssd_retention_idle(descriptors)
+
+        def missing_pair(candidate):
+            paths = (*ssd_retention_roots(config, candidate).values(),
+                     ssd_terminal_receipt_path({'candidate': candidate}),
+                     ssd_retired_journal_path({'candidate': candidate}))
+            return any([archive_path_proven_absent(path) for path in paths])
+
+        # Mirror cleanup_ssd_retention's no-registry/no-predecessor decision.
+        # A present retired journal is still validated exactly; if it is
+        # invalid/uncertain the normal qualification/retry path handles it.
+        if not missing_pair(identity):
+            entry, _ = read_ssd_retired_entry(identity)
+            if not missing_pair(entry['previous']):
+                return False
+        # A backend can submit a request without taking the host's locks.
+        # Recheck the idle barrier after retention discovery as well.
+        verify_ssd_retention_idle(descriptors)
+        return True
+    except (Refusal, OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def archive(deps, *, ssd_channel=None):
     """Rotate a terminal receipt so the next self-service request is admitted.
 
@@ -14272,7 +14695,13 @@ def archive(deps, *, ssd_channel=None):
             installed, installed_payload = read_installed_lock()
             key = load_public_key()
             deployment, payload = verify_local_deployment(config, deps, key)
-            require(payload == installed_payload, 'SSD installed signature differs from deployment')
+            require((deployment, payload) == (installed, installed_payload),
+                    'SSD installed signature differs from deployment')
+            if ssd_archive_no_work(config, lock_fds, installed['manifest_sha256']):
+                # No receipt/retention action can follow this branch. Site
+                # edge recovery retains its full signed/healthy boot checks.
+                maybe_reconcile_site_edge_after_archive(deps,lock_fds)
+                return
             project, _ = verify_recovery_runtime(config, key, signed_updates=True)
             upload = require_qualified_ssd_update_source(config, deps, installed, deployment, project)
         else:
@@ -15001,6 +15430,21 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
     identities = set()
     evidence = {}
 
+    def compose_hash_snapshot():
+        hashes = {}
+        for line in readonly('config', '--hash', '*').splitlines():
+            fields = line.split()
+            require(len(fields) == 2 and fields[0] in services and fields[0] not in hashes
+                    and re.fullmatch(r'[a-f0-9]{64}', fields[1]), 'invalid recovery Compose hash snapshot')
+            hashes[fields[0]] = fields[1]
+        require(set(hashes) == set(services), 'incomplete recovery Compose hash snapshot')
+        return hashes
+
+    # Compose --hash renders the same complete project for each role. Batch
+    # multiple roles in two fresh, independently checked snapshots instead of
+    # rendering the complete project twice per role. No persisted cache and
+    # no change to single-role forward/recovery validation.
+    initial_hashes = compose_hash_snapshot() if upload_receipt is not None and len(roles) > 1 else None
     for role in roles:
         service = services[role]
 
@@ -15090,7 +15534,8 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
                 + role + ': ' + key,
             )
 
-        config_hash = readonly('config', '--hash', role).split()
+        config_hash = ([role, initial_hashes[role]] if initial_hashes is not None
+                       else readonly('config', '--hash', role).split())
 
         require(
             len(config_hash) == 2
@@ -15170,8 +15615,12 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
         for role, proof in evidence.items():
             require(readonly('ps', '--all', '-q', role) == proof['container_id'],
                     'upload runtime container changed during inspection: ' + role)
-            require(readonly('config', '--hash', role).split() == [role, proof['config_hash']],
-                    'upload runtime config changed during inspection: ' + role)
+            if initial_hashes is None:
+                require(readonly('config', '--hash', role).split() == [role, proof['config_hash']],
+                        'upload runtime config changed during inspection: ' + role)
+        if initial_hashes is not None:
+            require(compose_hash_snapshot() == initial_hashes,
+                    'upload runtime config changed during inspection')
         if forward_database:
             after = verify_ssd_forward_db_state(
                 config, deps, docker, evidence['db']['container_id'],
@@ -15798,7 +16247,7 @@ def run_ordinary_writer_producer(window,deps,*,action,generation):
             and callable(transport.get('open_ssd_drain_channel'))
             and callable(transport.get('run_helper_process')),
             'signed ordinary writer transport unavailable')
-    factory, confirm_runtime = bind_ssd_drain_session(config,deps,installed,project,upload)
+    factory, confirm_runtime = bind_ssd_drain_session(config,deps,installed,project,upload, **({'management_restore':True} if action=='restore' and 'ExternalLibraryManagement1792834000000' in installed.get('schema_migrations',[]) else {}))
     marker = CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
     captured_marker = None
 
@@ -17130,7 +17579,8 @@ class SignedExternalReplacement:
         known = self.binding['role_ids']
         database = known['db']
         factory = lambda deadline: SSDDrainPostgresSession(
-            replacement_psql(self.config, database), compose_env(self.config), deadline, external=True)
+            replacement_psql(self.config, database), compose_env(self.config), deadline, external=True,
+            **({'management':True,'management_restore':True} if 'ExternalLibraryManagement1792834000000' in self.lock.get('schema_migrations',[]) else {}))
 
         def prove_drain():
             self.prove_signed()

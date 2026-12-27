@@ -233,3 +233,12 @@
 }
 
 .ql-command[aria-disabled=true] { color: var(--text-disabled); cursor: default; }
+
+/* File titlebar shares the neutral circular control used by external preview.
+   Reader-bar options keep their distinct compact/segmented layout. */
+.ux-v2 .ql-window .ql-titlebar .liquid-icon-control {
+  width:var(--control-size);min-width:var(--control-size);height:var(--control-size);
+  border-radius:50%;background:var(--control-neutral-rest);border:1px solid transparent;box-shadow:none;
+}
+.ux-v2 .ql-window .ql-titlebar .liquid-icon-control:not(:disabled):is(:hover,:focus-visible) {background:var(--control-neutral-hover);border-color:transparent;}
+.ux-v2 .ql-window .ql-titlebar .liquid-icon-control > svg {width:var(--control-icon-size);height:var(--control-icon-size);}

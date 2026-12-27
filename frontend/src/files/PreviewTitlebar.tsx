@@ -1,6 +1,7 @@
 import type { RefObject } from 'react'
 
 import { Icon } from '../ui/Icon'
+import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 
 type TitlebarProps = {
   fileName: string
@@ -55,17 +56,15 @@ export function PreviewTitlebar({
         : <span className="ql-identity" title={fileName}>{identity}</span>}
     </h3>
     {(canExpand || canDownload) && <div role="group" aria-label={documentLabel} className="ql-file-actions">
-      {canExpand && <button className="ql-command" type="button" onClick={onExpand}
+      {canExpand && <button className="ql-command liquid-icon-control" type="button" onClick={onExpand}
         aria-pressed={expanded} aria-label={expanded ? 'Свернуть' : 'На весь экран'} title={expanded ? 'Свернуть' : 'На весь экран'}>
         <Icon name={expanded ? 'fullscreen-exit' : 'fullscreen'} />
       </button>}
-      {canDownload && <button className="ql-command" type="button" disabled={downloadBusy} onClick={onDownload}
+      {canDownload && <button className="ql-command liquid-icon-control" type="button" disabled={downloadBusy} onClick={onDownload}
         aria-label={downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'} title={downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}>
         <Icon name="download" />
       </button>}
     </div>}
-    <button className="ql-command ql-close" aria-label="Закрыть просмотр" title="Закрыть просмотр" type="button" ref={closeRef} onClick={onClose}>
-      <Icon name="close" />
-    </button>
+    <LiquidCloseButton className="ql-command ql-close" aria-label="Закрыть просмотр" ref={closeRef} onClick={onClose} />
   </header>
 }

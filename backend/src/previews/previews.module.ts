@@ -1,3 +1,4 @@
+import { ActivityModule } from "../activity/activity.module";
 import { Module } from "@nestjs/common";
 import { getRepositoryToken, TypeOrmModule } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
@@ -11,7 +12,7 @@ import { StorageModule } from "../storage/storage.module";
 import { AuthModule } from "../auth/auth.module";
 
 @Module({
-  imports: [TypeOrmModule.forFeature([FileEntity]), StorageModule, AuthModule],
+  imports: [TypeOrmModule.forFeature([FileEntity]), StorageModule, AuthModule, ActivityModule],
   providers: [
     { provide: PreviewMedia, useFactory: (files: Repository<FileEntity>, storage: StorageService) =>
       new PreviewMedia(new PreviewSources(files, storage)), inject: [getRepositoryToken(FileEntity), StorageService] },

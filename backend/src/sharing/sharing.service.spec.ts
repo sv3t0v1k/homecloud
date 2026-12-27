@@ -40,6 +40,7 @@ describe("SharingService - Authorization Boundary", () => {
 
     mockShareLinkRepository.manager = {
       transaction: async (run: (manager: unknown) => Promise<unknown>) => run({
+        queryRunner: {isTransactionActive:true},
         query: jest.fn(async (sql: string) => {
           if (sql.includes("AS live")) {
             const share = await mockShareLinkRepository.findOne();

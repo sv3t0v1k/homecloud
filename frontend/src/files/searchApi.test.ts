@@ -7,6 +7,19 @@ const originalAdapter = apiClient.defaults.adapter
 afterEach(() => { apiClient.defaults.adapter = originalAdapter })
 
 describe('search input and API boundary', () => {
+  it('accepts a canonical filter-only URL and sends exact bytes without a name', async () => {
+    const filters = { type: 'video' as const, minBytes: '9007199254740993', modifiedFrom: '2026-11-01T00:00:00.000Z' }
+    expect(parseSearchLocation(new URLSearchParams('minBytes=9007199254740993&type=video&modifiedFrom=2026-11-01T00%3A00%3A00.000Z&offset=20')))
+      .toEqual({ query: null, filters, offset: 20, error: null })
+    apiClient.defaults.adapter = async config => {
+      expect(config.params).toEqual({ ...filters, limit: 20, offset: 20 })
+      return { config, status: 200, statusText: 'OK', headers: new AxiosHeaders(), data: { success: true, data: { files: [], folders: [], limit: 20, offset: 20, hasMore: false } } }
+    }
+    await expect(searchFiles(null, 20, undefined, filters)).resolves.toMatchObject({ offset: 20 })
+  })
+  it.each(['q=ab&type=bad', 'q=ab&ext=pdf&ext=txt', 'q=ab&minBytes=9223372036854775808', 'q=ab&minBytes=2&maxBytes=1', 'q=ab&modifiedFrom=2026-02-30T00:00:00.000Z', 'q=ab&type=folder&minBytes=0'])('rejects invalid filters %s', value => {
+    expect(parseSearchLocation(new URLSearchParams(value))).toMatchObject({ error: expect.any(String) })
+  })
   it('uses the safe endpoint envelope, fixed page size and AbortSignal', async () => {
     const controller = new AbortController()
     apiClient.defaults.adapter = async (config) => {

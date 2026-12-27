@@ -668,6 +668,12 @@ recovery_storage_assert_clean || { err "Retained restore artifacts; publication 
 docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" \
   < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null \
   || { err "Pending SSD/copy state or unavailable recovery guard; publication refused"; exit 1; }
+# Retained and corresponding current versions must exist in the exact
+# staged archive with their verified SHA-256, before publishing the backup.
+python3 -B "$SCRIPT_DIR/restore_storage.py" version-manifest-sql \
+  | docker compose exec -T db psql -X -qAt -v ON_ERROR_STOP=1 -v archive_root="$RECOVERY_STORAGE_TARGET" -U "$DB_USER" -d "$DB_NAME" \
+  | python3 -B "$SCRIPT_DIR/restore_storage.py" verify-version-archive "$STAGING_STOR" \
+  || { err "Retained generation storage archive mismatch; publication refused"; exit 1; }
 log "  All staging artifacts verified: OK"
 
 # ---------------------------------------------------------------------------

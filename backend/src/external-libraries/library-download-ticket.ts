@@ -9,6 +9,7 @@ type TicketTarget = {
   file: string;
   favoriteVersion?: string;
   nfsVersion?: string;
+  localIdentity?: string;
 };
 type Ticket = TicketTarget & { expiresAt: number; digest: Buffer };
 
@@ -27,6 +28,7 @@ export class LibraryDownloadTickets {
     now = Date.now(),
     favoriteVersion?: string,
     nfsVersion?: string,
+    localIdentity?: string,
   ) {
     let count = 0;
     for (const [id, ticket] of this.tickets) {
@@ -46,6 +48,7 @@ export class LibraryDownloadTickets {
       file,
       ...(favoriteVersion !== undefined ? { favoriteVersion } : {}),
       ...(nfsVersion !== undefined ? { nfsVersion } : {}),
+      ...(localIdentity !== undefined ? { localIdentity } : {}),
       expiresAt: now + libraryDownloadTtlMs,
       digest: ticketDigest(secret),
     });
@@ -74,6 +77,9 @@ export class LibraryDownloadTickets {
       file: ticket.file,
       ...(ticket.nfsVersion !== undefined
         ? { nfsVersion: ticket.nfsVersion }
+        : {}),
+      ...(ticket.localIdentity !== undefined
+        ? { localIdentity: ticket.localIdentity }
         : {}),
       ...(ticket.favoriteVersion !== undefined
         ? { favoriteVersion: ticket.favoriteVersion }

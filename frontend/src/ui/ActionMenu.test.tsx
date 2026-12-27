@@ -6,6 +6,22 @@ import { ActionMenu } from './ActionMenu'
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
+describe('workspace primary action contract', () => {
+  it('uses the single shared Add trigger and exposes only supplied actions', async () => {
+    const upload = vi.fn()
+    render(<ActionMenu label="Добавить" triggerLabel="Добавить" items={[{label:'Загрузить файл',icon:'upload',onSelect:upload}]} />)
+    const trigger = screen.getByRole('button', {name:'Добавить'})
+    expect(trigger).toHaveClass('button--primary', 'workspace-add-button')
+    expect(trigger.querySelector('svg.lucide-plus')).not.toBeNull()
+    await userEvent.setup().click(trigger)
+    expect(screen.getAllByRole('menuitem')).toHaveLength(1)
+    expect(screen.queryByRole('menuitem', {name:'Новая папка'})).toBeNull()
+    await userEvent.setup().click(screen.getByRole('menuitem', {name:'Загрузить файл'}))
+    expect(upload).toHaveBeenCalledTimes(1)
+    expect(trigger).toHaveFocus()
+  })
+})
+
 describe('ActionMenu keyboard exit', () => {
   it.each([
     { shift: false, destination: 'После меню' },
