@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
 import type { EntityManager } from "typeorm";
-import { SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
+import { LEGACY_UPLOAD_WORKSPACE_ID, SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 import { canAddStorageBytes, readStorageCommitments } from "../storage/storage-accounting";
 import { LEGACY_STORAGE_ID, validateObjectKey } from "../storage/storage-placement";
 import { assertVisibleAncestors } from "./file-visibility";
+
+export interface ReplacementAdmission { fileId: number; expectedGeneration: string | null }
+export const FILE_VERSION_PUBLICATION = Symbol("FILE_VERSION_PUBLICATION");
 
 interface VersionRequest {
   requestId: string;
@@ -90,7 +93,7 @@ async function generation(manager: EntityManager,file: ManagedFile): Promise<str
   return row.contentGeneration;
 }
 /** Admission primitive called only inside the transaction that creates the owner
- * SSD session and reserves its entire byte size. Never reserve a foreign session,
+ * ordinary upload session and reserves its entire byte size. Never reserve a foreign session,
  * and never evict history implicitly. Lifecycle hooks must be wired before use. */
 export async function reserveFileReplacement(manager: EntityManager, request: ReplacementRequest): Promise<OperationReceipt> {
   validRequest(manager,request);
@@ -101,7 +104,7 @@ export async function reserveFileReplacement(manager: EntityManager, request: Re
   if (prior) return prior;
   await guardTargetMutation(manager,request,file);
   const [session] = await manager.query(`SELECT id,filename,"parentId",origin,"workspaceId",status,"expectedSha256" FROM upload_sessions WHERE id=$1 AND "userId"=$2`,[request.sessionId,request.userId]);
-  if (!session || session.origin!=="owner" || session.workspaceId!==SSD_UPLOAD_WORKSPACE_ID ||
+  if (!session || session.origin!=="owner" || ![SSD_UPLOAD_WORKSPACE_ID,LEGACY_UPLOAD_WORKSPACE_ID].includes(session.workspaceId) ||
     !["pending","uploading"].includes(session.status) || session.filename!==file.name || session.parentId!==file.parentId || !sha256.test(session.expectedSha256 ?? ""))
     throw new NotFoundException("Replacement upload unavailable");
   const [history] = await manager.query(`SELECT count(*)::text AS count FROM file_versions WHERE "fileId"=$1`,[file.id]);
@@ -163,14 +166,14 @@ interface ReplacementPublication {
   uploadId: string;
 }
 /** Called only under the existing owning session/user transaction at the
- * SSD reservation and publication boundaries. Nothing is visible before commit. */
+ * managed reservation and publication boundaries. Nothing is visible before commit. */
 export async function lockedReplacementTarget(manager: EntityManager, session: {
   id: number; userId: number; parentId: number | null; filename: string; origin: string;
 }): Promise<ReplacementTarget | undefined> {
   if (!manager.queryRunner?.isTransactionActive) throw new Error("Version publication requires transaction");
-  const [intent]=await manager.query(`SELECT id,"userId","fileId",kind,state,"expectedGeneration" FROM file_version_operations WHERE "sessionId"=$1 FOR UPDATE`,[session.id]);
+  const [intent]=await manager.query(`SELECT id,"userId","fileId",kind,state,"expectedGeneration","cancelRequested" FROM file_version_operations WHERE "sessionId"=$1 FOR UPDATE`,[session.id]);
   if (!intent) return undefined;
-  if (intent.userId!==session.userId || intent.kind!=="replace" || intent.state!=="reserved" || session.origin!=="owner")
+  if (intent.userId!==session.userId || intent.kind!=="replace" || intent.state!=="reserved" || intent.cancelRequested || session.origin!=="owner")
     conflict("FILE_VERSION_CONFLICT","Replacement upload is no longer available");
   const {file}=await lockTarget(manager,{requestId:intent.id,userId:session.userId,fileId:intent.fileId,expectedGeneration:intent.expectedGeneration});
   if (file.contentGeneration!==intent.expectedGeneration || file.name!==session.filename || file.parentId!==session.parentId)
@@ -180,17 +183,17 @@ export async function lockedReplacementTarget(manager: EntityManager, session: {
   return {...file,operationId:intent.id,expectedGeneration:intent.expectedGeneration};
 }
 
-/** The verified new object is already durable and the original SSD journal
- * is marked committed with this same logical file ID in the calling transaction.
- * SQL guard checks this exact receipt; no weaker arbitrary placement update. */
-export async function publishSsdReplacement(manager: EntityManager,target: ReplacementTarget,publication: ReplacementPublication): Promise<Record<string,unknown>> {
+/** The verified new object is already durable (legacy hard link or SSD journal)
+ * and the exact owner upload is bound to this intent. SQL guards check the
+ * matching session/journal and old generation; no arbitrary placement update. */
+export async function publishVerifiedReplacement(manager: EntityManager,target: ReplacementTarget,publication: ReplacementPublication): Promise<Record<string,unknown>> {
   if(!manager.queryRunner?.isTransactionActive) throw new Error("Version publication requires transaction");
   await manager.query(`INSERT INTO file_versions(id,"fileId","storageLocationId","relativeObjectKey","storagePath",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize")
     SELECT $1,id,"storageLocationId","relativeObjectKey","storagePath",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize" FROM files WHERE id=$2`,[randomUUID(),target.id]);
   const [file]=await manager.query(`WITH changed AS (UPDATE files SET "storageLocationId"=$2,"relativeObjectKey"=$3,"storagePath"=$4,size=$5,"mimeType"=$6,checksum=$7,"uploadId"=$8,"updatedAt"=now()
     WHERE id=$1 AND "contentGeneration"=$9 RETURNING *) SELECT * FROM changed`,[target.id,publication.storageLocationId,publication.relativeObjectKey,publication.storagePath,publication.size,publication.mimeType,publication.sha256,publication.uploadId,target.expectedGeneration]);
   if (!file || file.contentGeneration===target.expectedGeneration || !file.contentGeneration || file.contentSha256!==publication.sha256 || file.contentSize!==publication.size)
-    throw new Error("Missing verified SSD version publication");
+    throw new Error("Missing verified file version publication");
   await manager.query(`UPDATE file_version_operations SET state='committed',"resultGeneration"=$2,"updatedAt"=now() WHERE id=$1`,[target.operationId,file.contentGeneration]);
   return file;
 }

@@ -62,12 +62,83 @@ const assignmentVersionBody = assignmentBody.replace(
 );
 const previewVersionBody = previewBody.replace('BEGIN\n        IF', 'DECLARE replacement boolean;\n      BEGIN\n        IF').replace(
   'NEW."contentGeneration" := gen_random_uuid();\n          NEW."contentSha256" := NULL;\n          NEW."contentSize" := NULL;',
-  'replacement := exact_ssd_version_reassignment(OLD,NEW);\n          NEW."contentGeneration" := gen_random_uuid();\n          NEW."contentSha256" := CASE WHEN replacement THEN NEW.checksum ELSE NULL END;\n          NEW."contentSize" := CASE WHEN replacement THEN NEW.size ELSE NULL END;',
+  'replacement := exact_ssd_version_reassignment(OLD,NEW) OR exact_legacy_version_reassignment(OLD,NEW);\n          NEW."contentGeneration" := gen_random_uuid();\n          NEW."contentSha256" := CASE WHEN replacement THEN NEW.checksum ELSE NULL END;\n          NEW."contentSize" := CASE WHEN replacement THEN NEW.size ELSE NULL END;',
 );
+const cancellationBody = `
+      DECLARE eligible boolean;
+      BEGIN
+        IF OLD."fileId" IS NOT NULL OR OLD."cleanupState"<>'pending'
+          OR (to_jsonb(NEW)-ARRAY['state','cleanupState','updatedAt','cancellationBytes']) IS DISTINCT FROM
+             (to_jsonb(OLD)-ARRAY['state','cleanupState','updatedAt','cancellationBytes'])
+          THEN RAISE EXCEPTION 'Invalid SSD cancellation mutation'; END IF;
+
+        SELECT s."expiresAt"<=clock_timestamp() OR NOT l."isActive" OR l."expiresAt"<=clock_timestamp()
+          INTO eligible
+          FROM upload_sessions s JOIN share_links l ON l.id=s."shareLinkId" AND l."userId"=s."userId"
+          WHERE s.id=OLD."sessionId" AND s.origin='public' AND s."workspaceId"='99ca4521-b94d-4d54-94a8-7c207af52202'
+            AND s.status IN ('pending','uploading') AND s."userId"=OLD."userId" AND s."uploadId"=OLD."uploadId"
+            AND s."expectedSha256"=OLD."expectedSha256" AND s."tempPath"=OLD.binding->>'sourcePath'
+            AND s."workspaceId"::text=OLD.binding->>'sourceWorkspaceId'
+            AND OLD.binding->>'targetStorageId'='f2f5c4b0-8d57-4c49-9f8c-0d095b344601'
+            AND OLD.binding->>'relativeObjectKey'=OLD."userId"::text || '/' || OLD.id::text || '.ssd-finalized'
+            AND OLD.binding->>'storagePath'=(OLD.binding->>'targetRoot') || '/' || (OLD.binding->>'relativeObjectKey')
+            AND OLD.binding->>'temporaryPath'=(OLD.binding->>'targetRoot') || '/' || OLD."userId"::text || '/.' || OLD.id::text || '.assembling'
+          FOR UPDATE OF s,l;
+        IF NOT FOUND OR EXISTS (
+          SELECT 1 FROM files f WHERE (f."userId"=OLD."userId" AND f."uploadId"=OLD."uploadId")
+            OR f."storagePath" IN (OLD.binding->>'storagePath',OLD.binding->>'temporaryPath')
+            OR f."relativeObjectKey" IN (OLD.binding->>'relativeObjectKey',OLD."userId"::text || '/.' || OLD.id::text || '.assembling')
+        ) THEN RAISE EXCEPTION 'SSD cancellation requires an uncommitted public session'; END IF;
+
+        IF OLD.state IN ('assembling','verified','publishing','published') AND NEW.state='cancelling' AND NEW."cleanupState"='pending'
+          AND (OLD.state='assembling' OR NEW."cancellationBytes"=OLD."totalSize")
+          AND eligible IS TRUE THEN
+          NEW."cancellationTransaction" := pg_current_xact_id();
+          RETURN NEW;
+        END IF;
+        IF OLD.state='cancelling' AND NEW.state='cancelled' AND NEW."cleanupState"='cleaned'
+          AND OLD."cancellationBytes" IS NOT DISTINCT FROM NEW."cancellationBytes"
+          AND OLD."cancellationTransaction"<>pg_current_xact_id() THEN RETURN NEW; END IF;
+        RAISE EXCEPTION 'Invalid SSD cancellation transition';
+      END `;
+const cancellationCheckBody = `
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM upload_sessions WHERE id=NEW."sessionId" AND status='aborted'
+            AND "uploadId"=NEW."uploadId" AND "userId"=NEW."userId"
+            AND origin='public' AND "workspaceId"='99ca4521-b94d-4d54-94a8-7c207af52202'
+        ) OR EXISTS (
+          SELECT 1 FROM files WHERE "userId"=NEW."userId" AND "uploadId"=NEW."uploadId"
+        ) THEN RAISE EXCEPTION 'Incomplete SSD cancellation'; END IF;
+        RETURN NEW;
+      END `;
+const cancellationVersionBody = cancellationBody.replace('FOR UPDATE OF s,l;\n        IF NOT FOUND OR EXISTS (', `FOR UPDATE OF s,l;
+        IF NOT FOUND THEN
+          SELECT v."cancelRequested" OR s."expiresAt"<=clock_timestamp() OR NOT u."isActive"
+          INTO eligible FROM upload_sessions s JOIN file_version_operations v ON v."sessionId"=s.id
+            JOIN users u ON u.id=s."userId"
+          WHERE s.id=OLD."sessionId" AND s.origin='owner' AND s."workspaceId"='99ca4521-b94d-4d54-94a8-7c207af52202'
+            AND v.kind='replace' AND v.state='reserved' AND v."userId"=s."userId"
+            AND s.status IN ('pending','uploading') AND s."userId"=OLD."userId" AND s."uploadId"=OLD."uploadId"
+            AND s."expectedSha256"=OLD."expectedSha256" AND s."tempPath"=OLD.binding->>'sourcePath'
+            AND s."workspaceId"::text=OLD.binding->>'sourceWorkspaceId'
+            AND OLD.binding->>'targetStorageId'='f2f5c4b0-8d57-4c49-9f8c-0d095b344601'
+            AND OLD.binding->>'relativeObjectKey'=OLD."userId"::text || '/' || OLD.id::text || '.ssd-finalized'
+            AND OLD.binding->>'storagePath'=(OLD.binding->>'targetRoot') || '/' || (OLD.binding->>'relativeObjectKey')
+            AND OLD.binding->>'temporaryPath'=(OLD.binding->>'targetRoot') || '/' || OLD."userId"::text || '/.' || OLD.id::text || '.assembling'
+          FOR UPDATE OF s,v,u;
+        END IF;
+        IF NOT FOUND OR EXISTS (`).replace(") THEN RAISE EXCEPTION 'SSD cancellation requires an uncommitted public session';", `) OR EXISTS(SELECT 1 FROM file_versions h WHERE h."storageLocationId"::text=OLD.binding->>'targetStorageId' AND h."relativeObjectKey" IN (OLD.binding->>'relativeObjectKey',OLD."userId"::text || '/.' || OLD.id::text || '.assembling'))
+          OR EXISTS(SELECT 1 FROM file_version_cleanup c WHERE c."storageLocationId"::text=OLD.binding->>'targetStorageId' AND c."relativeObjectKey" IN (OLD.binding->>'relativeObjectKey',OLD."userId"::text || '/.' || OLD.id::text || '.assembling'))
+          THEN RAISE EXCEPTION 'SSD cancellation requires an uncommitted public or exact owner version session';`);
+const cancellationCheckVersionBody = cancellationCheckBody.replace("AND origin='public' AND", `AND (origin='public' OR (origin='owner' AND EXISTS(SELECT 1 FROM file_version_operations v WHERE v."sessionId"=NEW."sessionId" AND v."userId"=NEW."userId" AND v.kind='replace' AND v.state='cancelled'))) AND`);
+
 const guards = [
   ["guard_ssd_reserved_file", reservedBody, reservedVersionBody],
   ["guard_ssd_file_assignment", assignmentBody, assignmentVersionBody],
   ["preview_file_generation", previewBody, previewVersionBody],
+  ["guard_ssd_cancellation", cancellationBody, cancellationVersionBody],
+  ["check_ssd_cancellation", cancellationCheckBody, cancellationCheckVersionBody],
 ] as const;
 
 export class EnableSsdVersionPublication1792833710000 implements MigrationInterface {
@@ -113,6 +184,18 @@ export class EnableSsdVersionPublication1792833710000 implements MigrationInterf
           AND new_file.size=j."totalSize" AND new_file."mimeType"=j."mimeType" AND new_file.checksum=j."expectedSha256"
           AND new_file."storageLocationId"::text=j.binding->>'targetStorageId'
           AND new_file."relativeObjectKey"=j.binding->>'relativeObjectKey' AND new_file."storagePath"=j.binding->>'storagePath') $$`);
+    await runner.query(`CREATE FUNCTION exact_legacy_version_reassignment(old_file files,new_file files) RETURNS boolean LANGUAGE sql STABLE AS $$
+      SELECT exact_version_same_target(old_file,new_file) AND exact_version_old_placement(old_file) AND EXISTS(
+        SELECT 1 FROM file_version_operations v JOIN upload_sessions s ON s.id=v."sessionId"
+        WHERE v.kind='replace' AND v.state='reserved' AND v."fileId"=old_file.id AND v."userId"=old_file."userId"
+          AND v."expectedGeneration"=old_file."contentGeneration" AND s."userId"=new_file."userId"
+          AND s.origin='owner' AND s."workspaceId"='87798389-88af-4ea5-a3e7-8e69a3c7bb01'::uuid
+          AND s.status IN ('pending','uploading') AND s."uploadId"=new_file."uploadId"
+          AND new_file.name=s.filename AND new_file."parentId" IS NOT DISTINCT FROM s."parentId"
+          AND new_file.size=s."totalSize" AND new_file.checksum=s."expectedSha256"
+          AND new_file."storageLocationId"='f2f5c4b0-8d57-4c49-9f8c-0d095b344601'::uuid
+          AND new_file."relativeObjectKey" ~ ('^'||s."userId"::text||'/[^/]*'||s."uploadId"||'[.][a-f0-9-]{36}[^/]*$')
+          AND new_file."storagePath"=left(s."tempPath",length(s."tempPath")-length('/.tmp/'||s."uploadId"))||'/'||new_file."relativeObjectKey") $$`);
     await runner.query(`CREATE FUNCTION exact_version_history_restore(old_file files,new_file files) RETURNS boolean LANGUAGE sql STABLE AS $$
       SELECT exact_version_same_target(old_file,new_file) AND exact_version_old_placement(old_file) AND new_file."uploadId" IS NULL AND EXISTS(
         SELECT 1 FROM file_version_operations v JOIN file_versions h ON h.id=v."sourceVersionId" AND h."fileId"=v."fileId"
@@ -135,7 +218,7 @@ export class EnableSsdVersionPublication1792833710000 implements MigrationInterf
         IF TG_OP='UPDATE' THEN
           IF (to_jsonb(OLD)-ARRAY['isStarred','updatedAt','previewBinding','contentSha256','contentSize']) IS NOT DISTINCT FROM
              (to_jsonb(NEW)-ARRAY['isStarred','updatedAt','previewBinding','contentSha256','contentSize']) THEN RETURN NEW; END IF;
-          IF exact_ssd_version_reassignment(OLD,NEW) OR exact_version_history_restore(OLD,NEW) THEN RETURN NEW; END IF;
+          IF exact_ssd_version_reassignment(OLD,NEW) OR exact_legacy_version_reassignment(OLD,NEW) OR exact_version_history_restore(OLD,NEW) THEN RETURN NEW; END IF;
         END IF;
         RAISE EXCEPTION 'File version target reserved';
       END $$`);
@@ -175,7 +258,7 @@ export class EnableSsdVersionPublication1792833710000 implements MigrationInterf
     await runner.query(`DROP TRIGGER "TR_00_file_version_target" ON files; DROP TRIGGER file_version_ancestor_reserved ON folders;
       DROP TRIGGER file_version_session_completed ON upload_sessions; DROP TRIGGER file_version_session_aborted ON upload_sessions`);
     await this.install(runner,false);
-    await runner.query(`DROP FUNCTION guard_file_version_target_mutation(),guard_file_version_folder_mutation(),check_version_session_terminal(),release_aborted_version_session(),exact_ssd_version_restore(files,files),exact_version_history_restore(files,files),exact_ssd_version_reassignment(files,files),exact_version_same_target(files,files),exact_version_old_placement(files)`);
+    await runner.query(`DROP FUNCTION guard_file_version_target_mutation(),guard_file_version_folder_mutation(),check_version_session_terminal(),release_aborted_version_session(),exact_ssd_version_restore(files,files),exact_version_history_restore(files,files),exact_ssd_version_reassignment(files,files),exact_legacy_version_reassignment(files,files),exact_version_same_target(files,files),exact_version_old_placement(files)`);
     await runner.query(`DROP INDEX "UQ_ssd_finalization_pending_file"; ALTER TABLE ssd_finalization_operations ADD CONSTRAINT "ssd_finalization_operations_fileId_key" UNIQUE("fileId")`);
   }
 }

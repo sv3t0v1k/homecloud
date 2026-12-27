@@ -1,3 +1,4 @@
+import { FILE_VERSION_PUBLICATION } from "../files/file-version-store";
 import { SiteMaintenanceController, SiteMaintenanceService } from "./site-maintenance.service";
 import { UploadMaintenanceController, UploadMaintenanceService } from "./upload-maintenance.service";
 import { StorageEngine } from "multer";
@@ -113,6 +114,7 @@ export class SecureUploadMulterOptions implements MulterOptionsFactory {
     }),
   ],
   providers: [
+    { provide: FILE_VERSION_PUBLICATION, useValue: true },
     UploadsService,
     UploadMaintenanceService,
     SiteMaintenanceService,

@@ -8,7 +8,7 @@ import { SsdUploadsService } from "./ssd-uploads.service";
   imports: [StorageModule],
   providers: [
     { provide: PostgresSsdFinalizationStore, inject: [DataSource],
-      useFactory: (db: DataSource) => new PostgresSsdFinalizationStore(db, "ssd") },
+      useFactory: (db: DataSource) => new PostgresSsdFinalizationStore(db, "ssd", undefined, true) },
     SsdUploadsService,
   ],
   exports: [SsdUploadsService],

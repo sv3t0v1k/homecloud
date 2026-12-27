@@ -48,15 +48,19 @@ export class CreateFileVersions1792833700000 implements MigrationInterface {
       "sessionId" integer UNIQUE REFERENCES upload_sessions(id) ON DELETE SET NULL,
       state varchar(9) NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','committed','cancelled')),
       "resultGeneration" uuid,
+      "cancelRequested" boolean NOT NULL DEFAULT false,
       "createdAt" timestamptz NOT NULL DEFAULT now(),
       "updatedAt" timestamptz NOT NULL DEFAULT now(),
       CONSTRAINT "FK_file_version_operation_owner" FOREIGN KEY ("fileId","userId") REFERENCES files(id,"userId") ON DELETE RESTRICT,
-      CONSTRAINT "CHK_file_version_operation_result" CHECK ((state='committed')=("resultGeneration" IS NOT NULL)),
+      CONSTRAINT "CHK_file_version_operation_result" CHECK ((state='committed')=("resultGeneration" IS NOT NULL) AND (state<>'committed' OR NOT "cancelRequested")),
       CONSTRAINT "CHK_file_version_operation_source" CHECK ((kind<>'replace')=("sourceVersionId" IS NOT NULL)),
       CONSTRAINT "CHK_file_version_operation_session" CHECK (kind='replace' OR "sessionId" IS NULL)
     )`);
     await runner.query(`CREATE FUNCTION guard_file_version_operation_update() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
+        IF OLD.state='reserved' AND NEW.state='reserved' AND OLD.kind='replace' AND NOT OLD."cancelRequested" AND NEW."cancelRequested"
+          AND (to_jsonb(OLD)-ARRAY['cancelRequested','updatedAt']) IS NOT DISTINCT FROM
+             (to_jsonb(NEW)-ARRAY['cancelRequested','updatedAt']) THEN RETURN NEW; END IF;
         IF OLD.state='reserved' AND NEW.state IN ('committed','cancelled')
           AND (to_jsonb(OLD)-ARRAY['state','resultGeneration','updatedAt']) IS NOT DISTINCT FROM
              (to_jsonb(NEW)-ARRAY['state','resultGeneration','updatedAt']) THEN RETURN NEW; END IF;

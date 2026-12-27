@@ -1,3 +1,4 @@
+import { FILE_VERSION_PUBLICATION, lockedReplacementTarget, publishVerifiedReplacement, reserveFileReplacement, type ReplacementAdmission } from "../files/file-version-store";
 import { requireSsdUpdateAdmission } from "./ssd-update-admission";
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "./owner-admission-replay";
 import { PublicUploadAccess } from "./public-upload-access";
@@ -18,6 +19,7 @@ import {
 } from "../storage/storage-accounting";
 import {
   Injectable,
+  Inject,
   Optional,
   NotFoundException,
   ForbiddenException,
@@ -78,6 +80,7 @@ export class UploadsService {
     private usersService: UsersService,
     private configService: ConfigService,
     @Optional() private readonly ssdUploads?: SsdUploadsService,
+    @Optional() @Inject(FILE_VERSION_PUBLICATION) private readonly versionPublication = false,
   ) {
     this.workspaceResolver = new UploadWorkspaceResolver(storageService);
     const rawMaxFileSize = configService.get("MAX_FILE_SIZE");
@@ -303,11 +306,16 @@ export class UploadsService {
     expectedSha256?: string,
     access?: PublicUploadAccess,
     ownerRequestKey?: string,
+    replacement?: ReplacementAdmission,
   ): Promise<UploadSessionEntity> {
     if (access && ownerRequestKey !== undefined) throw new BadRequestException("Owner key is not available in a public link");
-    const operation = ownerAdmissionOperation(userId, "session", ownerRequestKey, [filename, totalSize, chunkSize, parentId ?? null, expectedSha256 ?? null]);
+    if (replacement && (!this.versionPublication || access || !ownerRequestKey || !expectedSha256))
+      throw new BadRequestException("Replacement requires owner request identity and SHA256");
+    const operation = ownerAdmissionOperation(userId, "session", ownerRequestKey, [filename, totalSize, chunkSize, parentId ?? null, expectedSha256 ?? null,
+      ...(replacement ? ["replace",replacement.fileId,replacement.expectedGeneration] : [])]);
     if (!access && this.ssdUploads?.enabled) {
       const args = [userId, filename, totalSize, chunkSize, parentId, expectedSha256] as const;
+      if (replacement) return this.ssdUploads.createUploadSession(...args, undefined, operation, replacement);
       return operation
         ? this.ssdUploads.createUploadSession(...args, undefined, operation)
         : this.ssdUploads.createUploadSession(...args);
@@ -457,6 +465,9 @@ export class UploadsService {
       });
 
       const saved = await manager.save(session);
+      if (replacement && operation) await reserveFileReplacement(manager, {
+        ...replacement,userId,sessionId:saved.id,requestId:operation.key.slice(14),
+      });
       await access?.receipt?.(manager, saved);
       await recordOwnerAdmissionReceipt(manager, operation, saved.id);
       return saved;
@@ -738,7 +749,7 @@ export class UploadsService {
       const attemptFinal = this.storageService.generateFinalPath(
         session.userId, `${session.uploadId}.${match[1]}`, session.filename,
       );
-      if (attemptFinal !== committed?.storagePath) {
+      if (attemptFinal !== committed?.storagePath && !await this.protectedVersionPlacement(manager,attemptFinal)) {
         this.assertUploadPath(attemptFinal);
         await fs.promises.unlink(attemptFinal).catch(error => {
           if (error.code !== "ENOENT") throw error;
@@ -752,11 +763,21 @@ export class UploadsService {
     const finalPath = this.storageService.generateFinalPath(session.userId, session.uploadId, session.filename);
     try {
       this.assertUploadPath(finalPath);
-      await fs.promises.unlink(finalPath);
+      if (!await this.protectedVersionPlacement(manager,finalPath)) await fs.promises.unlink(finalPath);
     } catch (error) {
       if ((error as { code?: string }).code !== "ENOENT") throw error;
     }
     return null;
+  }
+
+  // Legacy uncertain-commit recovery must not unlink a placement that has
+  // since become historical, been restored, or transferred to durable cleanup.
+  private async protectedVersionPlacement(manager: EntityManager, storagePath: string): Promise<boolean> {
+    if (!this.versionPublication) return false;
+    const [row]=await manager.query(`SELECT EXISTS(SELECT 1 FROM files WHERE "storagePath"=$1)
+      OR EXISTS(SELECT 1 FROM file_versions WHERE "storagePath"=$1)
+      OR EXISTS(SELECT 1 FROM file_version_cleanup WHERE "storagePath"=$1) AS protected`,[storagePath]);
+    return row.protected===true;
   }
 
   private assertSameInode(fd: number, target: string): void {
@@ -1168,20 +1189,26 @@ export class UploadsService {
           const accounting = await readStorageCommitments(publication, userId);
           if (!canAddStorageBytes(accounting, 0n))
             throw new ForbiddenException("Storage quota exceeded");
-          const chosenName = await allocateNamespaceName(publication, userId, current.parentId, current.filename, "file");
+          const replacement = this.versionPublication && !access
+            ? await lockedReplacementTarget(publication,current) : undefined;
+          const chosenName = replacement?.name ?? await allocateNamespaceName(publication, userId, current.parentId, current.filename, "file");
           // Exclusive hard link keeps the attempt discoverable by existing TTL cleanup.
           // Each attempt has a unique object key, including after connection loss.
           this.assertUploadPath(attemptFinalPath!);
           await fs.promises.link(attemptPath!, attemptFinalPath!);
           await this.syncDirectory(path.dirname(attemptFinalPath!));
-          const file = publication.create(FileEntity, {
-            name: chosenName, ...this.storageService.placementForPath(attemptFinalPath!),
+          const placement = this.storageService.placementForPath(attemptFinalPath!);
+          const file = replacement ? Object.assign(new FileEntity(), await publishVerifiedReplacement(publication,replacement, {
+            storageLocationId:placement.storageLocationId,relativeObjectKey:placement.relativeObjectKey,storagePath:placement.storagePath,
+            size:String(actualSize),mimeType,sha256:wholeDigest,uploadId,
+          }),{size:actualSize}) : publication.create(FileEntity, {
+            name: chosenName, ...placement,
             size: actualSize, mimeType, checksum: session.expectedSha256 || access ? wholeDigest : undefined,
             contentGeneration: randomUUID(), contentSha256: wholeDigest, contentSize: String(actualSize),
             isFolder: false, parentId: current.parentId || undefined, userId, uploadId,
           });
           await this.authorizeSession(publication, current, access);
-          await publication.save(file);
+          if (!replacement) await publication.save(file);
           await this.usersService.updateStorageUsed(userId, actualSize, publication);
           current.status = "completed";
           current.uploadedSize = actualSize;
@@ -1398,7 +1425,10 @@ export class UploadsService {
         await manager
           .getRepository(UploadChunkEntity)
           .delete({ sessionId: session.id });
-        if (!terminal) await manager.delete(UploadSessionEntity, session.id);
+        if (!terminal) {
+          if (this.versionPublication) await manager.update(UploadSessionEntity,session.id,{status:"aborted"});
+          await manager.delete(UploadSessionEntity, session.id);
+        }
         return terminal ? 0 : 1;
       });
     }

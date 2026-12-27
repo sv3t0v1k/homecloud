@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { reserveFileReplacement, restoreHistoricalPlacement } from "./file-version-store";
+import { lockedReplacementTarget, publishVerifiedReplacement, reserveFileReplacement, restoreHistoricalPlacement } from "./file-version-store";
 import { PostgresSsdFinalizationStore } from "../uploads/ssd-finalization-store";
-import { SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
+import { LEGACY_UPLOAD_WORKSPACE_ID, SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -200,6 +200,56 @@ postgres("File version persistence boundaries", () => {
     expect(await db.query(`SELECT state FROM file_version_operations`)).toEqual([{state:"cancelled"}]);
     await db.query(`UPDATE files SET name='renamed' WHERE id=1`);
     expect(await db.query(`SELECT name FROM files WHERE id=1`)).toEqual([{name:"renamed"}]);
+  });
+
+  it("publishes a durable legacy HDD replacement only from the exact owner upload session", async () => {
+    const [current]=await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const uploadId=randomUUID();
+    const [session]=await db.query(`INSERT INTO upload_sessions("uploadId",filename,"totalSize","chunkSize","totalChunks","tempPath","workspaceId",status,"userId","expectedSha256") VALUES($1,'current.bin',8,8,1,$2,$3,'uploading',1,$4) RETURNING id,"userId","parentId",filename,origin`,[uploadId,path.join(root,".tmp",uploadId),LEGACY_UPLOAD_WORKSPACE_ID,"c".repeat(64)]);
+    await db.transaction(manager=>reserveFileReplacement(manager,{requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:current.contentGeneration,sessionId:session.id}));
+    const relativeObjectKey=`1/current_${uploadId}.${randomUUID()}.bin`;
+    await db.transaction(async manager => {
+      const target=await lockedReplacementTarget(manager,session);
+      expect(target).toBeDefined();
+      const file=await publishVerifiedReplacement(manager,target!,{storageLocationId:LEGACY_STORAGE_ID,relativeObjectKey,storagePath:path.join(root,relativeObjectKey),size:"8",mimeType:"text/plain",sha256:"c".repeat(64),uploadId});
+      expect(file.id).toBe(1);
+      expect(file.contentGeneration).not.toBe(current.contentGeneration);
+      await manager.query(`UPDATE users SET "storageUsed"="storageUsed"+8 WHERE id=1`);
+      await manager.query(`UPDATE upload_sessions SET status='completed' WHERE id=$1`,[session.id]);
+    });
+    expect(await db.query(`SELECT id,name,size,"contentSha256" FROM files`)).toEqual([{id:1,name:"current.bin",size:"8",contentSha256:"c".repeat(64)}]);
+    expect(await db.query(`SELECT "relativeObjectKey",size FROM file_versions`)).toEqual([{relativeObjectKey:"1/current",size:"12"}]);
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"20"}]);
+  });
+
+  it("cancels a published owner replacement with a durable explicit intent, retaining the current file and quota", async () => {
+    const [current]=await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const uploadId=randomUUID(),digest="d".repeat(64),id=randomUUID();
+    const [session]=await db.query(`INSERT INTO upload_sessions("uploadId",filename,"totalSize","chunkSize","totalChunks","uploadedSize","uploadedCount","accountingInitialized","tempPath","workspaceId",status,"userId","expectedSha256") VALUES($1,'current.bin',8,8,1,8,1,true,$2,$3,'uploading',1,$4) RETURNING id`,[uploadId,path.join(`${root}-ssd`,uploadId),SSD_UPLOAD_WORKSPACE_ID,digest]);
+    await db.query(`INSERT INTO upload_chunks("sessionId","chunkIndex","byteSize",sha256) VALUES($1,0,8,$2)`,[session.id,digest]);
+    await db.transaction(manager=>reserveFileReplacement(manager,{requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:current.contentGeneration,sessionId:session.id}));
+    const store=new PostgresSsdFinalizationStore(db,"ssd",undefined,true);
+    await store.begin({id,userId:1,uploadId,expectedSha256:digest,binding:{sourceWorkspaceId:SSD_UPLOAD_WORKSPACE_ID,sourceRoot:`${root}-ssd`,sourcePath:path.join(`${root}-ssd`,uploadId),sourceDevice:"1",sourceInode:"2",sourceDirectoryDevice:"1",sourceDirectoryInode:"3",targetStorageId:LEGACY_STORAGE_ID,targetRoot:root,targetDevice:"4",targetInode:"5",targetDirectoryDevice:"4",targetDirectoryInode:"6",temporaryPath:path.join(root,"1",`.${id}.assembling`),storagePath:path.join(root,"1",`${id}.ssd-finalized`),relativeObjectKey:`1/${id}.ssd-finalized`}});
+    await store.recordTarget(id,{device:"4",inode:"42"});
+    await store.transition(id,"assembling","verified");
+    await store.recordMimeType(id,"application/octet-stream");
+    await store.transition(id,"verified","publishing");
+    await store.transition(id,"publishing","published");
+    await expect(store.inspectCancellation(id)).rejects.toThrow();
+    expect(await store.requestVersionCancellation(2,session.id,false)).toBeUndefined();
+    expect(await store.requestVersionCancellation(1,session.id,false)).toBe(id);
+    expect(await store.requestVersionCancellation(1,session.id,false)).toBe(id);
+    expect(await store.versionCancellationCandidate()).toBe(id);
+    await expect(store.commit(id)).rejects.toMatchObject({response:{code:"FILE_VERSION_CONFLICT"}});
+    const operation=await store.inspectCancellation(id);
+    const checkpoint=await store.beginCancellation(operation,8);
+    await store.finishCancellation(checkpoint);
+    expect(await db.query(`SELECT state,"cleanupState","fileId" FROM ssd_finalization_operations`)).toEqual([{state:"cancelled",cleanupState:"cleaned",fileId:null}]);
+    expect(await db.query(`SELECT state,"cancelRequested" FROM file_version_operations`)).toEqual([{state:"cancelled",cancelRequested:true}]);
+    expect(await db.query(`SELECT status FROM upload_sessions`)).toEqual([{status:"aborted"}]);
+    expect(await db.query(`SELECT id,size,"contentGeneration" FROM files`)).toEqual([{id:1,size:"12",contentGeneration:current.contentGeneration}]);
+    expect(await db.query(`SELECT * FROM file_versions`)).toEqual([]);
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"12"}]);
   });
 
 });
