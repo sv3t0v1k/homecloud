@@ -146,6 +146,10 @@ postgres("Public SSD cancellation guards", () => {
   }
 
   async function moveToOwnerAdmissionRollbackBoundary() {
+    for (const migration of ["StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
+      expect(await newestMigration()).toBe(migration);
+      await db.undoLastMigration();
+    }
     expect(await newestMigration()).toBe("CreateNfsAppendOperations1792833400000");
     await db.undoLastMigration();
     expect(await newestMigration()).toBe("CreateUserFavorites1792833300000");
@@ -197,7 +201,7 @@ postgres("Public SSD cancellation guards", () => {
     await db.undoLastMigration();
     expect(await newestMigration()).toBe("ExternalLibraryDeliveries1792832800000");
     const applied = await db.runMigrations();
-    expect(applied.map(migration => migration.name)).toEqual(["OwnerAdmissionReceipts1792832900000", "UploadAdmissionSettings1792833000000", "NativeDownloadContinuation1792833100000", "ActiveSessionManagement1792833200000", "CreateUserFavorites1792833300000", "CreateNfsAppendOperations1792833400000"]);
+    expect(applied.map(migration => migration.name)).toEqual(["OwnerAdmissionReceipts1792832900000", "UploadAdmissionSettings1792833000000", "NativeDownloadContinuation1792833100000", "ActiveSessionManagement1792833200000", "CreateUserFavorites1792833300000", "CreateNfsAppendOperations1792833400000", "SearchMetadataIndexes1792833500000", "CreateFileActivity1792833600000", "CreateFileVersions1792833700000", "EnableSsdVersionPublication1792833710000", "StorageAnalyzerIndexes1792833800000"]);
     await expect(replay()).resolves.toBeUndefined();
     await record();
     await expect(replay()).resolves.toBe(1);

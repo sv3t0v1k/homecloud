@@ -1011,7 +1011,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 52
+    "SELECT count(*) FROM migrations;")" = 57
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1467,7 +1467,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 52
+    'SELECT count(*) FROM public.migrations')" = 57
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1506,7 +1506,7 @@ echo "=== VALIDATOR CASE 7: HISTORICAL IS NOT CURRENT ==="
 
 validator_refuses \
   current \
-  "Migration compatibility failed: expected current 30-table schema"
+  "Migration compatibility failed: expected current 35-table schema"
 
 echo "=== VERIFY ORIGINAL E2E DATABASE UNCHANGED ==="
 
@@ -1517,7 +1517,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 52
+  "SELECT count(*) FROM migrations")" = 57
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

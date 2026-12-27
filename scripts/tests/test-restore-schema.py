@@ -27,6 +27,16 @@ def source_migrations():
         if not match or not match.group(1).endswith(timestamp):
             raise AssertionError('Unexpected migration source: ' + path.name)
         rows.append(timestamp + ':' + match.group(1))
+    expected_release = [
+        "1792833500000:SearchMetadataIndexes1792833500000",
+        "1792833600000:CreateFileActivity1792833600000",
+        "1792833700000:CreateFileVersions1792833700000",
+        "1792833710000:EnableSsdVersionPublication1792833710000",
+        "1792833800000:StorageAnalyzerIndexes1792833800000",
+    ]
+    if len(rows) != 57 or rows[-5:] != expected_release:
+        raise AssertionError('Unexpected 1.1.2 migration suffix')
+    rows = rows[:-5]
     if len(rows) != 52 or rows.pop() != "1792833400000:CreateNfsAppendOperations1792833400000" or rows.pop() != "1792833300000:CreateUserFavorites1792833300000" or rows.pop() != "1792833200000:ActiveSessionManagement1792833200000" or rows.pop() != "1792833100000:NativeDownloadContinuation1792833100000" or rows.pop() != "1792833000000:UploadAdmissionSettings1792833000000" or rows.pop() != "1792832900000:OwnerAdmissionReceipts1792832900000" or rows.pop() != "1792832800000:ExternalLibraryDeliveries1792832800000" or rows.pop() != "1792832700000:CreateExternalLibraries1792832700000" or rows.pop() != "1792832600000:PublicFolderShowcase1792832600000" or rows.pop() != "1792832500000:FinalizeOwnerSsdFilename1792832500000" or rows.pop() != "1792832400000:PublicShareAppearance1792832400000":
         raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
     if rows[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -55,6 +65,9 @@ def source_migrations():
 
 PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
 
+RELEASE_CATALOG = "1b2e73c3f34b0558ac4b836a524d55500b33ddbc290a52f4aaec0dd51695892b"
+RELEASE_PREVIEW_CATALOG = PREVIEW_CATALOG.replace("42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a", "32c8541ea71e180f556af0339894f8a8d6398a3336a451044e0c3c2da937a0f9")
+
 CURRENT_MIGRATIONS = [] if BASELINE else source_migrations()
 HISTORICAL_MIGRATIONS = CURRENT_MIGRATIONS[:30]
 COPY_MIGRATIONS = CURRENT_MIGRATIONS[:31]
@@ -72,7 +85,8 @@ EXTERNAL_DELIVERY_TABLES = EXTERNAL_TABLES | {'external_library_links', 'externa
 OWNER_ADMISSION_TABLES = EXTERNAL_DELIVERY_TABLES | {'owner_admission_receipts'}
 NATIVE_TABLES = OWNER_ADMISSION_TABLES | {'upload_admission_settings'}
 FAVORITES_TABLES = NATIVE_TABLES | {'user_favorites'}
-CURRENT_TABLES = FAVORITES_TABLES | {'nfs_append_operations'}
+NFS_APPEND_TABLES = FAVORITES_TABLES | {'nfs_append_operations'}
+CURRENT_TABLES = NFS_APPEND_TABLES | {'file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup'}
 COVER_MIGRATIONS = CURRENT_MIGRATIONS + ['1792832400000:PublicShareAppearance1792832400000']
 FINAL_NAME_MIGRATIONS = COVER_MIGRATIONS + ['1792832500000:FinalizeOwnerSsdFilename1792832500000']
 SHOWCASE_MIGRATIONS = FINAL_NAME_MIGRATIONS + ['1792832600000:PublicFolderShowcase1792832600000']
@@ -85,10 +99,26 @@ NATIVE_MIGRATIONS = UPLOAD_ADMISSION_MIGRATIONS + ['1792833100000:NativeDownload
 ACTIVE_SESSIONS_MIGRATIONS = NATIVE_MIGRATIONS + ['1792833200000:ActiveSessionManagement1792833200000']
 FAVORITES_MIGRATIONS = ACTIVE_SESSIONS_MIGRATIONS + ['1792833300000:CreateUserFavorites1792833300000']
 NFS_APPEND_MIGRATIONS = FAVORITES_MIGRATIONS + ['1792833400000:CreateNfsAppendOperations1792833400000']
+RELEASE_MIGRATIONS = NFS_APPEND_MIGRATIONS + [
+    "1792833500000:SearchMetadataIndexes1792833500000",
+    "1792833600000:CreateFileActivity1792833600000",
+    "1792833700000:CreateFileVersions1792833700000",
+    "1792833710000:EnableSsdVersionPublication1792833710000",
+    "1792833800000:StorageAnalyzerIndexes1792833800000",
+]
 EXTERNAL_DELIVERY_CATALOG = 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a'
 EXTERNAL_CATALOG = '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895'
 
 class RestoreSchema(unittest.TestCase):
+    def test_release_schema_requires_exact_inventory_and_new_catalog(self):
+        result = self.gate(CURRENT_TABLES,current=True,migrations=RELEASE_MIGRATIONS)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(self.gate(NFS_APPEND_TABLES,migrations=NFS_APPEND_MIGRATIONS).returncode,0)
+        self.assertNotEqual(self.gate(NFS_APPEND_TABLES,current=True,migrations=NFS_APPEND_MIGRATIONS).returncode,0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES,migrations=RELEASE_MIGRATIONS[:-1]).returncode,0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES,current=True,release_catalog=False).returncode,0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES,migrations=NFS_APPEND_MIGRATIONS).returncode,0)
+
     def test_project_showcase_schema_generation(self):
         new_migrations = SHOWCASE_MIGRATIONS
         new_tables = SHOWCASE_TABLES
@@ -124,14 +154,14 @@ class RestoreSchema(unittest.TestCase):
         self.assertNotEqual(self.gate(tables, current=True, migrations=migrations).returncode, 0)
         self.assertEqual(self.gate(tables, migrations=NATIVE_MIGRATIONS).returncode, 0)
         self.assertNotEqual(self.gate(tables, current=True, migrations=NATIVE_MIGRATIONS).returncode, 0)
-        self.assertEqual(self.gate(CURRENT_TABLES, current=True, migrations=NFS_APPEND_MIGRATIONS).returncode, 0)
+        self.assertEqual(self.gate(CURRENT_TABLES, current=True, migrations=RELEASE_MIGRATIONS).returncode, 0)
         self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, favorites_catalog=False).returncode, 0)
-        self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=NFS_APPEND_MIGRATIONS, native_catalog=False).returncode, 0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=RELEASE_MIGRATIONS, native_catalog=False).returncode, 0)
         self.assertEqual(self.gate(previous_tables, migrations=OWNER_ADMISSION_MIGRATIONS).returncode, 0)
         self.assertNotEqual(self.gate(previous_tables, current=True, migrations=OWNER_ADMISSION_MIGRATIONS).returncode, 0)
         self.assertNotEqual(self.gate(tables, migrations=OWNER_ADMISSION_MIGRATIONS).returncode, 0)
-        self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=NFS_APPEND_MIGRATIONS, maintenance_catalog=False).returncode, 0)
-        self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=NFS_APPEND_MIGRATIONS, maintenance_row=False).returncode, 0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=RELEASE_MIGRATIONS, maintenance_catalog=False).returncode, 0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=RELEASE_MIGRATIONS, maintenance_row=False).returncode, 0)
         self.assertNotEqual(self.gate(tables - {'upload_admission_settings'} | {'unexpected'}, current=True, migrations=migrations).returncode, 0)
 
     def test_active_session_catalog_and_history(self):
@@ -140,7 +170,7 @@ class RestoreSchema(unittest.TestCase):
         self.assertEqual(self.gate(NATIVE_TABLES, migrations=ACTIVE_SESSIONS_MIGRATIONS).returncode, 0)
         self.assertNotEqual(self.gate(NATIVE_TABLES, current=True, migrations=ACTIVE_SESSIONS_MIGRATIONS).returncode, 0)
         self.assertNotEqual(self.gate(NATIVE_TABLES, migrations=ACTIVE_SESSIONS_MIGRATIONS, session_catalog=False).returncode, 0)
-        self.assertEqual(self.gate(CURRENT_TABLES, current=True, migrations=NFS_APPEND_MIGRATIONS).returncode, 0)
+        self.assertEqual(self.gate(CURRENT_TABLES, current=True, migrations=RELEASE_MIGRATIONS).returncode, 0)
         self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, session_catalog=False).returncode, 0)
 
     def test_nfs_append_requires_exact_schema_and_historical_51(self):
@@ -159,7 +189,7 @@ class RestoreSchema(unittest.TestCase):
 
     def gate(self, tables, count=None, query_fail=False, views=(), current=False,
              migrations=None, missing_columns='', pending=False, trigger_count=6,
-             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True, showcase_catalog=True, external_catalog=True, delivery_catalog=True, owner_catalog=True, restored_owner_catalog=False, maintenance_catalog=True, maintenance_row=True, native_catalog=True, session_catalog=True, favorites_catalog=True, append_catalog=True):
+             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True, showcase_catalog=True, external_catalog=True, delivery_catalog=True, owner_catalog=True, restored_owner_catalog=False, maintenance_catalog=True, maintenance_row=True, native_catalog=True, session_catalog=True, favorites_catalog=True, append_catalog=True, release_catalog=True):
         source = (ROOT / 'scripts/restore.sh').read_text()
         if BASELINE:
             start = source.index('TABLE_COUNT=$(docker compose exec')
@@ -171,7 +201,7 @@ class RestoreSchema(unittest.TestCase):
             block = source[start:end] + ('\nvalidate_restored_database current\n' if current else '\nvalidate_restored_database\n')
         if migrations is None:
             migrations = (
-                NFS_APPEND_MIGRATIONS if len(tables) == 30 else FAVORITES_MIGRATIONS if len(tables) == 29 else ACTIVE_SESSIONS_MIGRATIONS if len(tables) == 28 else OWNER_ADMISSION_MIGRATIONS if len(tables) == 27 else EXTERNAL_DELIVERY_MIGRATIONS if len(tables) == 26 else EXTERNAL_MIGRATIONS if len(tables) == 24 else SHOWCASE_MIGRATIONS if len(tables) == 21 else FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
+                RELEASE_MIGRATIONS if len(tables) == 35 else NFS_APPEND_MIGRATIONS if len(tables) == 30 else FAVORITES_MIGRATIONS if len(tables) == 29 else ACTIVE_SESSIONS_MIGRATIONS if len(tables) == 28 else OWNER_ADMISSION_MIGRATIONS if len(tables) == 27 else EXTERNAL_DELIVERY_MIGRATIONS if len(tables) == 26 else EXTERNAL_MIGRATIONS if len(tables) == 24 else SHOWCASE_MIGRATIONS if len(tables) == 21 else FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
                 else HISTORICAL_MIGRATIONS
             )
         env = dict(os.environ, TEST_TABLES=' '.join(tables),
@@ -193,6 +223,7 @@ class RestoreSchema(unittest.TestCase):
                    TEST_EXTERNAL_DELIVERY_CATALOG=EXTERNAL_DELIVERY_CATALOG if delivery_catalog else 'wrong',
                    TEST_NATIVE_CATALOG='t' if native_catalog else 'f',
                    TEST_SESSION_CATALOG='t' if session_catalog else 'f',
+                   TEST_RELEASE_CATALOG=RELEASE_CATALOG if release_catalog else "invalid",
                    TEST_NFS_APPEND_CATALOG='06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514' if append_catalog else 'invalid',
                    TEST_FAVORITES_CATALOG='758e7c3f76c05f5de3a1c8756e6696e7360950ee8ee88d46210167228ba0f590' if favorites_catalog else 'invalid',
                    TEST_MAINTENANCE_CATALOG='eb8c4d756d1f2584b8e76937409b7679833d252074de0a5ca652f86b9d4896c2' if maintenance_catalog else 'wrong',
@@ -201,11 +232,11 @@ class RestoreSchema(unittest.TestCase):
                    TEST_VIEWER_BOUND='true' if len(migrations) >= 38 else 'false',
                    TEST_VIEWER_CATALOG='t' if viewer_catalog else 'f',
                    TEST_MISSING_COLUMNS=missing_columns, TEST_PENDING='1' if pending else '0',
-                    TEST_PREVIEW_CATALOG=PREVIEW_CATALOG.replace(
+                    TEST_PREVIEW_CATALOG=(RELEASE_PREVIEW_CATALOG if migrations==RELEASE_MIGRATIONS else PREVIEW_CATALOG).replace(
                         'triggers:6:', f'triggers:{trigger_count}:'
                     ).replace(
                         catalog_failure + ':', catalog_failure + ':invalid:'
-                    ) if catalog_failure else PREVIEW_CATALOG.replace(
+                    ) if catalog_failure else (RELEASE_PREVIEW_CATALOG if migrations==RELEASE_MIGRATIONS else PREVIEW_CATALOG).replace(
                         'triggers:6:', f'triggers:{trigger_count}:'
                     ))
         script = '''set -euo pipefail
@@ -236,6 +267,7 @@ validation_psql() {
       fi ;;
     *"SELECT string_agg(column_name"*) printf 'id,storagePath\\n' ;;
     "-qAt -f -") cat >/dev/null; printf '%s\n' "$TEST_COVER_CATALOG" ;;
+    *"Exact HomeCloud 1.1.2 activity and version catalog"*) printf '%s\\n' "$TEST_RELEASE_CATALOG" ;;
     *"Exact active session management catalog"*) printf '%s\\n' "$TEST_SESSION_CATALOG" ;;
     *"Exact NFS append operation catalog"*) printf '%s\n' "$TEST_NFS_APPEND_CATALOG" ;;
     *"Exact user favorites catalog"*) printf '%s\n' "$TEST_FAVORITES_CATALOG" ;;
