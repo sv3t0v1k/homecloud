@@ -461,4 +461,45 @@ pg("actual PostgreSQL management admission/fence", () => {
       Array.from({ length: 105 }, (_, i) => `visible-${i + 1}`),
     );
   });
+  it("serializes unknown status with an admitted request across the preflight/bind gap", async () => {
+    await configure();
+    const c = await cap();
+    const op = {
+      operationId: randomUUID(),
+      operation: "mkdir",
+      expectedGeneration: c.generation,
+      destinationFolderId: root,
+      name: "Delayed",
+    };
+    const pre = await admission.preflight(actor, id, op);
+    expect(pre.alreadyReserved).toBe(false);
+    expect(await admission.status(actor, id, op.operationId)).toEqual({
+      operationId: op.operationId,
+      state: "rejected",
+    });
+    expect((await admission.reserve(actor, id, op, c)).request).toBeNull();
+    expect((await admission.preflight(actor, id, op)).alreadyReserved).toBe(
+      true,
+    );
+    expect(
+      await db.query(
+        "SELECT operation_id FROM external_library_management_operations WHERE operation_id=$1",
+        [op.operationId],
+      ),
+    ).toEqual([]);
+    const race = { ...op, operationId: randomUUID(), name: "Race" };
+    const [reserved, status] = await Promise.all([
+      admission.reserve(actor, id, race, c),
+      admission.status(actor, id, race.operationId),
+    ]);
+    const [counts] = await db.query(
+      `SELECT (SELECT count(*)::int FROM external_library_management_operations WHERE operation_id=$1) AS operations,(SELECT count(*)::int FROM external_library_management_refusals WHERE operation_id=$1) AS refusals`,
+      [race.operationId],
+    );
+    expect(counts.operations + counts.refusals).toBe(1);
+    expect(Boolean(reserved.request)).toBe(counts.operations === 1);
+    expect(status.state).toBe(
+      counts.operations === 1 ? "reserved" : "rejected",
+    );
+  });
 });

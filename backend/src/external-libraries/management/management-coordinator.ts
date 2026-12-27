@@ -133,6 +133,7 @@ export class ManagementCoordinator {
     if (
       current.state === "reconciled" ||
       current.state === "rejected" ||
+      !current.request ||
       this.working.has(operationId)
     )
       return;

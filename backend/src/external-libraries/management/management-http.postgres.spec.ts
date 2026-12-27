@@ -558,5 +558,45 @@ pg(
           .managementPending,
       ).toBe(false);
     });
+    it("durably rejects unknown owner receipt, fences delayed POST, and conceals prior UUID from another authorized user", async () => {
+      const current = await enable(),
+        op = {
+          operationId: randomUUID(),
+          operation: "mkdir",
+          expectedGeneration: current.generation,
+          destinationFolderId: root,
+          name: "Delayed",
+        };
+      const route = path + "/manage/" + op.operationId;
+      expect((await auth("get", route).expect(200)).body).toEqual({
+        operationId: op.operationId,
+        state: "rejected",
+      });
+      expect(
+        (
+          await auth("post", path + "/manage")
+            .send(op)
+            .expect(200)
+        ).body,
+      ).toEqual({ operationId: op.operationId, state: "rejected" });
+      expect(executeHits).toBe(0);
+      expect(sealHits).toBe(0);
+      const rows = await db.query(
+        "SELECT operation_id,library_id,owner_id FROM external_library_management_refusals WHERE operation_id=$1",
+        [op.operationId],
+      );
+      expect(rows).toEqual([
+        { operation_id: op.operationId, library_id: id, owner_id: 1 },
+      ]);
+      await db.query(
+        "UPDATE external_library_acl SET manage_users=ARRAY[1,2] WHERE library_id=$1",
+        [id],
+      );
+      await auth("get", route, 2).expect(404);
+      await auth("post", path + "/manage", 2)
+        .send(op)
+        .expect(404);
+      expect(executeHits).toBe(0);
+    });
   },
 );

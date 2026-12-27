@@ -6,7 +6,10 @@ import {
 } from "@nestjs/common";
 import type { DataSource, EntityManager } from "typeorm";
 import type { UserInfo } from "../../auth/jwt.strategy";
-import { requireSsdUpdateAdmission } from "../../uploads/ssd-update-admission";
+import {
+  requireSsdUpdateAdmission,
+  SSD_UPDATE_ADMISSION_LOCK_KEY,
+} from "../../uploads/ssd-update-admission";
 import { assertNfsActor } from "../nfs/nfs-library-adapter";
 import { externalLibraryId } from "../library-navigation";
 import {
@@ -303,6 +306,23 @@ async function journal(
     )
   )[0];
 }
+// A transaction advisory lock serializes the operation UUID across both the
+// positive journal and the negative admission table, even across libraries.
+// A hash collision merely serializes unrelated UUIDs; identity remains exact.
+async function lockOperation(m: EntityManager, operationId: string) {
+  await m.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended($1::text,58391273))",
+    [operationId],
+  );
+}
+async function refusal(m: EntityManager, operationId: string) {
+  return (
+    await m.query<{ library_id: string; owner_id: number }[]>(
+      "SELECT library_id,owner_id FROM external_library_management_refusals WHERE operation_id=$1::uuid",
+      [operationId],
+    )
+  )[0];
+}
 function canonical(o: ManagementInput) {
   return JSON.stringify([
     o.operationId,
@@ -453,8 +473,15 @@ export class ManagementAdmission {
     return this.db.transaction(async (m) => {
       await assertNfsActor(m, actor);
       await requireSsdUpdateAdmission(m);
-      const row = await lockLibrary(m, id),
-        prior = await journal(m, data.operationId);
+      const row = await lockLibrary(m, id);
+      await lockOperation(m, data.operationId);
+      const refused = await refusal(m, data.operationId);
+      if (refused) {
+        if (refused.library_id !== id || refused.owner_id !== actor.userId)
+          denied();
+        return this.context(row, [], true);
+      }
+      const prior = await journal(m, data.operationId);
       if (prior) {
         if (
           prior.library_id !== id ||
@@ -581,6 +608,13 @@ export class ManagementAdmission {
       await assertNfsActor(m, actor);
       await requireSsdUpdateAdmission(m);
       const row = await lockLibrary(m, id);
+      await lockOperation(m, data.operationId);
+      const refused = await refusal(m, data.operationId);
+      if (refused) {
+        if (refused.library_id !== id || refused.owner_id !== actor.userId)
+          denied();
+        return { request: null, operation: undefined };
+      }
       const prior = await journal(m, data.operationId);
       if (prior) {
         if (
@@ -660,10 +694,61 @@ export class ManagementAdmission {
     if (!externalLibraryId.test(id) || !uuid.test(operationId)) denied();
     return this.db.transaction(async (m) => {
       await assertNfsActor(m, actor);
-      const row = await lockLibrary(m, id),
-        op = await journal(m, operationId);
+      // Status/recovery is available during manual upload pause. Only a new
+      // tombstone needs a shared updater fence, not a transfer admission.
+      const row = await lockLibrary(m, id);
+      await lockOperation(m, operationId);
+      const op = await journal(m, operationId);
+      const refused = await refusal(m, operationId);
+      if (!op) {
+        if (
+          refused &&
+          (refused.library_id !== id || refused.owner_id !== actor.userId)
+        )
+          denied();
+        if (
+          !row.enabled ||
+          !row.management_enabled ||
+          row.management_pending ||
+          !row.generation
+        )
+          denied();
+        const access = await readLibraryAccess(m, id);
+        const nodes = await catalogue(m, row);
+        if (
+          !access ||
+          ![...nodes.values()].some(
+            (n) =>
+              n.kind === "folder" &&
+              access.canManage(n.key, String(actor.userId)),
+          )
+        )
+          denied();
+        if (!refused) {
+          const [fence] = await m.query<{ acquired: boolean }[]>(
+            "SELECT pg_try_advisory_xact_lock_shared($1::bigint) AS acquired",
+            [SSD_UPDATE_ADMISSION_LOCK_KEY],
+          );
+          if (fence?.acquired !== true)
+            throw new ServiceUnavailableException(
+              "Management receipt unavailable during update",
+            );
+          await m.query(
+            "INSERT INTO external_library_management_refusals(operation_id,library_id,owner_id) VALUES($1,$2,$3)",
+            [operationId, id, actor.userId],
+          );
+        }
+        return {
+          operationId,
+          state: "rejected" as const,
+          request: null,
+          sourceIdentity: row.source_identity,
+          generation: row.generation,
+          revision: row.revision,
+        };
+      }
+      if (refused) denied();
       if (
-        !op ||
         op.library_id !== id ||
         op.owner_id !== actor.userId ||
         row.source_identity !== op.source_identity ||
