@@ -529,9 +529,11 @@
 
 
 /* Primary file action */
-.files-page .files-page-header
-.upload-control > .action-menu > .button--primary {
-  border-radius: 999px;
+.workspace-add-button.button--primary {
+  min-height:var(--control-size);
+  padding:var(--space-2) var(--space-4);
+  gap:var(--space-2);
+  border-radius:var(--control-radius-pill);
 
   background-image: linear-gradient(
     160deg,
@@ -549,6 +551,8 @@
     inset 0 -2px 5px rgba(0, 0, 0, .10),
     0 3px 12px rgba(0, 0, 0, .14);
 }
+
+.workspace-add-button.button--primary > svg {width:var(--control-icon-size);height:var(--control-icon-size);}
 
 /* Liquid menu: opaque fallback first. */
 .files-page :is(.files-page-header, .directory-list)
@@ -1040,4 +1044,13 @@ and (min-width: 741px) {
   > .liquid-topbar-button {
     background-image: none;
   }
+}
+
+/* Keep the same five header commands reachable in every folder. At tight
+   widths the logo alone is the accessible HomeCloud link, not an extra row. */
+@media (max-width: 460px) {
+  .ux-v2 .topbar {padding-inline:6px;gap:4px;}
+  .ux-v2 .topbar .brand {flex:0 0 var(--control-size);min-width:var(--control-size);min-height:var(--control-size);justify-content:center;gap:0;}
+  .ux-v2 .topbar .brand > span:last-child {display:none;}
+  .ux-v2 .topbar .account-area {gap:4px;}
 }

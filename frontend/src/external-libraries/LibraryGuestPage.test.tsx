@@ -41,7 +41,7 @@ it('does not request files until the guest unlocks a protected read link', async
   const password=await screen.findByLabelText('Пароль ссылки')
   expect(vi.mocked(apiRequest).mock.calls.some(([call])=>call.url===base+'/entries')).toBe(false)
   fireEvent.change(password,{target:{value:'valid-password'}})
-  fireEvent.click(screen.getByRole('button',{name:'Открыть'}))
+  fireEvent.click(screen.getByRole('button',{name:'Открыть доступ'}))
   expect((await screen.findByRole('link',{name:'test.pdf'})).querySelector('[data-file-kind]')).toHaveAttribute('data-file-kind','pdf')
   expect(screen.queryByLabelText('Файл для загрузки')).toBeNull()
 })

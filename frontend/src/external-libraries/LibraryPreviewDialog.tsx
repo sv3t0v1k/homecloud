@@ -70,7 +70,7 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVers
       <header className="library-preview__header">
         <h2 id={titleId}>{name}</h2>
         <div className="library-preview__controls">
-          <button className="icon-button liquid-close-button--compact library-preview__download" type="button" aria-label="Скачать оригинал" title="Скачать оригинал" aria-busy={downloading} disabled={downloading} onClick={() => void download()}><Icon name="download" /></button>
+          <button className="icon-button liquid-icon-control library-preview__download" type="button" aria-label="Скачать оригинал" title="Скачать оригинал" aria-busy={downloading} disabled={downloading} onClick={() => void download()}><Icon name="download" /></button>
           <LiquidCloseButton ref={closeButton} aria-label="Закрыть просмотр" title="Закрыть просмотр" onClick={onClose} />
         </div>
       </header>

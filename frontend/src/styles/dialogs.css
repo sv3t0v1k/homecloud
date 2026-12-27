@@ -1297,15 +1297,18 @@ and (min-width: 601px) {
     box-shadow 250ms ease;
 }
 
+.dialog-surface .input:focus,
 .liquid-settings-dialog .input:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
+.dialog-surface .button,
 .liquid-settings-dialog .button {
-  border-radius: 999px;
+  border-radius: var(--control-radius-pill);
 }
 
+.dialog-surface .button--primary,
 .liquid-settings-dialog .button--primary {
   background-image: linear-gradient(
     160deg,
@@ -1621,24 +1624,25 @@ and (min-width: 601px) {
 .version-collision-actions .button--primary { grid-column:1/-1; }
 .version-collision-actions button { min-width:0; white-space:normal; }
 
-/* Shared fixed circular close control, never expands or shifts its icon.
-   Keep the neutral background independent from the tinted glass action pills. */
-.dialog-surface .liquid-close-button--compact,
-.ux-v2 .dialog-surface .liquid-close-button--compact,
-.ux-v2 .dialog-surface .dialog-header > .liquid-close-button--compact,
-.ux-v2 .dialog-surface .liquid-close-button--compact:is(:hover,:focus-visible),
-.liquid-settings-dialog > .dialog-header > .liquid-close-button--compact:not(:disabled):is(:hover,:focus-visible) {
+/* Canonical neutral circular actions: close, download and expand. */
+.liquid-icon-control,
+.dialog-surface .liquid-icon-control,
+.ux-v2 .dialog-surface .liquid-icon-control,
+.ux-v2 .dialog-surface .dialog-header > .liquid-icon-control,
+.ux-v2 .dialog-surface .liquid-icon-control:is(:hover,:focus-visible),
+.liquid-settings-dialog > .dialog-header > .liquid-icon-control:not(:disabled):is(:hover,:focus-visible) {
   display:grid;place-items:center;box-sizing:border-box;
-  width:var(--liquid-close-size);min-width:var(--liquid-close-size);max-width:var(--liquid-close-size);
-  height:var(--liquid-close-size);flex:0 0 var(--liquid-close-size);
+  width:var(--control-size);min-width:var(--control-size);max-width:var(--control-size);
+  height:var(--control-size);flex:0 0 var(--control-size);
   padding:0;gap:0;border-radius:50%;border:1px solid transparent;
-  background:rgb(128 128 128 / 13%);box-shadow:none;
+  background:var(--control-neutral-rest);box-shadow:none;
   color:var(--text-primary);
   transition:background-color var(--liquid-close-fade-motion);
 }
-.ux-v2 .dialog-surface .liquid-close-button--compact:not(:disabled):is(:hover,:focus-visible),
-.dialog-surface .liquid-close-button--compact:not(:disabled):is(:hover,:focus-visible) {
-  border-color:transparent;background:rgb(128 128 128 / 24%);box-shadow:none;
+.ux-v2 .dialog-surface .liquid-icon-control:not(:disabled):is(:hover,:focus-visible),
+.dialog-surface .liquid-icon-control:not(:disabled):is(:hover,:focus-visible),
+.liquid-icon-control:not(:disabled):is(:hover,:focus-visible) {
+  border-color:transparent;background:var(--control-neutral-hover);box-shadow:none;
 }
-.liquid-close-button--compact > svg {width:var(--liquid-close-icon-size);height:var(--liquid-close-icon-size);}
-@media (prefers-reduced-motion:reduce){.dialog-surface .liquid-close-button--compact{transition:none;}}
+.liquid-icon-control > svg {width:var(--control-icon-size);height:var(--control-icon-size);}
+@media (prefers-reduced-motion:reduce){.liquid-icon-control{transition:none;}}

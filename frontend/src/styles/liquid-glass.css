@@ -142,7 +142,7 @@
 
   .ux-v2 .directory-filter-input::placeholder { color: var(--text-secondary); }
 
-  .ux-v2 .files-page .files-page-header .upload-control > .action-menu > .button--primary,
+  .workspace-add-button.button--primary,
   .ux-v2 .spotlight-search .search-submit,
   .liquid-auth-card .auth-form > .button--primary {
     background-color: var(--accent);

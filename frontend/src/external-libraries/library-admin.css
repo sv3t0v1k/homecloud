@@ -262,13 +262,13 @@
  .library-admin__browser {gap:10px;}
  .library-admin__tree-pane,.library-admin__permissions {padding:10px;gap:6px;}
  .library-admin__permissions .external-libraries__policy {gap:6px;}
- .library-admin__permissions .input,.library-admin__search .input {height:36px;min-height:36px;font-size:12px;border-radius:9px;}
+ .library-admin__permissions .input,.library-admin__search .input {height:var(--control-compact-size);min-height:var(--control-compact-size);font-size:12px;border-radius:var(--control-radius-field);}
  .library-admin__permissions .field {gap:3px;font-size:12px;}
  .library-admin__users {padding:4px 7px;gap:1px;}
  .library-admin .library-admin__user {min-height:32px;padding:2px 3px;gap:6px;line-height:1.15;}
  .library-admin__user span {display:flex;flex-wrap:wrap;align-items:baseline;gap:4px;font-size:12px;}
  .library-admin__user small {font-size:10px;}
- .library-admin__workspace-header .button,.library-admin__heading .button,.library-admin__policy-actions .button {min-height:36px;padding:6px 12px;font-size:12px;border-radius:10px;}
+ .library-admin__workspace-header .button,.library-admin__heading .button,.library-admin__policy-actions .button {min-height:var(--control-compact-size);padding:6px 12px;font-size:12px;border-radius:var(--control-radius-pill);}
  .library-admin__tree-row,.library-admin__folder-choice,.library-admin__twisty {min-height:34px;}
  .library-admin__tree {max-height:360px;}
 }
@@ -277,10 +277,10 @@
  .library-admin .library-admin__card {padding:8px 10px;}
  .library-admin .library-admin__card .library-admin__mode {font-size:10px;line-height:1.2;}
  .library-admin .library-admin__disk {width:34px;height:34px;}
- .library-admin .library-admin__permissions .input,.library-admin .library-admin__search .input {height:35px;min-height:35px;font-size:12px;border-radius:9px;padding-block:0;}
+ .library-admin .library-admin__permissions .input,.library-admin .library-admin__search .input {height:var(--control-compact-size);min-height:var(--control-compact-size);font-size:12px;border-radius:var(--control-radius-field);padding-block:0;}
  .library-admin .library-admin__permissions .library-admin__user {min-height:28px;line-height:1.2;}
  .library-admin .library-admin__permissions .muted {font-size:11px;line-height:1.35;}
- .library-admin .library-admin__heading .button,.library-admin .library-admin__workspace-header .button,.library-admin .library-admin__policy-actions .button {min-height:34px;height:34px;border-radius:10px;padding-block:4px;}
+ .library-admin .library-admin__heading .button,.library-admin .library-admin__workspace-header .button,.library-admin .library-admin__policy-actions .button {min-height:var(--control-compact-size);height:var(--control-compact-size);border-radius:var(--control-radius-pill);padding-block:4px;}
  .library-admin .library-admin__clear-append {min-height:22px;}
 }
 @media (min-width:950px) {
@@ -298,3 +298,12 @@
 .library-admin__management-mode>div{flex:1;min-width:min(100%,240px);display:grid;gap:var(--space-1);}
 .library-admin__management-mode h4,.library-admin__management-acl h4{margin:0;font-size:13px;font-weight:650;}
 .library-admin__management-acl {padding-top:var(--space-3);border-top:1px solid var(--divider);}
+
+/* Compact desktop is a named density variant. Touch targets stay 44px even
+   in wide touch windows and at the narrowest mobile width. */
+.library-admin .library-admin__switch {min-height:var(--control-size);}
+@media(pointer:coarse),(max-width:600px){
+  .library-admin .library-admin__workspace-header .button,.library-admin .library-admin__heading .button,.library-admin .library-admin__policy-actions .button {min-height:var(--control-size);height:auto;}
+  .library-admin .library-admin__permissions .input,.library-admin .library-admin__search .input {min-height:var(--control-size);height:auto;font-size:16px;}
+  .library-admin .library-admin__tree-row,.library-admin .library-admin__folder-choice,.library-admin .library-admin__twisty,.library-admin .library-admin__clear-append {min-height:var(--control-size);}
+}
