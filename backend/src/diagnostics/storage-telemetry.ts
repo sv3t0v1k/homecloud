@@ -1,18 +1,11 @@
 import { performance } from 'node:perf_hooks';
+import { isStorageTransferRoute } from './storage-transfer-routes';
 
 const SPEED_SECONDS = 60;
 const ERROR_SECONDS = 300;
 const emptyErrors = () => ({ invalid:0, limit:0, conflict:0, busy:0, unavailable:0, interrupted:0, server:0 });
 type ErrorCounts = ReturnType<typeof emptyErrors>;
 type Bucket = { second:number; intake:number; durable:number; errors:ErrorCounts };
-// Exact, static route templates from Express. Never inspect a URL, message or user.
-const upload = new Set([
-  '/uploads/session','/uploads/session/:uploadId/chunk','/uploads/session/:uploadId/complete',
-  '/sharing/public/:token/uploads/session','/sharing/public/:token/uploads/session/:uploadId/chunk','/sharing/public/:token/uploads/session/:uploadId/complete',
-  '/external-libraries/:id/folders/:folder/upload','/external-libraries/:id/folders/:folder/nfs-append', '/external-library-guest/:token/upload',
-  '/external-library-downloads/:id/:file/prepare','/sharing/public/:token/download',
-]);
-const download = new Set(['/external-library-downloads/:ticket','/external-library-guest/:token/files/:file','/files/:id/download']);
 function category(status:number):keyof ErrorCounts|undefined {
   if(status===400||status===422)return 'invalid';
   if(status===413||status===507)return 'limit';
@@ -39,9 +32,8 @@ export class StorageTelemetry {
     const item=this.bucket(Math.floor(this.now()/1000));item[kind]=add(item[kind],amount);
   }
   http(method:string,route:string,status:number):void {
-    const template=route.startsWith('/api/v1/')?route.slice('/api/v1'.length):route;
     const key=category(status);
-    if(!key||!((method==='POST'&&upload.has(template))||(method==='GET'&&download.has(template))))return;
+    if(!key||!isStorageTransferRoute(method,route))return;
     const item=this.bucket(Math.floor(this.now()/1000));item.errors[key]=add(item.errors[key],1);
   }
   snapshot(){

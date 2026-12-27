@@ -29,9 +29,14 @@ export class MetricsService {
     route: string,
     status: number,
     durationMs: number,
+    earlyTransferRoute?: string,
   ): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
-    recordStorageHttp(method, route, status);
+    recordStorageHttp(
+      method,
+      route === "unmatched" ? (earlyTransferRoute ?? route) : route,
+      status,
+    );
     const safeMethod = METHODS.has(method) ? method : "OTHER";
     // Only pass static Express route templates; unknown traffic shares one series.
     const safeRoute = /^\/[-a-zA-Z0-9_/:.*]{0,150}$/.test(route)
