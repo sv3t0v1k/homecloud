@@ -96,6 +96,7 @@ export class CreateFileVersions1792833700000 implements MigrationInterface {
         AND left("storagePath",1)='/')
     )`);
     await runner.query(`CREATE INDEX "IDX_file_version_cleanup_order" ON file_version_cleanup("createdAt",id)`);
+    await runner.query(`CREATE INDEX "IDX_file_version_cleanup_owner" ON file_version_cleanup("userId")`);
     await runner.query(`CREATE FUNCTION guard_file_version_cleanup_update() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         IF OLD."artifactDevice" IS NULL AND OLD."artifactInode" IS NULL AND NEW."artifactDevice" IS NOT NULL AND NEW."artifactInode" IS NOT NULL

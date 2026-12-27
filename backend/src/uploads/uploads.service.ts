@@ -1041,7 +1041,7 @@ export class UploadsService {
         this.assertUploadPath(tempPath);
         this.assertUploadPath(finalPath);
         const filesystem = this.workspaceResolver.filesystem();
-        const writeStream = fs.createWriteStream(finalPath, { flags: "wx" });
+        const writeStream = fs.createWriteStream(finalPath, { flags: "wx", mode: 0o600 });
         // pipeline can reject before an asynchronous fs.open finishes. A destroy
         // request is not a close: retain the session fence until pending open/I/O
         // and fd close have settled, then remove the unpublished destination.

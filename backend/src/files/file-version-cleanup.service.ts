@@ -6,6 +6,9 @@ import { acquireVersionProof, VersionObjectPlacement } from "./file-version-proo
 interface CleanupRow extends VersionObjectPlacement {
   id:string; userId:number; quotaHeld:boolean; contentSha256:string; artifactDevice:string|null; artifactInode:string|null;
 }
+// Shared process-wide across direct API requests and sweeper instances.
+const MAX_ACTIVE_CLEANUPS=2;
+let activeCleanups=0;
 @Injectable()
 export class FileVersionCleanupService implements OnModuleInit,OnModuleDestroy {
   private readonly logger=new Logger(FileVersionCleanupService.name);
@@ -33,10 +36,17 @@ export class FileVersionCleanupService implements OnModuleInit,OnModuleDestroy {
    * checkpoint is never treated as success. Missing after checkpoint is accepted
    * only with confined absence proof and directory fsync. */
   async cleanup(id:string):Promise<boolean> {
+    if(activeCleanups>=MAX_ACTIVE_CLEANUPS) return false;
+    activeCleanups++;
+    try {
+      return await this.cleanupOwned(id);
+    } finally {activeCleanups--;}
+  }
+  private async cleanupOwned(id:string):Promise<boolean> {
     const runner=this.db.createQueryRunner();
-    await runner.connect();
     let locked=false;
     try {
+      await runner.connect();
       const [lock]=await runner.query(`SELECT pg_try_advisory_lock(hashtextextended($1::text,3710001)) AS locked`,[id]);
       locked=lock.locked===true;
       if(!locked) return false;

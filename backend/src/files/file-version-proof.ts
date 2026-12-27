@@ -22,8 +22,15 @@ export interface VersionProofLease extends VerifiedVersionProof { device:string;
 type SecureStorage=Pick<StorageService,"resolveFilePath"|"openReadOnlyFileSecure"> & Partial<Pick<StorageService,"removeVersionOwned">>;
 const hex=/^[0-9a-f]{64}$/;
 function integrity():never { throw new ConflictException({code:"FILE_VERSION_INTEGRITY",message:"File version integrity could not be verified"}); }
+function safeOwnedStat(stat:fs.BigIntStats):boolean {
+  const owner=process.geteuid?.();
+  // Match native historical removal: old 0644 files are valid, but
+  // non-owner write/execute, special bits and aliases never become history.
+  return owner!==undefined && stat.isFile() && stat.uid===BigInt(owner) &&
+    stat.nlink===1n && (stat.mode&0o7033n)===0n;
+}
 function same(a:fs.BigIntStats,b:fs.BigIntStats):boolean {
-  return a.isFile() && b.isFile() && a.dev===b.dev && a.ino===b.ino && a.size===b.size && a.mode===b.mode && a.mtimeNs===b.mtimeNs && a.ctimeNs===b.ctimeNs;
+  return safeOwnedStat(a) && safeOwnedStat(b) && a.dev===b.dev && a.ino===b.ino && a.size===b.size && a.mode===b.mode && a.mtimeNs===b.mtimeNs && a.ctimeNs===b.ctimeNs;
 }
 /** Hashing is outside any database transaction. Never trust a client digest,
  * unverified historical checksum, pathname alone or size alone. Native access
@@ -38,7 +45,7 @@ export async function acquireVersionProof(storage:SecureStorage,placement:Versio
     const absolute=storage.resolveFilePath(placement);
     fd=storage.openReadOnlyFileSecure(absolute);
     const before=fs.fstatSync(fd,{bigint:true});
-    if(!before.isFile() || before.size!==size) integrity();
+    if(!safeOwnedStat(before) || before.size!==size) integrity();
     const hash=createHash("sha256");
     const buffer=Buffer.alloc(1024*1024);
     let offset=0n;

@@ -26,6 +26,30 @@ describe("Version object physical evidence",()=>{
     try{fs.renameSync(object,`${object}.old`);fs.writeFileSync(object,bytes);expect(()=>proof.assertCurrent()).toThrow();}
     finally{proof.close();}
   });
+  it.each([0o600,0o644])("accepts private or historical read-only mode %i",async mode=>{
+    fs.chmodSync(object,mode);
+    const proof=await acquireVersionProof(storage,placement(),digest);
+    try{expect(proof.sha256).toBe(digest);expect(()=>proof.assertCurrent()).not.toThrow();}
+    finally{proof.close();}
+  });
+  it.each([0o664,0o646,0o654,0o645,0o4644,0o2644,0o1644])("rejects unsafe permissions %i before streaming",async mode=>{
+    fs.chmodSync(object,mode);
+    const read=jest.spyOn(jest.requireActual<typeof fs>("node:fs"),"read");
+    try{
+      const pending=acquireVersionProof(storage,placement(),digest).then(proof=>{proof.close();return proof;});
+      await expect(pending).rejects.toMatchObject({response:{code:"FILE_VERSION_INTEGRITY"}});
+      expect(read).not.toHaveBeenCalled();
+    }finally{read.mockRestore();}
+  });
+  it("rejects hardlinks before streaming and after attestation",async()=>{
+    fs.linkSync(object,object+".alias");
+    const pending=acquireVersionProof(storage,placement(),digest).then(proof=>{proof.close();return proof;});
+    await expect(pending).rejects.toMatchObject({response:{code:"FILE_VERSION_INTEGRITY"}});
+    fs.unlinkSync(object+".alias");
+    const proof=await acquireVersionProof(storage,placement(),digest);
+    try{fs.linkSync(object,object+".alias");expect(()=>proof.assertCurrent()).toThrow();}
+    finally{proof.close();}
+  });
   it("fails closed on symlink/missing object or wrong declared size",async()=>{
     await expect(acquireVersionProof(storage,{...placement(),size:"1"},digest)).rejects.toThrow();
     fs.unlinkSync(object);await expect(acquireVersionProof(storage,placement(),digest)).rejects.toThrow();

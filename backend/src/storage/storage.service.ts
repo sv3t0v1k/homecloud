@@ -722,7 +722,7 @@ export class StorageService implements OnModuleDestroy {
     if(!boundary) throw new ServiceUnavailableException("Secure version cleanup requires Linux");
     this.registry.mounts.assertAccess(LEGACY_STORAGE_ID,true);
     const target=this.resolveFilePath(placement);
-    boundary.removeOwned(target,fd);
+    boundary.removeVersionOwned(target,fd);
     await boundary.syncDirectory(path.dirname(target));
     this.registry.mounts.assertAccess(LEGACY_STORAGE_ID,true);
   }

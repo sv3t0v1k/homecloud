@@ -280,7 +280,28 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
 
     if (!cleanupPending) {
       try {
-        await this.database.manager.delete(UserDeletionEntity, { userId });
+        cleanupPending = await this.database.transaction(async manager => {
+          if (this.versionPublication) {
+            const [queue] = await manager.query(
+              `SELECT EXISTS(SELECT 1 FROM file_version_cleanup WHERE "userId"=$1) AS pending`,
+              [userId],
+            );
+            if (!queue || typeof queue.pending !== "boolean") {
+              throw new Error("Version cleanup state unavailable");
+            }
+            if (queue.pending) {
+              // Legacy cleanup completed successfully. Retain the tombstone
+              // until the owner's separate version journal has physically
+              // drained, without re-unlinking completed legacy paths on retry.
+              await manager.update(UserDeletionEntity, { userId }, {
+                payload: { files: [], uploads: [] },
+              });
+              return true;
+            }
+          }
+          await manager.delete(UserDeletionEntity, { userId });
+          return false;
+        });
       } catch {
         cleanupPending = true;
         this.logger.error(`Failed to close cleanup journal for removed user ${userId}`);
