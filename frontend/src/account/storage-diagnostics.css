@@ -23,3 +23,8 @@
 .storage-diagnostic-list dt { min-width:0; color:var(--text-secondary); }
 .storage-diagnostic-list dd { margin:0; font-weight:650; font-variant-numeric:tabular-nums; }
 @media (max-width:720px) { .storage-diagnostics-heading { grid-template-columns:minmax(0,1fr); } .storage-diagnostics-grid { grid-template-columns:minmax(0,1fr); } .storage-diagnostic-card { padding:12px; } }
+
+.storage-diagnostic-speed {align-content:start;}
+.storage-diagnostic-completion {display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 8px;font-variant-numeric:tabular-nums;}
+.storage-diagnostic-speed-detail {padding-top:10px;border-top:1px solid var(--divider);}
+.storage-diagnostic-speed-detail dd {flex:none;white-space:nowrap;}

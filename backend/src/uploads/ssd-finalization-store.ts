@@ -789,7 +789,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     }
   }
 
-  async commit(operationId: string): Promise<FileEntity> {
+  async commit(operationId: string,startedAt?:number): Promise<FileEntity> {
     let newCommittedBytes = 0;
     const result = await this.db.transaction(async (manager) => {
       await this.requireDurability(manager);
@@ -906,7 +906,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         size: operation.totalSize,
       });
     });
-    if (newCommittedBytes > 0) recordStorageBytes("durable", newCommittedBytes);
+    if (newCommittedBytes > 0) recordStorageBytes("durable", newCommittedBytes,startedAt);
     return result;
   }
 }

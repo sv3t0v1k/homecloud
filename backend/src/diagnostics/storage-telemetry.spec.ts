@@ -11,6 +11,21 @@ describe('passive storage telemetry',()=>{
     expect(t.snapshot()).toMatchObject({intakeBytesPerSecond:200,durableBytesPerSecond:0});
     now=121_000;expect(t.snapshot()).toMatchObject({intakeBytesPerSecond:0,durableBytesPerSecond:0});
   });
+  it('retains the last measured successful operation and weighted actual-processing average through idle and ignores unobserved timing',()=>{
+    let now=0;
+    const t=new StorageTelemetry(()=>now,()=>Date.UTC(2026,11,27,0,0,0)+now);
+    expect(t.snapshot()).toMatchObject({intakeProcessing:null,durableProcessing:null});
+    now=2000;t.bytes('intake',6000,0);
+    now=5000;t.bytes('intake',2000,4000);
+    now=9000;t.bytes('durable',8000,5000);
+    const expected={intakeProcessing:{last:{bytesPerSecond:2000,durationMs:1000,completedAt:'2026-12-27T00:00:05.000Z'},averageBytesPerSecond:2667},durableProcessing:{last:{bytesPerSecond:2000,durationMs:4000,completedAt:'2026-12-27T00:00:09.000Z'},averageBytesPerSecond:2000}};
+    expect(t.snapshot()).toMatchObject(expected);
+    now=10000;t.bytes('durable',2000); // recovered commit, no observed start
+    t.bytes('intake',0,9000);t.bytes('intake',100,11000);t.bytes('intake',NaN,9000);
+    expect(t.snapshot()).toMatchObject(expected);
+    now=100000;
+    expect(t.snapshot()).toMatchObject({...expected,intakeBytesPerSecond:0,durableBytesPerSecond:0});
+  });
   it('categorizes known storage endpoints only, drops unknown routes and expires events',()=>{
     let now=0;const t=new StorageTelemetry(()=>now);
     t.http('POST','/api/v1/uploads/session/:uploadId/chunk',429);

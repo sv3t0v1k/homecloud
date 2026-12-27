@@ -542,7 +542,8 @@ describe("SSD upload service portable API orchestration", () => {
     const changed = Buffer.from(bytes); changed[0] ^= 1;
     await expect(service.uploadChunk(7, session.uploadId, 0, changed)).rejects.toThrow("different content");
     expect(fs.readFileSync(path.join(session.tempPath, "0"))).toEqual(bytes);
-    expect(observed.mock.calls).toEqual([["intake", bytes.length]]);
+    expect(observed.mock.calls).toEqual([["intake", bytes.length, expect.any(Number)]]);
+    expect(storageTelemetry.snapshot().intakeProcessing?.last.durationMs).toBeGreaterThan(0);
     } finally { observed.mockRestore(); }
   });
   it("defers ingress release while hashing/commit continues after request teardown", async () => {
