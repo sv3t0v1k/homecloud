@@ -1585,7 +1585,7 @@ and (min-width: 601px) {
 }
 
 /* Compact, responsive managed-file version history. */
-.file-version-panel { display:grid; gap:12px; min-width:0; }
+.file-version-panel { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; min-width:0; }
 .version-summary { display:grid; gap:4px; min-width:0; }
 .version-object-name { display:block; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .version-limit { display:grid; grid-template-columns:minmax(0,1fr) 64px auto; align-items:center; gap:8px; }
@@ -1598,7 +1598,8 @@ and (min-width: 601px) {
 .version-history-row small { opacity:.72; }
 .version-history-actions { display:flex; flex:0 0 auto; gap:4px; }
 .version-history-actions .icon-button { min-width:34px; min-height:34px; }
-.version-confirmation,.version-replace { display:grid; gap:8px; min-width:0; }
+.version-confirmation,.version-replace { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; min-width:0; }
 .version-confirmation p,.version-replace p { margin:0; }
-.version-replace input[type=file] { display:block; max-width:100%; margin-top:5px; }
+.version-replace .field-label { min-width:0; }
+.version-replace input[type=file] { display:block; width:100%; min-width:0; max-width:100%; margin-top:5px; }
 @media (max-width:390px) { .version-limit { grid-template-columns:minmax(0,1fr) 64px; } .version-limit button { grid-column:1/-1; } .version-history-row { padding:6px; } }
