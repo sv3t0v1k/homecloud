@@ -126,6 +126,29 @@ describe('UploadQueue', () => {
     expect(server.creates()).toBe(1);
   });
 
+  it('waits for the explicit name-conflict choice before admitting a new upload', async () => {
+    const server=fixture(),original=request.getMockImplementation()!
+    vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'})
+    request.mockImplementation(async cfg=>cfg.url==='/uploads/limits'?{effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}:original(cfg))
+    const q=queue(window.localStorage)
+    const decision=deferred()
+    const picked=q.addOwnerFile(ssdFile('original.bin',3),2,'Мои файлы',async()=>{await decision.promise;return {kind:'replace',target:{fileId:7,name:'original.bin',generation:null,parentId:2}} as const})
+    await Promise.resolve()
+    expect(server.creates()).toBe(0)
+    decision.resolve()
+    const id=await picked
+    await vi.waitFor(()=>expect(state(q,id!).state).toBe('completed'))
+    expect(server.calls.find(call=>call.url==='/uploads/session/version-admit/complete')!.data).toMatchObject({filename:'original.bin',replacementFileId:7,replacementGeneration:null,parentId:2})
+    expect(server.calls.filter(call=>call.url==='/uploads/session')).toHaveLength(0)
+    const cancelled=await q.addOwnerFile(file('other.bin',3),2,undefined,async()=>({kind:'cancel'} as const))
+    expect(cancelled).toBeUndefined()
+    expect(server.creates()).toBe(1)
+    const kept=await q.addOwnerFile(file('original.bin',3),2,undefined,async()=>({kind:'keep'} as const))
+    await vi.waitFor(()=>expect(state(q,kept!).state).toBe('completed'))
+    expect(server.calls.find(call=>call.url==='/uploads/session')!.data).not.toHaveProperty('replacementFileId')
+    expect(server.creates()).toBe(2)
+  })
+
   it('discovery never implicitly resumes a pending replacement from ordinary upload selection',async()=>{
     const server=fixture()
     const existing:TestSession & {replacementFileId:number;replacementGeneration:string;expectedSha256:string}={uploadId:'replacement-existing',filename:'original.bin',parentId:2,totalSize:3,chunkSize:3,totalChunks:1,uploadedSize:0,status:'uploading',expiresAt:'2030-01-01T00:00:00Z',chunks:[],replacementFileId:7,replacementGeneration:'a0000000-0000-4000-8000-000000000001',expectedSha256:'a'.repeat(64)}
@@ -942,7 +965,9 @@ describe('UploadQueue', () => {
     await expect(restored.addOwnerFile(new File([new Uint8Array(10).fill(85)], 'artifact.bin'), 11)).rejects.toThrow('отличается')
     expect(server.creates()).toBe(1)
     const same = file()
-    const picks = await Promise.all([restored.addOwnerFile(same, 11), restored.addOwnerFile(same, 11)])
+    const resolveConflict = vi.fn(async () => ({kind:'cancel'} as const))
+    const picks = await Promise.all([restored.addOwnerFile(same, 11, undefined, resolveConflict), restored.addOwnerFile(same, 11, undefined, resolveConflict)])
+    expect(resolveConflict).not.toHaveBeenCalled()
     expect(picks).toEqual([id, id])
     await vi.waitFor(() => expect(state(restored, id).state).toBe('completed'))
     expect(server.creates()).toBe(1)

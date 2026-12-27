@@ -13,7 +13,7 @@ import request from "supertest";
 import { JwtGuard } from "../../auth/guards/jwt.guard";
 import { HttpExceptionFilter } from "../../common/errors/http-exception.filter";
 import { assertNfsActor } from "../nfs/nfs-library-adapter";
-import { createExternalLibrarySchema } from "../library-schema-v1";
+import { createLibraryTables } from "../library-store";
 import { libraryPathKey, readLibraryAccess } from "../library-store";
 import { parseNfsAppendProfile } from "./nfs-append-profile";
 import { nfsAppendDirectoryIdentity } from "./nfs-append-directory-identity";
@@ -61,7 +61,11 @@ const library = randomUUID(),
   folder = libraryPathKey([p.uploadDirectory]),
   identity = nfsAppendDirectoryIdentity(p, p.uploadHandleSha256);
 const route =
-  "/api/v1/external-libraries/" + library + "/folders/" + folder + "/nfs-append";
+  "/api/v1/external-libraries/" +
+  library +
+  "/folders/" +
+  folder +
+  "/nfs-append";
 const hash = (v: string) => createHash("sha256").update(v).digest("hex");
 const make = () => ({
   operationId: randomUUID(),
@@ -94,7 +98,7 @@ pg("pinned owner append HTTP transport on isolated PG", () => {
     }).initialize();
     await db.query(`CREATE TABLE users(id INTEGER PRIMARY KEY,"isActive" boolean NOT NULL,"sessionVersion" bigint NOT NULL,"legacyAccessRevoked" boolean NOT NULL,role text NOT NULL);
       CREATE TABLE upload_admission_settings(id int PRIMARY KEY,manual_paused boolean NOT NULL); INSERT INTO upload_admission_settings VALUES(1,false)`);
-    await createExternalLibrarySchema(db.manager);
+    await createLibraryTables(db.manager);
     await createNfsAppendOperationsSchema(db.manager);
     const m = await Test.createTestingModule({
       controllers: [NfsAppendUploadController, ExternalLibrariesController],

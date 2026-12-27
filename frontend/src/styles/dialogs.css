@@ -1603,3 +1603,20 @@ and (min-width: 601px) {
 .version-replace .field-label { min-width:0; }
 .version-replace input[type=file] { display:block; width:100%; min-width:0; max-width:100%; margin-top:5px; }
 @media (max-width:390px) { .version-limit { grid-template-columns:minmax(0,1fr) 64px; } .version-limit button { grid-column:1/-1; } .version-history-row { padding:6px; } }
+
+/* Unified file-version editor and explicit upload collision choice. */
+.version-current { background:var(--accent-soft); border-color:var(--accent-muted); padding:12px; }
+.version-history-row :is(strong, small) { white-space: normal; overflow-wrap: anywhere; }
+.version-history-actions .icon-button { min-width: 44px; min-height: 44px; }
+.version-current > svg { color:var(--accent); flex-shrink:0; }
+.version-section-heading { margin:4px 0 0; font-size:12px; color:var(--text-secondary); font-weight:650; }
+.version-upload-selection,.version-collision { display:grid; gap:12px; min-width:0; }
+.version-upload-selection { padding:12px; background:var(--surface-primary); border-radius:14px; }
+.version-collision-values { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.version-collision-values p { margin:0; padding:10px; background:var(--surface-primary); border-radius:12px; }
+.version-collision-values strong { display:block; font-variant-numeric:tabular-nums; }
+.version-collision p { margin:0; overflow-wrap:anywhere; }
+.version-collision .version-object-name { white-space:normal; overflow-wrap:anywhere; }
+.version-collision-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.version-collision-actions .button--primary { grid-column:1/-1; }
+.version-collision-actions button { min-width:0; white-space:normal; }

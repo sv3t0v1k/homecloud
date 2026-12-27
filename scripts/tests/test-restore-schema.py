@@ -33,10 +33,11 @@ def source_migrations():
         "1792833700000:CreateFileVersions1792833700000",
         "1792833710000:EnableSsdVersionPublication1792833710000",
         "1792833800000:StorageAnalyzerIndexes1792833800000",
+        "1792833900000:ExternalLibraryEnabled1792833900000",
     ]
-    if len(rows) != 57 or rows[-5:] != expected_release:
+    if len(rows) != 58 or rows[-6:] != expected_release:
         raise AssertionError('Unexpected 1.1.2 migration suffix')
-    rows = rows[:-5]
+    rows = rows[:-6]
     if len(rows) != 52 or rows.pop() != "1792833400000:CreateNfsAppendOperations1792833400000" or rows.pop() != "1792833300000:CreateUserFavorites1792833300000" or rows.pop() != "1792833200000:ActiveSessionManagement1792833200000" or rows.pop() != "1792833100000:NativeDownloadContinuation1792833100000" or rows.pop() != "1792833000000:UploadAdmissionSettings1792833000000" or rows.pop() != "1792832900000:OwnerAdmissionReceipts1792832900000" or rows.pop() != "1792832800000:ExternalLibraryDeliveries1792832800000" or rows.pop() != "1792832700000:CreateExternalLibraries1792832700000" or rows.pop() != "1792832600000:PublicFolderShowcase1792832600000" or rows.pop() != "1792832500000:FinalizeOwnerSsdFilename1792832500000" or rows.pop() != "1792832400000:PublicShareAppearance1792832400000":
         raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
     if rows[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -99,13 +100,15 @@ NATIVE_MIGRATIONS = UPLOAD_ADMISSION_MIGRATIONS + ['1792833100000:NativeDownload
 ACTIVE_SESSIONS_MIGRATIONS = NATIVE_MIGRATIONS + ['1792833200000:ActiveSessionManagement1792833200000']
 FAVORITES_MIGRATIONS = ACTIVE_SESSIONS_MIGRATIONS + ['1792833300000:CreateUserFavorites1792833300000']
 NFS_APPEND_MIGRATIONS = FAVORITES_MIGRATIONS + ['1792833400000:CreateNfsAppendOperations1792833400000']
-RELEASE_MIGRATIONS = NFS_APPEND_MIGRATIONS + [
+PREVIOUS_RELEASE_MIGRATIONS = NFS_APPEND_MIGRATIONS + [
     "1792833500000:SearchMetadataIndexes1792833500000",
     "1792833600000:CreateFileActivity1792833600000",
     "1792833700000:CreateFileVersions1792833700000",
     "1792833710000:EnableSsdVersionPublication1792833710000",
     "1792833800000:StorageAnalyzerIndexes1792833800000",
 ]
+RELEASE_MIGRATIONS = PREVIOUS_RELEASE_MIGRATIONS + ["1792833900000:ExternalLibraryEnabled1792833900000"]
+EXTERNAL_ENABLED_CATALOG = '99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888'
 EXTERNAL_DELIVERY_CATALOG = 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a'
 EXTERNAL_CATALOG = '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895'
 
@@ -115,9 +118,17 @@ class RestoreSchema(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(self.gate(NFS_APPEND_TABLES,migrations=NFS_APPEND_MIGRATIONS).returncode,0)
         self.assertNotEqual(self.gate(NFS_APPEND_TABLES,current=True,migrations=NFS_APPEND_MIGRATIONS).returncode,0)
-        self.assertNotEqual(self.gate(CURRENT_TABLES,migrations=RELEASE_MIGRATIONS[:-1]).returncode,0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES,migrations=RELEASE_MIGRATIONS[:-2] + RELEASE_MIGRATIONS[-1:]).returncode,0)
         self.assertNotEqual(self.gate(CURRENT_TABLES,current=True,release_catalog=False).returncode,0)
         self.assertNotEqual(self.gate(CURRENT_TABLES,migrations=NFS_APPEND_MIGRATIONS).returncode,0)
+
+    def test_library_enabled_migration_requires_matching_catalog_and_accepts_prior_test_backup(self):
+        previous, new = PREVIOUS_RELEASE_MIGRATIONS, RELEASE_MIGRATIONS
+        self.assertEqual(self.gate(CURRENT_TABLES, migrations=previous).returncode, 0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=previous).returncode, 0)
+        self.assertEqual(self.gate(CURRENT_TABLES, current=True, migrations=new).returncode, 0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=new, external_catalog_override=EXTERNAL_CATALOG).returncode, 0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=previous, external_catalog_override=EXTERNAL_ENABLED_CATALOG).returncode, 0)
 
     def test_project_showcase_schema_generation(self):
         new_migrations = SHOWCASE_MIGRATIONS
@@ -189,7 +200,7 @@ class RestoreSchema(unittest.TestCase):
 
     def gate(self, tables, count=None, query_fail=False, views=(), current=False,
              migrations=None, missing_columns='', pending=False, trigger_count=6,
-             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True, showcase_catalog=True, external_catalog=True, delivery_catalog=True, owner_catalog=True, restored_owner_catalog=False, maintenance_catalog=True, maintenance_row=True, native_catalog=True, session_catalog=True, favorites_catalog=True, append_catalog=True, release_catalog=True):
+             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True, showcase_catalog=True, external_catalog=True, delivery_catalog=True, owner_catalog=True, restored_owner_catalog=False, maintenance_catalog=True, maintenance_row=True, native_catalog=True, session_catalog=True, favorites_catalog=True, append_catalog=True, release_catalog=True, external_catalog_override=None):
         source = (ROOT / 'scripts/restore.sh').read_text()
         if BASELINE:
             start = source.index('TABLE_COUNT=$(docker compose exec')
@@ -215,7 +226,7 @@ class RestoreSchema(unittest.TestCase):
                    TEST_COVER_CATALOG='t' if cover_catalog else 'f',
                    TEST_SSD_FILENAME_CATALOG='t' if ssd_filename_catalog else 'f',
                    TEST_SHOWCASE_CATALOG='t' if showcase_catalog else 'f',
-                   TEST_EXTERNAL_CATALOG=EXTERNAL_CATALOG if external_catalog else 'wrong',
+                   TEST_EXTERNAL_CATALOG=external_catalog_override or ((EXTERNAL_ENABLED_CATALOG if migrations==RELEASE_MIGRATIONS else EXTERNAL_CATALOG) if external_catalog else 'wrong'),
                    TEST_OWNER_ADMISSION_CATALOG=(
                        '87d4a1982a6ff3a63bdc28191a5b385f8d72b960381dbb4df77cde8f80495f31' if restored_owner_catalog
                        else '1bdfd91f551015019257a4e953cbeb8fca8f7327107d3862661ccb7908c5fc78' if owner_catalog else 'wrong'
@@ -232,11 +243,11 @@ class RestoreSchema(unittest.TestCase):
                    TEST_VIEWER_BOUND='true' if len(migrations) >= 38 else 'false',
                    TEST_VIEWER_CATALOG='t' if viewer_catalog else 'f',
                    TEST_MISSING_COLUMNS=missing_columns, TEST_PENDING='1' if pending else '0',
-                    TEST_PREVIEW_CATALOG=(RELEASE_PREVIEW_CATALOG if migrations==RELEASE_MIGRATIONS else PREVIEW_CATALOG).replace(
+                    TEST_PREVIEW_CATALOG=(RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
                         'triggers:6:', f'triggers:{trigger_count}:'
                     ).replace(
                         catalog_failure + ':', catalog_failure + ':invalid:'
-                    ) if catalog_failure else (RELEASE_PREVIEW_CATALOG if migrations==RELEASE_MIGRATIONS else PREVIEW_CATALOG).replace(
+                    ) if catalog_failure else (RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
                         'triggers:6:', f'triggers:{trigger_count}:'
                     ))
         script = '''set -euo pipefail

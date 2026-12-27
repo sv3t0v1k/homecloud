@@ -23,7 +23,8 @@ import { downloadOriginalFile, downloadSelectionArchive } from './download'
 import { fileBatchMessage, fileTargetKey, runFileBatch, type FileTarget } from './fileBatch'
 import { droppedEntries, inputEntries, pickDirectory } from '../sharing/publicTree'
 import { enqueueTree } from './treeUpload'
-import { localFileReadError, UploadQueue, uploadStateLabels, type UploadQueueItem } from './uploadQueue'
+import { useUploadNameCollision } from './useUploadNameCollision'
+import { localFileReadError, UploadQueue, uploadStateLabels, type UploadQueueItem, type NewOwnerUploadResolver } from './uploadQueue'
 import { formatEta, formatUploadSpeed, liveUploadBytes, uploadTotals } from './uploadSpeed'
 import { useFileUploadSpeed, useQueueUploadSpeed } from './useUploadMetrics'
 import {
@@ -231,6 +232,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
   const [fallbackQueue] = useState(() => new UploadQueue(0, null))
   const queue = providedQueue ?? fallbackQueue
   const treeScopeIsCurrent = useTreeRecoveryScope(queue, folderId)
+  const collision = useUploadNameCollision(queue, folderId ?? undefined)
   const [dragging, setDragging] = useState(false)
   const [dropError, setDropError] = useState<string | null>(null)
   const dragDepth = useRef(0)
@@ -319,7 +321,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
         collectionLock.current = true; setCollecting(true); setDropError(null)
         const target = folderId ?? undefined
         void droppedEntries(event.dataTransfer.items ?? [] as unknown as DataTransferItemList, event.dataTransfer.files)
-          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }, directoryPath, { scopeIsCurrent: treeScopeIsCurrent }))
+          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }, directoryPath, { scopeIsCurrent: treeScopeIsCurrent, resolveNewFile: collision.makeResolver() }))
           .catch((cause: unknown) => { if (alive.current) setDropError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить дерево папки. Уже добавленные объекты сохранены. Проверьте папку перед повтором.')) })
           .finally(() => { collectionLock.current = false; if (alive.current) setCollecting(false) })
       }}>
@@ -391,6 +393,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
             enabled={readyPage !== null}
             queue={queue}
             destinationPath={directoryPath}
+            makeResolver={collision.makeResolver}
             onUploaded={() => setReloadKey((key) => key + 1)}
             parentId={folderId ?? undefined}
           />
@@ -422,6 +425,22 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
           motionPath={`/${readyPage.crumbs.map(crumb => crumb.id).join('/')}`}
         /></>
       ) : null}
+      {collision.prompt ? <SmallDialog title="Файл с таким именем уже есть" onClose={() => collision.respond('cancel')}>
+        <div className="version-collision">
+          <strong className="version-object-name" title={collision.prompt.file.name}>{collision.prompt.file.name}</strong>
+          <div className="version-collision-values">
+            {collision.prompt.existingSize !== undefined ? <p>Текущий файл: <strong>{formatBytes(collision.prompt.existingSize)}</strong></p> : null}
+            <p>Новый файл: <strong>{formatBytes(collision.prompt.file.size)}</strong></p>
+          </div>
+          <p className="muted">Новая версия сохранит имя и ссылки. При сохранении обоих файлы останутся отдельными.</p>
+          {collision.prompt.reason ? <p className="muted" role="status">{collision.prompt.reason}</p> : null}
+          <div className="version-collision-actions">
+            <button type="button" className="button button--primary" disabled={!collision.prompt.target} onClick={() => collision.respond('replace')}>Сохранить новой версией</button>
+            <button type="button" className="button button--ghost" onClick={() => collision.respond('keep')}>Сохранить оба</button>
+            <button type="button" className="button button--ghost" onClick={() => collision.respond('cancel')}>Отмена</button>
+          </div>
+        </div>
+      </SmallDialog> : null}
       {!providedQueue ? <UploadManager queue={queue} /> : null}
     </section>
   )
@@ -584,7 +603,7 @@ function DirectoryTable({
 
   const [shareTarget, setShareTarget] = useState<ShareDialogTarget | null>(null)
   const [previewFile, setPreviewFile] = useState<FileItem | null>(null)
-  const [versionDialog,setVersionDialog]=useState<{fileId:number;mode:'history'|'replace'}|null>(null)
+  const [versionDialog,setVersionDialog]=useState<number|null>(null)
   const [action, setAction] = useState<ItemAction | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -982,8 +1001,7 @@ function DirectoryTable({
       ...(canPreviewOwnedFile(file) ? [{ label: 'Просмотр', icon: 'file' as const, onSelect: () => setPreviewFile(file) }] : []),
       ...favoriteItems(file.id),
       { label: 'Скачать', icon: 'download', onSelect: () => void downloadFromMenu(file) },
-      { label: 'История версий', icon: 'undo', onSelect: () => setVersionDialog({fileId:file.id,mode:'history'}) },
-      { label: 'Заменить файл', icon: 'upload', onSelect: () => setVersionDialog({fileId:file.id,mode:'replace'}) },
+      { label: 'Версии файла', icon: 'undo', onSelect: () => setVersionDialog(file.id) },
       { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: file.id, name: file.name, isFolder: false, mimeType: file.mimeType, updatedAt: file.updatedAt }) },
       { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'file', item: file, action: 'rename' }) },
       { label: 'Переместить', icon: 'move', onSelect: () => openAction({ kind: 'file', item: file, action: 'move' }) },
@@ -1360,7 +1378,7 @@ function DirectoryTable({
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
               ]} /></td>
             </tr>)}
-            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', successMark: 'none', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onVersions={() => setVersionDialog({fileId:file.id,mode:'history'})} onReplace={() => setVersionDialog({fileId:file.id,mode:'replace'})} onShare={() => setShareTarget({
+            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', successMark: 'none', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onVersions={() => setVersionDialog(file.id)} onShare={() => setShareTarget({
       fileId: file.id,
       name: file.name,
       isFolder: false,
@@ -1372,7 +1390,7 @@ function DirectoryTable({
       )}
       {!action && !bulk && pending ? <p className="muted" role="status">Операция продолжается…</p> : null}
       {!action && error ? <p className="inline-alert" role="alert">{error}</p> : null}
-      {versionDialog?<SmallDialog title={versionDialog.mode==='replace'?'Заменить файл':'История версий'} onClose={()=>setVersionDialog(null)}><FileVersionPanel fileId={versionDialog.fileId} mode={versionDialog.mode} queue={queue} destinationPath={destinationPath} onChanged={()=>onChanged()} onClose={()=>setVersionDialog(null)} /></SmallDialog>:null}
+      {versionDialog!==null?<SmallDialog title="Версии файла" onClose={()=>setVersionDialog(null)}><FileVersionPanel fileId={versionDialog} currentUpdatedAt={contents.files.find(file=>file.id===versionDialog)?.updatedAt} queue={queue} destinationPath={destinationPath} onChanged={()=>onChanged()} onClose={()=>setVersionDialog(null)} /></SmallDialog>:null}
       {shareTarget ? <ShareDialog onClose={() => setShareTarget(null)} target={shareTarget} /> : null}
       {previewFile ? <PreviewModal
         file={previewFile}
@@ -1395,7 +1413,7 @@ function DirectoryTable({
   )
 }
 
-function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onVersions, onReplace, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { highlighted: boolean; selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onVersions():void; onReplace():void; onShare(): void }) {
+function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onVersions, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { highlighted: boolean; selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onVersions():void; onShare(): void }) {
   const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'handed-off'>('idle')
   const [downloadError, setDownloadError] = useState<string | null>(null)
   const downloadPending = useRef(false)
@@ -1420,8 +1438,7 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
       ...(previewable ? [{ label: 'Просмотр', icon: 'file' as const, onSelect: onPreview }] : []),
       ...(favorites ? [favorites.action(ownFavoriteKey(file.id))] : []),
       { label: downloadState === 'downloading' ? 'Подготавливаем…' : 'Скачать', icon: 'download', disabled: downloadState === 'downloading', onSelect: () => void download() },
-      { label: 'История версий', icon: 'undo', onSelect: onVersions },
-      { label: 'Заменить файл', icon: 'upload', onSelect: onReplace },
+      { label: 'Версии файла', icon: 'undo', onSelect: onVersions },
       { label: 'Поделиться', icon: 'link', onSelect: onShare },
       { label: 'Переименовать', icon: 'edit', onSelect: () => onAction('rename') },
       { label: 'Переместить', icon: 'move', onSelect: () => onAction('move') },
@@ -1528,7 +1545,7 @@ export function UploadQueueProvider({ ownerId, children }: { ownerId: number; ch
     </DirectoryMotionContext.Provider>
 }
 
-function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }: { destinationPath: string; enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue }) {
+function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath, makeResolver }: { destinationPath: string; enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue; makeResolver(): NewOwnerUploadResolver }) {
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
   const treeScopeIsCurrent = useTreeRecoveryScope(queue, parentId)
   const [createOpen, setCreateOpen] = useState(false)
@@ -1550,7 +1567,7 @@ function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }
   async function add(entries: Parameters<typeof enqueueTree>[0], target = parentId) {
     if (busy.current || !enabled) return
     busy.current = true; setCollecting(true); setTreeError(null)
-    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded, destinationPath, { scopeIsCurrent: treeScopeIsCurrent }) }
+    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded, destinationPath, { scopeIsCurrent: treeScopeIsCurrent, resolveNewFile: makeResolver() }) }
     catch (cause) { if (alive.current) setTreeError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить папку. Уже добавленные объекты сохранены. Проверьте результат перед повтором.')) }
     finally { busy.current = false; if (alive.current) setCollecting(false) }
   }

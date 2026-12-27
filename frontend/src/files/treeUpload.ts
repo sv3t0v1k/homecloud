@@ -1,5 +1,5 @@
 import { createFolder } from './api'
-import { newOwnerAdmissionKey, OWNER_TREE_REPLAY_MS, validOwnerAdmissionKey, type UploadQueue } from './uploadQueue'
+import { newOwnerAdmissionKey, OWNER_TREE_REPLAY_MS, validOwnerAdmissionKey, type UploadQueue, type NewOwnerUploadResolver } from './uploadQueue'
 import { ApiError } from '../api/errors'
 import { withChunkRetry, type RetryBudget } from './upload'
 import { manifest, type TreeEntry } from '../sharing/publicTree'
@@ -9,7 +9,7 @@ interface TreeBatch {
   done: boolean[]
 }
 
-interface RecoveryChoice { replace?: string; volatile?: string; scopeIsCurrent?: () => boolean }
+interface RecoveryChoice { replace?: string; volatile?: string; scopeIsCurrent?: () => boolean; resolveNewFile?: NewOwnerUploadResolver }
 const VOLATILE_MESSAGE = 'Браузер не может сохранить состояние папки. Если продолжить, после закрытия или обновления вкладки автоматического восстановления не будет.'
 const activeBatches = new WeakMap<UploadQueue, Set<string>>()
 
@@ -44,7 +44,9 @@ export async function enqueueTree(entries: TreeEntry[], queue: UploadQueue, pare
   }
   verifyCurrent()
   if (!alive()) return
-  const ledger = nodes.some(node => node.kind === 'folder') ? await queue.ownerTreeLedger?.() : null
+  const hasFolders = nodes.some(node => node.kind === 'folder')
+  const resolver = hasFolders ? undefined : choice.resolveNewFile
+  const ledger = hasFolders ? await queue.ownerTreeLedger?.() : null
   if (!alive()) return
   const digest = ledger ? await identity(nodes, parentId) : ''
   if (!alive()) return
@@ -157,7 +159,10 @@ export async function enqueueTree(entries: TreeEntry[], queue: UploadQueue, pare
               } catch { /* Expired or corrupt ledger is not rewritten. */ }
             })
           } else {
-            try { await queue.addOwnerFile(file, target, paths.get(target)) }
+            try {
+              if (resolver) await queue.addOwnerFile(file, target, paths.get(target), resolver)
+              else await queue.addOwnerFile(file, target, paths.get(target))
+            }
             catch (error) { selectionError ??= error } // Независимые файлы пачки всё равно попадут в очередь.
           }
         }
