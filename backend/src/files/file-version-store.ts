@@ -1,3 +1,4 @@
+import { recordFileActivity } from "../activity/activity-store";
 import type { VerifiedVersionProof } from "./file-version-proof";
 import { createHash, randomUUID } from "node:crypto";
 import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
@@ -171,6 +172,7 @@ export async function restoreHistoricalPlacement(manager: EntityManager, request
   if(attested?.contentGeneration!==updated.contentGeneration) throw new Error("Lost content generation transition");
   await manager.query(`DELETE FROM file_versions WHERE id=$1 AND "fileId"=$2`,[request.versionId,file.id]);
   await manager.query(`UPDATE file_version_operations SET state='committed',"resultGeneration"=$2,"updatedAt"=now() WHERE id=$1`,[request.requestId,updated.contentGeneration]);
+  await recordFileActivity(manager,request.userId,file.id,"restore",`restore:${request.requestId}`);
   return {id:request.requestId,generation:updated.contentGeneration};
 }
 

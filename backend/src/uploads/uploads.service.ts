@@ -1224,6 +1224,8 @@ export class UploadsService {
               replacement ? "replace" : current.origin === "public" ? "public-upload" : "upload",
               replacement ? `replace:${replacement.operationId}` : `upload:${file.id}`);
           }
+          // Ledger pruning can wait; recheck guest expiry at the final commit boundary.
+          if (access && this.activityRecording) await this.authorizeSession(publication, current, access);
           // From this point a lost COMMIT acknowledgement must preserve the object.
           commitAttempted = true;
           return { file, session: current };

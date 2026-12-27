@@ -895,12 +895,12 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
       );
       // Locks prevent revocation and moves, but a proof or link can still
       // expire while waiting for namespace allocation or quota updates.
-      if (this.access) await this.authorize(manager, session, false);
       if (this.activityRecording) {
         await recordFileActivity(manager,row.userId,id,
           replacement ? "replace" : session.origin === "public" ? "public-upload" : "upload",
           replacement ? `replace:${replacement.operationId}` : `upload:${id}`);
       }
+      if (this.access) await this.authorize(manager, session, false);
       if (this.mode === "ssd") newCommittedBytes = operation.totalSize;
       return Object.assign(new FileEntity(), file, {
         size: operation.totalSize,

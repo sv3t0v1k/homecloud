@@ -145,6 +145,7 @@ postgres("File version persistence boundaries", () => {
     expect(await db.query(`SELECT "relativeObjectKey",size,"contentSha256","contentSize" FROM file_versions`)).toEqual([{relativeObjectKey:"1/current",size:"12",contentSha256:oldDigest,contentSize:"12"}]);
     expect(await db.query(`SELECT "storageUsed" FROM users`)).toEqual([{storageUsed:"17"}]);
     expect(await db.transaction(manager=>restoreHistoricalPlacement(manager,input,proof))).toEqual(result);
+    expect(await db.query(`SELECT kind,count(*)::int AS count FROM file_activity GROUP BY kind`)).toEqual([{kind:"restore",count:1}]);
     expect(await db.query(`SELECT count(*)::int AS count FROM file_versions`)).toEqual([{count:1}]);
   });
 
