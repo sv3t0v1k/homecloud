@@ -21,7 +21,7 @@ COPY_CURRENT = CORE + ' upload_chunks download_capabilities storage_locations up
 PREVIEW = COPY_CURRENT + ' user_deletion_operations'
 VIEWER = PREVIEW + ' viewer_capabilities'
 PREVIOUS = VIEWER + ' public_share_appearance public_folder_showcase external_libraries external_library_nodes external_library_acl external_library_links external_library_uploads owner_admission_receipts upload_admission_settings user_favorites nfs_append_operations file_activity recent_files file_versions file_version_operations file_version_cleanup'
-CURRENT = PREVIOUS + ' external_library_management_operations'
+CURRENT = PREVIOUS + ' external_library_management_operations external_library_management_refusals'
 MIGRATIONS = []
 for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     timestamp = path.name.split('-', 1)[0]
@@ -205,7 +205,7 @@ docker() {
         *"Exact external library delivery catalog"*) printf 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a\n' ;;
         *"Exact external library catalog"*)
           if [ -f "$TEST_TMP/migrated" ] || [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MIGRATIONS" ]; then
-            printf 'fc2d222e20df8aa66905f71b57d7e9274659bb9f6d0507df52145616af49ca5f\n'
+            printf 'f80f6e717d52f97d541bff8fd892357db430b478c3519da649cb30ce08ffe951\n'
           elif [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_PRIOR_RELEASE_MIGRATIONS" ]; then printf '99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888\n'
           else printf '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895\n'; fi ;;
         *"Exact public folder showcase catalog"*) printf 't\n' ;;

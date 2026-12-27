@@ -9728,7 +9728,7 @@ class SSDDrainPostgresSession:
             + (" OR EXISTS (SELECT 1 FROM public.nfs_append_operations WHERE phase IS NULL OR phase NOT IN ('done','cancelled'))" if getattr(self,'append',False) else "")
             + (" OR EXISTS (SELECT 1 FROM public.external_library_management_operations WHERE phase IS NULL OR phase NOT IN ('reconciled','rejected')) OR EXISTS (SELECT 1 FROM public.external_libraries WHERE management_pending IS NOT NULL)"
                if getattr(self,'management',False) else "")
-            + (" OR EXISTS (SELECT 1 FROM public.external_library_management_operations) OR EXISTS (SELECT 1 FROM public.external_libraries WHERE management_enabled)"
+            + (" OR EXISTS (SELECT 1 FROM public.external_library_management_operations) OR EXISTS (SELECT 1 FROM public.external_library_management_refusals) OR EXISTS (SELECT 1 FROM public.external_libraries WHERE management_enabled)"
                if getattr(self,'management_restore',False) else "")
             + " THEN 'busy' ELSE 'idle' END", deadline)
         require(value in (b'busy', b'idle'), 'invalid SSD drain writer state')

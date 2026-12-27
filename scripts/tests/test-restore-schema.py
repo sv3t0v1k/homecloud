@@ -89,7 +89,7 @@ NATIVE_TABLES = OWNER_ADMISSION_TABLES | {'upload_admission_settings'}
 FAVORITES_TABLES = NATIVE_TABLES | {'user_favorites'}
 NFS_APPEND_TABLES = FAVORITES_TABLES | {'nfs_append_operations'}
 ENABLED_TABLES = NFS_APPEND_TABLES | {'file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup'}
-CURRENT_TABLES = ENABLED_TABLES | {'external_library_management_operations'}
+CURRENT_TABLES = ENABLED_TABLES | {'external_library_management_operations','external_library_management_refusals'}
 COVER_MIGRATIONS = CURRENT_MIGRATIONS + ['1792832400000:PublicShareAppearance1792832400000']
 FINAL_NAME_MIGRATIONS = COVER_MIGRATIONS + ['1792832500000:FinalizeOwnerSsdFilename1792832500000']
 SHOWCASE_MIGRATIONS = FINAL_NAME_MIGRATIONS + ['1792832600000:PublicFolderShowcase1792832600000']
@@ -111,7 +111,7 @@ PREVIOUS_RELEASE_MIGRATIONS = NFS_APPEND_MIGRATIONS + [
 ]
 ENABLED_MIGRATIONS = PREVIOUS_RELEASE_MIGRATIONS + ["1792833900000:ExternalLibraryEnabled1792833900000"]
 RELEASE_MIGRATIONS = ENABLED_MIGRATIONS + ["1792834000000:ExternalLibraryManagement1792834000000"]
-EXTERNAL_MANAGEMENT_CATALOG = "fc2d222e20df8aa66905f71b57d7e9274659bb9f6d0507df52145616af49ca5f"
+EXTERNAL_MANAGEMENT_CATALOG = "f80f6e717d52f97d541bff8fd892357db430b478c3519da649cb30ce08ffe951"
 EXTERNAL_ENABLED_CATALOG = '99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888'
 EXTERNAL_DELIVERY_CATALOG = 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a'
 EXTERNAL_CATALOG = '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895'
@@ -217,7 +217,7 @@ class RestoreSchema(unittest.TestCase):
             block = source[start:end] + ('\nvalidate_restored_database current\n' if current else '\nvalidate_restored_database\n')
         if migrations is None:
             migrations = (
-                RELEASE_MIGRATIONS if len(tables) == 36 else ENABLED_MIGRATIONS if len(tables) == 35 else NFS_APPEND_MIGRATIONS if len(tables) == 30 else FAVORITES_MIGRATIONS if len(tables) == 29 else ACTIVE_SESSIONS_MIGRATIONS if len(tables) == 28 else OWNER_ADMISSION_MIGRATIONS if len(tables) == 27 else EXTERNAL_DELIVERY_MIGRATIONS if len(tables) == 26 else EXTERNAL_MIGRATIONS if len(tables) == 24 else SHOWCASE_MIGRATIONS if len(tables) == 21 else FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
+                RELEASE_MIGRATIONS if len(tables) == 37 else ENABLED_MIGRATIONS if len(tables) == 35 else NFS_APPEND_MIGRATIONS if len(tables) == 30 else FAVORITES_MIGRATIONS if len(tables) == 29 else ACTIVE_SESSIONS_MIGRATIONS if len(tables) == 28 else OWNER_ADMISSION_MIGRATIONS if len(tables) == 27 else EXTERNAL_DELIVERY_MIGRATIONS if len(tables) == 26 else EXTERNAL_MIGRATIONS if len(tables) == 24 else SHOWCASE_MIGRATIONS if len(tables) == 21 else FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
                 else HISTORICAL_MIGRATIONS
             )
         env = dict(os.environ, TEST_TABLES=' '.join(tables),

@@ -1027,18 +1027,18 @@ docker exec "$DB_CID" \
   # A previous signed TEST backup had the exact preceding schema. It passes
   # historical preflight but must still migrate before current-schema use.
   validator_sql -c "ALTER TABLE external_libraries DROP CONSTRAINT external_libraries_management_pending_fk;
-    DROP TABLE external_library_management_operations;
+    DROP TABLE external_library_management_operations,external_library_management_refusals;
     ALTER TABLE external_libraries DROP COLUMN management_pending,DROP COLUMN management_enabled;
     ALTER TABLE external_library_acl DROP COLUMN manage_users;
     DELETE FROM migrations WHERE timestamp=1792834000000 AND name='ExternalLibraryManagement1792834000000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 58
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 36-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 37-table schema"
   validator_sql -c "ALTER TABLE external_libraries DROP COLUMN enabled;
     DELETE FROM migrations WHERE timestamp=1792833900000 AND name='ExternalLibraryEnabled1792833900000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 57
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 36-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 37-table schema"
   echo "EXTERNAL_LIBRARY_ENABLED_HISTORICAL_57_ACCEPTED_CURRENT_REJECTED"
 )
 
@@ -1535,7 +1535,7 @@ echo "=== VALIDATOR CASE 7: HISTORICAL IS NOT CURRENT ==="
 
 validator_refuses \
   current \
-  "Migration compatibility failed: expected current 36-table schema"
+  "Migration compatibility failed: expected current 37-table schema"
 
 echo "=== VERIFY ORIGINAL E2E DATABASE UNCHANGED ==="
 

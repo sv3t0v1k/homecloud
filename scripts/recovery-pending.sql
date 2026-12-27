@@ -88,9 +88,9 @@ BEGIN
   IF to_regclass('public.migrations') IS NOT NULL THEN
     EXECUTE $management_identity$SELECT count(*) FROM public.migrations WHERE timestamp=1792834000000 OR name='ExternalLibraryManagement1792834000000'$management_identity$ INTO pending_count;
     IF to_regclass('public.external_library_management_operations') IS NULL THEN
-      IF pending_count<>0 OR EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND ((table_name='external_libraries' AND column_name IN ('management_enabled','management_pending')) OR (table_name='external_library_acl' AND column_name='manage_users'))) THEN RAISE EXCEPTION 'Missing external management journal'; END IF;
+      IF pending_count<>0 OR to_regclass('public.external_library_management_refusals') IS NOT NULL OR EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND ((table_name='external_libraries' AND column_name IN ('management_enabled','management_pending')) OR (table_name='external_library_acl' AND column_name='manage_users'))) THEN RAISE EXCEPTION 'Missing external management journal'; END IF;
     ELSE
-      IF pending_count<>1 THEN RAISE EXCEPTION 'Unqualified external management journal'; END IF;
+      IF pending_count<>1 OR to_regclass('public.external_library_management_refusals') IS NULL THEN RAISE EXCEPTION 'Unqualified external management journal'; END IF;
       EXECUTE $management_exact$SELECT count(*) FROM public.migrations WHERE timestamp=1792834000000 AND name='ExternalLibraryManagement1792834000000'$management_exact$ INTO pending_count;
       IF pending_count<>1 THEN RAISE EXCEPTION 'Invalid external management migration identity'; END IF;
       EXECUTE 'SELECT count(*) FROM public.external_library_management_operations WHERE phase IS NULL OR phase NOT IN (''reconciled'',''rejected'')' INTO pending_count;
@@ -98,11 +98,11 @@ BEGIN
       EXECUTE 'SELECT count(*) FROM public.external_libraries WHERE management_pending IS NOT NULL' INTO pending_count;
       IF pending_count<>0 THEN RAISE EXCEPTION 'Unreconciled external management fence'; END IF;
       IF current_setting('homecloud.management_restore',true)='on' THEN
-        EXECUTE 'SELECT (SELECT count(*) FROM public.external_libraries WHERE management_enabled) + (SELECT count(*) FROM public.external_library_management_operations)' INTO pending_count;
+        EXECUTE 'SELECT (SELECT count(*) FROM public.external_libraries WHERE management_enabled) + (SELECT count(*) FROM public.external_library_management_operations) + (SELECT count(*) FROM public.external_library_management_refusals)' INTO pending_count;
         IF pending_count<>0 THEN RAISE EXCEPTION 'Managed external source requires separately qualified native journal restore'; END IF;
       END IF;
     END IF;
-  ELSIF to_regclass('public.external_library_management_operations') IS NOT NULL THEN
+  ELSIF to_regclass('public.external_library_management_operations') IS NOT NULL OR to_regclass('public.external_library_management_refusals') IS NOT NULL THEN
     RAISE EXCEPTION 'Missing external management migration inventory';
   END IF;
   IF to_regclass('public.upload_workspaces') IS NOT NULL THEN
