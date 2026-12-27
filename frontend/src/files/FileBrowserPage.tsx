@@ -1,3 +1,6 @@
+import { externalTransfers } from './externalTransferStatus'
+import { CollectionDialog } from '../ui/CollectionDialog'
+import { downloadHandoffs } from './transferHandoffs'
 import { FileVersionPanel } from "./FileVersionPanel"
 import { supportsThumbnail } from './previewPng'
 import { canPreviewOwnedFile } from './previewCapability'
@@ -1530,7 +1533,7 @@ function CreateFolderControl({ enabled, parentId, onCreated, open, setOpen, onBu
 
 const UploadQueueContext = createContext<UploadQueue | null>(null)
 
-export function UploadQueueProvider({ ownerId, children }: { ownerId: number; children: ReactNode }) {
+export function UploadQueueProvider({ ownerId, children, centerMode = false }: { ownerId: number; children: ReactNode; centerMode?: boolean }) {
   const [queue] = useState(() => new UploadQueue(ownerId))
   const motionHistory = useRef<string | null>(null)
   const [discoveryError, setDiscoveryError] = useState(false)
@@ -1541,8 +1544,60 @@ export function UploadQueueProvider({ ownerId, children }: { ownerId: number; ch
     return () => { window.removeEventListener('online', online); queue.dispose() }
   }, [queue])
   return <DirectoryMotionContext.Provider value={motionHistory}>
-    <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}<WorkspaceDockItem><UploadManager queue={queue} /></WorkspaceDockItem></UploadQueueContext.Provider>
+    <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}{!centerMode && <WorkspaceDockItem><UploadManager queue={queue} /></WorkspaceDockItem>}</UploadQueueContext.Provider>
     </DirectoryMotionContext.Provider>
+}
+
+type TransferTab = 'active' | 'attention' | 'finished'
+function transferTab(item: UploadQueueItem): TransferTab {
+  if (['completed', 'cancelled'].includes(item.state)) return 'finished'
+  if (item.state === 'error' || item.state === 'unavailable' || item.state === 'paused' || item.needsFile || item.cancellationPending) return 'attention'
+  return 'active'
+}
+
+export function TransferLauncher({ onOpen, compact = false }: { onOpen(): void; compact?: boolean }) {
+  const queue = useContext(UploadQueueContext)
+  if (!queue) throw new Error('Transfer launcher requires an upload queue')
+  const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
+  const external = useSyncExternalStore(externalTransfers.subscribe, externalTransfers.getSnapshot)
+  const pending = items.filter(item => transferTab(item) !== 'finished').length + external.length
+  return <button className={compact ? 'button button--ghost transfer-dock-launcher' : 'button button--ghost liquid-topbar-button liquid-topbar-transfers'} type="button" aria-label="Передачи" aria-haspopup="dialog" onClick={event => { onOpen(); event.currentTarget.focus() }}>
+    <Icon name="sort" />{pending > 0 && <span className="transfer-badge" aria-hidden="true">{Math.min(pending, 99)}{pending > 99 ? '+' : ''}</span>}
+    {!compact && <span className="liquid-topbar-label" aria-hidden="true">Передачи</span>}
+  </button>
+}
+
+export function TransferCenter({ onClose }: { onClose(): void }) {
+  const queue = useContext(UploadQueueContext)
+  if (!queue) throw new Error('Transfer center requires an upload queue')
+  const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
+  const handoffs = useSyncExternalStore(downloadHandoffs.subscribe, downloadHandoffs.getSnapshot)
+  const external = useSyncExternalStore(externalTransfers.subscribe, externalTransfers.getSnapshot)
+  const speed = useQueueUploadSpeed(items)
+  const destinations = useUploadDestinations(items)
+  const recovery = useSyncExternalStore(queue.subscribe, queue.getTreeRecovery, queue.getTreeRecovery)
+  const durability = useSyncExternalStore(queue.subscribe, queue.getTreeDurability, queue.getTreeDurability)
+  const activeRecovery = recovery?.isCurrent() ? recovery : null
+  const [tab, setTab] = useState<TransferTab>(items.some(item => transferTab(item) === 'attention') && !items.some(item => transferTab(item) === 'active') ? 'attention' : 'active')
+  const filtered = items.filter(item => transferTab(item) === tab)
+  const tabs: { key: TransferTab; label: string }[] = [{key:'active',label:'В работе'}, {key:'attention',label:'Требуют действия'}, {key:'finished',label:'Завершены'}]
+  const totals = uploadTotals(items.filter(item => transferTab(item) !== 'finished'))
+  return <CollectionDialog kind="transfers" onClose={onClose}>
+    <div className="transfer-center">
+      <div className="transfer-center-summary"><div><strong>{items.filter(item => transferTab(item) === 'active').length} в работе</strong><small>Подтверждено сервером: {formatBytes(totals.received)}</small></div>
+        {speed && <div><strong>{formatUploadSpeed(speed.bytesPerSecond)}</strong>{speed.etaSeconds != null && <small>До конца передачи {formatEta(speed.etaSeconds)}</small>}</div>}</div>
+      <div className="transfer-tabs" role="group" aria-label="Состояние передач">{tabs.map(value => <button key={value.key} type="button" className="button button--ghost" aria-pressed={tab === value.key} onClick={() => setTab(value.key)}>{value.label} <span>{items.filter(item => transferTab(item) === value.key).length}</span></button>)}</div>
+      {(activeRecovery || durability) && <div className="inline-alert" role="status"><p>{activeRecovery?.message ?? durability}</p>{activeRecovery && <><p>Папка назначения: <strong>{activeRecovery.destination}</strong></p><button className="button button--ghost" type="button" onClick={() => { queue.offerTreeRecovery(null); void activeRecovery.run().catch((error: unknown) => {if (!queue.getTreeRecovery()) queue.warnTreeDurability(error instanceof Error ? error.message : 'Не удалось продолжить папку.')}) }}>{activeRecovery.label}</button></>}</div>}
+      {filtered.length ? <ul className="upload-queue">{filtered.map(item => <UploadRow center key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul> : <p className="empty-state">{tab === 'active' ? 'Нет текущих передач' : tab === 'attention' ? 'Нет передач, требующих действия' : 'Нет завершённых передач'}</p>}
+      {tab === 'attention' && filtered.some(item => item.state === 'error' && item.canRetry && !item.cancellationPending) && <button className="button button--ghost" type="button" onClick={() => queue.retryFailed()}>Повторить временные сбои</button>}
+      {tab === 'finished' && filtered.length > 0 && <button className="button button--ghost" type="button" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>}
+      <section className="transfer-downloads" aria-label="Скачивания браузера"><h3>Скачивания</h3><p className="muted">Скорость, пауза и результат — в загрузках браузера. HomeCloud не видит сохранение файла на устройстве.</p>
+        {handoffs.length > 0 && <><ul>{handoffs.map(item => <li key={item.id}><Icon name="download"/><strong>{item.name}</strong><span>Передано браузеру</span></li>)}</ul><button className="button button--ghost" type="button" onClick={() => downloadHandoffs.clear()}>Очистить список скачиваний</button></>}
+      </section>
+      {external.length > 0 && <section className="transfer-downloads" aria-label="Внешние операции"><h3>Внешние операции</h3><ul>{external.map((operation, index) => <li key={index}><Icon name="server"/><strong>{operation.label}</strong><span>В работе в открытом окне</span></li>)}</ul></section>}
+      <p className="muted transfer-external-note">Операции внешних библиотек проверяются в их собственных окнах. Переход на другую страницу может прервать передачу.</p>
+    </div>
+  </CollectionDialog>
 }
 
 function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath, makeResolver }: { destinationPath: string; enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue; makeResolver(): NewOwnerUploadResolver }) {
@@ -1731,7 +1786,7 @@ function useUploadDestinations(items: readonly UploadQueueItem[]) {
   return paths
 }
 
-function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue: UploadQueue; destination: string }) {
+function UploadRow({ item, queue, destination, center = false }: { item: UploadQueueItem; queue: UploadQueue; destination: string; center?: boolean }) {
   const canPause = item.maintenanceWaiting || ['queued', 'preparing', 'hashing', 'uploading', 'retrying', 'waiting-hdd'].includes(item.state)
   const canResume = ['paused', 'error'].includes(item.state) && !item.maintenanceWaiting && !item.needsFile && !item.cancellationPending && !item.canFinishWithoutSource
   const canCancel = !['completed', 'cancelled', 'cancelling', 'completing', 'unavailable'].includes(item.state)
@@ -1783,7 +1838,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
         </div>
       </div>
 
-      {!completed && showMeter ? (
+      {!completed && showMeter && !(center && allAccepted) ? (
         <span
           aria-hidden="true"
           className="upload-file-percent"
@@ -1793,7 +1848,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
       ) : null}
     </div>
 
-    {showMeter ? <progress
+    {center && allAccepted ? <><div className="transfer-stage">Передача: подтверждено {formatBytes(item.committedBytes)} из {formatBytes(item.size)}</div>{item.state === 'completing' && <progress aria-label={`Сохранение: ${item.name}`} className="upload-progress-bar" max={100} />}</> : showMeter ? <progress
       aria-label={`Прогресс: ${item.name}`}
       aria-valuetext={completed ? "Файл сохранён" : percentText}
       className="upload-progress-bar"
@@ -1805,12 +1860,12 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
 
     {!completed ? (
       <div className="upload-details muted">
-        <p>{checking
+        {!(center && allAccepted) && <p>{checking
           ? `Проверено ${formatBytes(item.hashedBytes ?? 0)} из ${formatBytes(item.size)}`
           : ['unavailable', 'cancelled'].includes(item.state) ? `Размер файла: ${formatBytes(item.size)}` : `Передано ${formatBytes(sentBytes)} из ${formatBytes(item.size)}`}
           {speedReading && !allAccepted ? ` · ${formatUploadSpeed(speedReading.bytesPerSecond)}` : ''}
           {speedReading?.etaSeconds != null && !allAccepted ? ` · осталось ${formatEta(speedReading.etaSeconds)}` : ''}
-        </p>
+        </p>}
         {!checking && sentBytes > item.committedBytes ? <p>Подтверждено сервером: {formatBytes(item.committedBytes)}</p> : null}
         {item.maintenanceWaiting ? <p>Продолжим автоматически, когда сервер откроет приём загрузок.</p> : null}
         {allAccepted ? <p className="upload-save-note">Сохранение ещё не подтверждено.</p> : null}

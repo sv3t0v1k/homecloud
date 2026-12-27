@@ -1,3 +1,5 @@
+import { tokenStorage } from '../auth/tokenStorage'
+import { downloadHandoffs } from '../files/transferHandoffs'
 import { apiRequest } from '../api/client'
 import { nativeDownloadUrl } from '../files/download'
 import { fetchOfficePdf, isOfficeCandidate } from '../files/officePreview'
@@ -29,14 +31,17 @@ async function prepare(libraryId: string, fileId: string, signal?: AbortSignal, 
 }
 
 export async function downloadLibraryFile(libraryId: string, fileId: string, signal?: AbortSignal, favoriteVersion?: string): Promise<void> {
+  const generation = tokenStorage.getOwnerGeneration()
   const url = await prepare(libraryId, fileId, signal, favoriteVersion)
   signal?.throwIfAborted()
+  if (generation !== tokenStorage.getOwnerGeneration()) throw new DOMException('Download aborted', 'AbortError')
   const anchor = document.createElement('a')
   anchor.href = url
   anchor.rel = 'noreferrer'
   anchor.hidden = true
   document.body.append(anchor)
   try { anchor.click() } finally { anchor.remove() }
+  downloadHandoffs.record('Файл внешней библиотеки', generation)
 }
 
 function invalid(): never { throw new Error('Invalid library preview content') }

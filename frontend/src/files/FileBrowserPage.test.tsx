@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 
 import { apiClient, refreshSession, sessionClient } from '../api/client'
-import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider } from './FileBrowserPage'
+import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider, TransferCenter } from './FileBrowserPage'
 import { WorkspaceDockProvider } from '../ui/WorkspaceDock'
 import { tokenStorage } from '../auth/tokenStorage'
 import { ITEMS_MIME } from './dragItems'
@@ -914,6 +914,37 @@ describe('FileBrowserPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Нет доступа к одному из выбранных объектов')
     expect(screen.getByText('Выбрано: 2')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Скачать ZIP' })).toBeEnabled()
+  })
+
+  it('shows confirmed transfer bytes separately from indefinite saving in the transfer center', async () => {
+    let finishSaving!: () => void
+    const requests: string[] = []
+    apiClient.defaults.adapter = async config => {
+      requests.push(config.url ?? '')
+      if (config.url === '/files/folders' || config.url === '/files' || config.url === '/uploads/sessions') return ok(config, [])
+      if (config.url === '/uploads/limits') return ok(config, { effectiveMaxFileBytes: 100, maxChunkBytes: 10485760, maxChunks: 100000 })
+      if (config.url === '/uploads/session') return created(config, { uploadId: 'u-center', totalChunks: 1 })
+      if (config.url === '/uploads/session/u-center/chunk') return ok(config, {})
+      if (config.url === '/uploads/session/u-center/complete') return await new Promise<AxiosResponse>(resolve => { finishSaving = () => resolve(ok(config, file(1, 'saving.bin', 1))) })
+      throw Error('Unexpected request: ' + config.url)
+    }
+    const view = render(<MemoryRouter initialEntries={['/files']}><UploadQueueProvider centerMode ownerId={1874}><FileWorkspaceProvider>
+      <Routes><Route path="/files" element={<FileBrowserPage />} /></Routes><TransferCenter onClose={() => {}} />
+    </FileWorkspaceProvider></UploadQueueProvider></MemoryRouter>)
+    try {
+      await userEvent.upload(await screen.findByLabelText('Выбрать файл для загрузки'), new File([new Uint8Array([1])], 'saving.bin'))
+      await waitFor(() => expect(finishSaving).toBeTypeOf('function'))
+      const row = screen.getByRole('listitem', { name: 'Загрузка: saving.bin' })
+      expect(row).toHaveTextContent('Передача: подтверждено 1 Б из 1 Б')
+      expect(row).toHaveTextContent('Сохранение ещё не подтверждено')
+      expect(screen.getByRole('progressbar', { name: 'Сохранение: saving.bin' })).not.toHaveAttribute('value')
+      expect(row).not.toHaveTextContent('Готово')
+      finishSaving()
+      await waitFor(() => expect(screen.queryByRole('listitem', { name: 'Загрузка: saving.bin' })).not.toBeInTheDocument())
+      await userEvent.click(screen.getByRole('button', { name: /Завершены/ }))
+      expect(screen.getByRole('listitem', { name: 'Загрузка: saving.bin' })).toHaveTextContent('Готово')
+      expect(requests.filter(path => path === '/uploads/session')).toHaveLength(1)
+    } finally { view.unmount() }
   })
 
   it('keeps an upload in the same queue and target when navigation changes folders', async () => {

@@ -37,6 +37,28 @@ describe('authentication UX', () => {
     expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(false)
   })
 
+  it('opens the transfer center from the workspace without remounting it or starting a transfer', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    apiClient.defaults.adapter = async config => config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    renderApp('/files')
+    const user = userEvent.setup()
+    const opener = await screen.findByRole('button', { name: 'Передачи' })
+    const workspace = document.querySelector('.workspace')
+    await user.click(opener)
+    const dialog = screen.getByRole('dialog', { name: 'Центр передач' })
+    expect(dialog).toHaveTextContent('Нет текущих передач')
+    expect(dialog).toHaveTextContent('в загрузках браузера')
+    expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(true)
+    await user.click(screen.getByRole('button', { name: /Требуют действия/ }))
+    expect(dialog).toHaveTextContent('Нет передач, требующих действия')
+    await user.keyboard('{Escape}')
+    expect(dialog).not.toBeInTheDocument()
+    expect(opener).toHaveFocus()
+    expect(workspace?.isConnected).toBe(true)
+    expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(false)
+  })
+
   it('keeps the activity modal open while its object menu and preview are dismissed', async () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
