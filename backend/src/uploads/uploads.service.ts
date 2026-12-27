@@ -1405,8 +1405,12 @@ export class UploadsService {
     }
     // Только список собственных сессий: позволяет сверить исходник после потери локальной записи.
     // Общий ответ toSessionMetadata, включая гостевые ссылки, остаётся без хеша исходного файла.
+    const markers: {sessionId:number;fileId:number;expectedGeneration:string}[]=this.versionPublication && visible.length
+      ? await this.uploadSessionRepository.manager.query(`SELECT "sessionId","fileId","expectedGeneration" FROM file_version_operations WHERE "userId"=$1 AND "sessionId"=ANY($2::integer[]) AND kind='replace' AND state='reserved'`,[userId,visible.map(session=>session.id)]) : [];
+    const bySession=new Map(markers.map(marker=>[marker.sessionId,marker]));
     return visible.map((session) => ({
       ...this.toSessionMetadata(session),
+      ...(bySession.has(session.id)?{replacementFileId:bySession.get(session.id)!.fileId,replacementGeneration:bySession.get(session.id)!.expectedGeneration}:{}),
       ...(session.expectedSha256 && /^[a-f0-9]{64}$/.test(session.expectedSha256) ? { expectedSha256: session.expectedSha256 } : {}),
     }));
   }

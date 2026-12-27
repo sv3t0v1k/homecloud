@@ -113,6 +113,32 @@ beforeEach(() => { vi.stubGlobal('crypto', { subtle: { digest: async (_algorithm
 afterEach(() => { for (const q of queues.splice(0)) q.dispose(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('UploadQueue', () => {
+  it('uses explicit owner replacement identity, full hash and target name even in the legacy queue', async () => {
+    const server=fixture(),original=request.getMockImplementation()!;
+    vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'});
+    request.mockImplementation(async cfg=>cfg.url==='/uploads/limits'?{effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}:original(cfg));
+    const q=queue();
+    const id=q.enqueueReplacement(ssdFile('different-name.bin',3),{fileId:7,name:'original.bin',generation:null,parentId:2});
+    await vi.waitFor(()=>expect(state(q,id).state).toBe('completed'));
+    const admission=server.calls.find(call=>call.url==='/uploads/session')!.data;
+    expect(admission).toMatchObject({filename:'original.bin',replacementFileId:7,replacementGeneration:null,parentId:2,requestKey:expect.stringMatching(/^\d{13}\./),expectedSha256:expect.stringMatching(/^[a-f0-9]{64}$/)});
+    expect(state(q,id)).toMatchObject({name:'original.bin',replacement:true});
+    expect(server.creates()).toBe(1);
+  });
+
+  it('discovery never implicitly resumes a pending replacement from ordinary upload selection',async()=>{
+    const server=fixture()
+    const existing:TestSession & {replacementFileId:number;replacementGeneration:string;expectedSha256:string}={uploadId:'replacement-existing',filename:'original.bin',parentId:2,totalSize:3,chunkSize:3,totalChunks:1,uploadedSize:0,status:'uploading',expiresAt:'2030-01-01T00:00:00Z',chunks:[],replacementFileId:7,replacementGeneration:'a0000000-0000-4000-8000-000000000001',expectedSha256:'a'.repeat(64)}
+    server.sessions.set(existing.uploadId,existing)
+    const q=queue();await q.discover();const pending=q.getSnapshot()[0]
+    expect(pending).toMatchObject({replacement:true,needsFile:true})
+    const ordinary=await q.addOwnerFile(file('original.bin',3),2)
+    expect(ordinary).not.toBe(pending.id)
+    await vi.waitFor(()=>expect(state(q,ordinary!).state).toBe('completed'))
+    expect(state(q,pending.id)).toMatchObject({replacement:true,needsFile:true,state:'needs-file'})
+    expect(server.calls.find(call=>call.url==='/uploads/session')!.data).not.toHaveProperty('replacementFileId')
+  })
+
   async function heldFinalizer(guest: boolean, retryAfter?: string, code = 'SSD_FINALIZATION_BUSY', ttlMs?: number) {
     const server = fixture(), original = request.getMockImplementation()!
     const first = deferred(), releaseFirst = deferred()

@@ -50,7 +50,11 @@ export interface UploadQueueItem {
   retryReason?: 'network' | 'server'
   uploadId?: string
   completedFile?: FileItem
+  replacement?: boolean
 }
+
+export interface ReplacementUploadTarget { fileId:number; name:string; generation:string|null; parentId?:number }
+type ReplacementMarker={fileId:number;generation:string|null}
 
 interface Session {
   uploadId: string
@@ -65,6 +69,8 @@ interface Session {
   expiresAt: string
   chunks?: { chunkIndex: number; byteSize: number; sha256: string }[]
   file?: FileItem
+  replacementFileId?:number
+  replacementGeneration?:string|null
 }
 
 interface SavedUpload {
@@ -80,6 +86,7 @@ interface SavedUpload {
   notBefore?: number
   cancellationPending?: boolean
   ownerKey?: string
+  replacement?:ReplacementMarker
 }
 
 export interface UploadTransport {
@@ -90,6 +97,7 @@ export interface UploadTransport {
 }
 
 interface Job {
+  replacement?:ReplacementMarker
   createKey?: string
   ownerKey?: string
   preparedChunkSize?: number
@@ -240,15 +248,17 @@ export class UploadQueue {
     this.publish()
   }
 
-  enqueue(files: File[], parentId?: number, start = true, destinationPath?: string, ownerKey?: string): string[] {
+  enqueue(files: File[], parentId?: number, start = true, destinationPath?: string, ownerKey?: string, replacement?:ReplacementUploadTarget): string[] {
     if (this.disposed) return []
+    if (replacement && (this.transport || files.length!==1 || !ownerKey)) throw new Error('Замена доступна только владельцу файла.')
     const ids = files.map((file) => {
       const id = `local-${Date.now()}-${++this.sequence}`
       const valid = Number.isSafeInteger(file.size) && file.size > 0
       this.jobs.set(id, {
         createKey: this.transport ? crypto.randomUUID() : undefined,
         ownerKey: !this.transport && files.length === 1 ? ownerKey : undefined,
-        view: { id, name: file.name, size: file.size, parentId, destinationPath, state: valid ? (start ? 'queued' : 'selected') : 'error',
+        replacement:replacement?{fileId:replacement.fileId,generation:replacement.generation}:undefined,
+        view: { id, name: replacement?.name??file.name, replacement:replacement?true:undefined, size: file.size, parentId, destinationPath, state: valid ? (start ? 'queued' : 'selected') : 'error',
           committedBytes: 0, percent: 0, needsFile: false,
           error: valid ? undefined : 'Пустые файлы пока не поддерживаются. Размер должен быть положительным.' },
         file, budget: { remainingWaitMs: WAIT_BUDGET_MS }, pauseRequested: false,
@@ -261,6 +271,14 @@ export class UploadQueue {
     return ids
   }
 
+  enqueueReplacement(file:File,target:ReplacementUploadTarget,destinationPath?:string):string {
+    if(!Number.isSafeInteger(target.fileId)||target.fileId<=0||!target.name||this.transport||typeof crypto.randomUUID!=="function")
+      throw new Error('Явная замена файла недоступна.')
+    const [id]=this.enqueue([file],target.parentId,true,destinationPath,newOwnerAdmissionKey(),target)
+    if(!id) throw new Error('Очередь загрузки недоступна.')
+    return id
+  }
+
   /** Владелец повторно выбирает файл обычным диалогом или перетаскивает в ту же папку. */
   async addOwnerFile(file: File, parentId?: number, destinationPath?: string): Promise<string | undefined> {
     if (this.transport || this.disposed) return
@@ -268,7 +286,7 @@ export class UploadQueue {
     const pendingDiscovery = this.discovery
     if (pendingDiscovery) await pendingDiscovery.catch(() => {})
     if (this.disposed) return
-    const findCandidates = () => [...this.jobs.values()].filter(job => job.view.uploadId && !terminal(job) &&
+    const findCandidates = () => [...this.jobs.values()].filter(job => !job.replacement && job.view.uploadId && !terminal(job) &&
       job.view.state !== 'unavailable' && (job.view.needsFile || job.selectedAfterRestore || job.cancellationPending) &&
       job.view.name === file.name && job.view.parentId === parentId && job.view.size === file.size)
     let candidates = findCandidates()
@@ -500,7 +518,7 @@ export class UploadQueue {
     const job = this.jobs.get(id)
     if (!job || this.disposed || job.busy || terminal(job) || job.cancellationPending || job.view.state === 'unavailable') return
     try {
-      if (file.name !== job.view.name || file.size !== job.view.size) {
+      if ((!job.replacement && file.name !== job.view.name) || file.size !== job.view.size) {
         throw new Error('Выберите исходный файл с тем же именем и размером.')
       }
       const fingerprint = await sampleFingerprint(file)
@@ -545,6 +563,8 @@ export class UploadQueue {
           if (existing) {
             // Закрытие во время последнего HTTP-ответа: дать завершить без файла,
             // но только после повторной сверки полного манифеста в run().
+            const marker=replacementMarker(session)
+            if(marker&&!existing.replacement){existing.replacement=marker;existing.view.replacement=true}
             if (existing.view.needsFile && !existing.file && !existing.busy && !existing.cancellationPending &&
                 existing.view.name === session.filename && existing.view.parentId === (session.parentId ?? undefined) &&
                 existing.view.size === session.totalSize) {
@@ -556,7 +576,7 @@ export class UploadQueue {
           const id = `server-${session.uploadId}`
           const job = this.restoredJob({ id, name: session.filename, size: session.totalSize,
             parentId: session.parentId ?? undefined, uploadId: session.uploadId,
-            committedBytes: session.uploadedSize, expectedSha256: validWholeHash(session.expectedSha256) ? session.expectedSha256 : undefined })
+            committedBytes: session.uploadedSize, expectedSha256: validWholeHash(session.expectedSha256) ? session.expectedSha256 : undefined, replacement:replacementMarker(session) })
           job.session = session
           this.jobs.set(id, job)
           imported = true
@@ -665,7 +685,7 @@ export class UploadQueue {
         }
         chunkSize = selectChunkSize(file.size, limits)
         job.storageMode = limits.storageMode ?? 'legacy'
-        job.wholeSha256Required = Boolean(limits.wholeSha256Required || job.storageMode === 'ssd')
+        job.wholeSha256Required = Boolean(job.replacement || limits.wholeSha256Required || job.storageMode === 'ssd')
         if (job.ownerKey && !limits.ownerAdmissionReplay) throw new Error('Сервер больше не поддерживает безопасное продолжение этой папки.')
         if (!this.transport && !job.ownerKey && limits.ownerAdmissionReplay && typeof crypto.randomUUID === 'function')
           job.ownerKey = newOwnerAdmissionKey()
@@ -917,7 +937,8 @@ export class UploadQueue {
         try {
           return await this.request<Session>({ method: 'POST', url: '/uploads/session',
             ...(job.createKey ? { headers: { 'Idempotency-Key': job.createKey } } : {}),
-            data: { filename: file.name, totalSize: file.size, chunkSize,
+            data: { filename: job.replacement?job.view.name:file.name, totalSize: file.size, chunkSize,
+              ...(job.replacement?{replacementFileId:job.replacement.fileId,replacementGeneration:job.replacement.generation}:{}),
               ...(job.ownerKey ? { requestKey: job.ownerKey } : {}),
               ...(job.expectedSha256 ? { expectedSha256: job.expectedSha256 } : {}),
               ...(job.view.parentId === undefined ? {} : { parentId: job.view.parentId }) }, timeout: REQUEST_TIMEOUT_MS })
@@ -937,7 +958,7 @@ export class UploadQueue {
         job.session = session
         job.verifyCommitted = true
       } else {
-        job.session = { ...session, filename: file.name, totalSize: file.size, chunkSize,
+        job.session = { ...session, filename: job.replacement?job.view.name:file.name, totalSize: file.size, chunkSize,
           totalChunks: Math.ceil(file.size / chunkSize), uploadedSize: 0, chunks: [], parentId: job.view.parentId }
       }
       this.publish()
@@ -1288,7 +1309,7 @@ export class UploadQueue {
       const saved: SavedUpload[] = [...this.jobs.values()].filter((job) => job.view.uploadId && !terminal(job) && job.view.state !== 'unavailable')
         .map((job) => ({ id: job.view.id, name: job.view.name, size: job.view.size, parentId: job.view.parentId,
           uploadId: job.view.uploadId!, committedBytes: job.view.committedBytes, fingerprint: job.fingerprint, expectedSha256: job.expectedSha256,
-          lastModified: job.lastModified, notBefore: job.budget.notBefore, cancellationPending: job.cancellationPending, ownerKey: job.ownerKey }))
+          lastModified: job.lastModified, notBefore: job.budget.notBefore, cancellationPending: job.cancellationPending, ownerKey: job.ownerKey,replacement:job.replacement }))
       try {
         if (saved.length) this.storage?.setItem(this.storageKey, JSON.stringify(saved))
         else this.storage?.removeItem(this.storageKey)
@@ -1312,7 +1333,7 @@ export class UploadQueue {
   }
 
   private restoredJob(saved: SavedUpload): Job {
-    return { ownerKey: validOwnerAdmissionKey(saved.ownerKey) ? saved.ownerKey : undefined, view: { id: saved.id, name: saved.name, size: saved.size, parentId: saved.parentId,
+    return { ownerKey: validOwnerAdmissionKey(saved.ownerKey) ? saved.ownerKey : undefined, replacement:saved.replacement,view: { id: saved.id, name: saved.name,replacement:saved.replacement?true:undefined, size: saved.size, parentId: saved.parentId,
       uploadId: saved.uploadId, committedBytes: saved.committedBytes, percent: 0, needsFile: true,
       state: saved.cancellationPending ? 'error' : 'needs-file',
       error: saved.cancellationPending ? 'Отмена не подтверждена сервером. Нажмите «Отменить» повторно.' : undefined },
@@ -1349,6 +1370,11 @@ function terminal(job: Job) { return job.view.state === 'completed' || job.view.
 function sessionUrl(id: string, suffix = '') { return `/uploads/session/${encodeURIComponent(id)}${suffix}` }
 function errorMessage(error: unknown) {
   if (error instanceof ApiError) {
+    if(error.code==='FILE_VERSION_LIMIT') return 'Лимит версий исчерпан. Удалите предыдущую версию в истории файла или увеличьте лимит.'
+    if(error.code==='FILE_VERSION_CHANGED') return 'Файл изменился. Откройте его историю и начните замену заново.'
+    if(error.code==='FILE_VERSION_BUSY') return 'С файлом уже выполняется операция. Дождитесь её завершения.'
+    if(error.code==='FILE_VERSION_INTEGRITY'||error.code==='FILE_VERSION_UNATTESTED') return 'Не удалось безопасно проверить прежнюю версию. Исходный файл сохранён.'
+    if(error.code==='FILE_VERSION_QUOTA') return 'Недостаточно места для новой версии; предыдущие версии не удалены.'
     if (/upload session.*expired|session.*expired|сесси.*истек/i.test(error.message)) return 'Сессия загрузки истекла. Выберите файл и начните загрузку заново.'
     if (/destination folder unavailable|invalid target folder|folder not found/i.test(error.message)) return 'Папка назначения недоступна. Откройте существующую папку перед новой загрузкой.'
     if (/different content|whole.file.*(?:mismatch|does not match)|chunk manifest changed|untrusted existing chunk|checksum mismatch/i.test(error.message)) return 'Содержимое частей не совпало. Если исходный файл менялся, отмените загрузку и выберите нужный файл заново.'
@@ -1422,7 +1448,18 @@ function validSaved(value: unknown): value is SavedUpload {
     (item.parentId === undefined || (Number.isSafeInteger(item.parentId) && item.parentId > 0)) &&
     (item.expectedSha256 === undefined || /^[a-f\d]{64}$/.test(item.expectedSha256)) &&
     (item.fingerprint === undefined || /^[a-f\d]{64}$/i.test(item.fingerprint)) &&
-    (item.notBefore === undefined || Number.isFinite(item.notBefore))
+    (item.notBefore === undefined || Number.isFinite(item.notBefore)) &&
+    (item.replacement===undefined || validReplacement(item.replacement))
+}
+
+function validReplacement(value:unknown):value is ReplacementMarker {
+  if(!value||typeof value!=="object")return false
+  const marker=value as ReplacementMarker
+  return Number.isSafeInteger(marker.fileId)&&marker.fileId>0&&(marker.generation===null||(typeof marker.generation==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(marker.generation)))
+}
+function replacementMarker(session:Session):ReplacementMarker|undefined {
+  const marker={fileId:session.replacementFileId,generation:session.replacementGeneration}
+  return validReplacement(marker)?marker:undefined
 }
 
 async function sampleFingerprint(file: File): Promise<string | undefined> {

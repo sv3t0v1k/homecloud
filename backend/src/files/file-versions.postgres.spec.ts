@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { acquireVersionProof } from "./file-version-proof";
+import { FileVersionsService } from "./file-versions.service";
 import { FileVersionCleanupService } from "./file-version-cleanup.service";
 import type { StorageService } from "../storage/storage.service";
 import { enqueueHistoricalDeletion, lockedReplacementTarget, publishVerifiedReplacement, queueVersionedFilesForDeletion, reserveFileReplacement, restoreHistoricalPlacement } from "./file-version-store";
@@ -256,6 +257,12 @@ postgres("File version persistence boundaries", () => {
     expect(await db.query(`SELECT id,size,"contentGeneration" FROM files`)).toEqual([{id:1,size:"12",contentGeneration:current.contentGeneration}]);
     expect(await db.query(`SELECT * FROM file_versions`)).toEqual([]);
     expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"12"}]);
+    // Permanent logical removal must retain the exact canceled SSD receipt for backup validation.
+    await db.transaction(async manager=>{
+      await queueVersionedFilesForDeletion(manager,1,[1]);
+      await manager.query(`DELETE FROM files WHERE id=1`);
+    });
+    expect(await db.query(`SELECT "fileId","sessionId",state FROM file_version_operations`)).toEqual([{fileId:null,sessionId:session.id,state:"cancelled"}]);
   });
 
   it("attests old legacy content with null generation/hash before admitting replacement", async () => {
@@ -302,6 +309,43 @@ postgres("File version persistence boundaries", () => {
     });
     expect(await db.query(`SELECT "relativeObjectKey",size,"quotaHeld" FROM file_version_cleanup ORDER BY size`)).toEqual([{relativeObjectKey:"1/older",size:"5",quotaHeld:true},{relativeObjectKey:"1/current",size:"12",quotaHeld:true}]);
     expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"17"}]);
+  });
+
+  it("owner service performs verified physical restore, redacts identity fields and replays its exact receipt",async()=>{
+    fs.mkdirSync(path.join(root,"1"));const currentBytes=Buffer.from("twelve bytes"),oldBytes=Buffer.from("older");
+    fs.writeFileSync(path.join(root,"1/current"),currentBytes);fs.writeFileSync(path.join(root,"1/old"),oldBytes);
+    const currentSha=createHash("sha256").update(currentBytes).digest("hex"),oldSha=createHash("sha256").update(oldBytes).digest("hex");
+    await db.query(`UPDATE files SET "contentSha256"=$1 WHERE id=1`,[currentSha]);
+    const version=await history("1/old",5,oldSha,5);await db.query(`UPDATE users SET "storageUsed"=17 WHERE id=1`);
+    const storage={resolveFilePath:(value:{storagePath?:string|null})=>value.storagePath!,openReadOnlyFileSecure:(value:string)=>fs.openSync(value,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)} as unknown as StorageService;
+    const service=new FileVersionsService(db,storage,new FileVersionCleanupService(db,storage));
+    await expect(service.list(2,1)).rejects.toMatchObject({status:404});
+    const listed=await service.list(1,1);expect(listed.versions[0]).toMatchObject({id:version,verified:true,size:5});expect(JSON.stringify(listed)).not.toContain(root);expect(JSON.stringify(listed)).not.toContain(oldSha);
+    const request={requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:listed.generation,versionId:version};
+    const restored=await service.restore(request);expect(restored.generation).not.toBe(listed.generation);
+    expect(await service.restore(request)).toEqual(restored);
+    expect(fs.readFileSync(path.join(root,"1/current"))).toEqual(currentBytes);
+    expect(fs.readFileSync(path.join(root,"1/old"))).toEqual(oldBytes);
+    expect(await db.query(`SELECT "relativeObjectKey",size,"contentSha256" FROM files WHERE id=1`)).toEqual([{relativeObjectKey:"1/old",size:"5",contentSha256:oldSha}]);
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"17"}]);
+  });
+  it("recovers after unlink before quota finalization without deleting or charging twice",async()=>{
+    fs.mkdirSync(path.join(root,"1"));const payload=Buffer.from("older");const key="1/old";const object=path.join(root,key);fs.writeFileSync(object,payload);
+    const digest=createHash("sha256").update(payload).digest("hex"),version=await history(key,5,digest,5);
+    await db.query(`UPDATE users SET "storageUsed"=17 WHERE id=1`);
+    const [current]=await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const result=await db.transaction(manager=>enqueueHistoricalDeletion(manager,{requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:current.contentGeneration,versionId:version}));
+    const storage={resolveFilePath:(value:{storagePath?:string|null})=>value.storagePath!,openReadOnlyFileSecure:(value:string)=>fs.openSync(value,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW),
+      removeVersionOwned:async (value:{storagePath:string})=>{fs.unlinkSync(value.storagePath);throw new Error("lost cleanup ACK");},
+      confirmCopyDestinationAbsent:(value:string)=>{if(fs.existsSync(value))throw new Error("exists");}} as unknown as StorageService;
+    const worker=new FileVersionCleanupService(db,storage);
+    await expect(worker.cleanup(result.cleanupId!)).rejects.toThrow("lost cleanup ACK");
+    expect(fs.existsSync(object)).toBe(false);
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"17"}]);
+    expect((await db.query(`SELECT "artifactDevice","artifactInode" FROM file_version_cleanup`))[0]).toEqual({artifactDevice:expect.stringMatching(/^\d+$/),artifactInode:expect.stringMatching(/^\d+$/)});
+    await expect(worker.cleanup(result.cleanupId!)).resolves.toBe(true);
+    await expect(worker.cleanup(result.cleanupId!)).resolves.toBe(true);
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"12"}]);
   });
 
 });

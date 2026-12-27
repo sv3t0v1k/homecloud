@@ -1,0 +1,36 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { FileVersionPanel } from './FileVersionPanel'
+import * as api from './fileVersionsApi'
+import type { UploadQueue } from './uploadQueue'
+
+vi.mock('./fileVersionsApi',()=>({getFileVersions:vi.fn(),restoreFileVersion:vi.fn(),deleteFileVersion:vi.fn(),setFileVersionLimit:vi.fn()}))
+const history:api.FileVersions={fileId:7,name:'original.bin',parentId:2,generation:'a0000000-0000-4000-8000-000000000001',size:10,limit:3,busy:false,versions:[{id:'a0000000-0000-4000-8000-000000000002',size:8,createdAt:'2026-12-27T00:00:00Z',verified:true}]}
+function mount(mode:'history'|'replace'='history'){
+  const enqueueReplacement=vi.fn(),onChanged=vi.fn(),onClose=vi.fn()
+  render(<FileVersionPanel fileId={7} mode={mode} queue={{enqueueReplacement} as unknown as UploadQueue} destinationPath="Мои файлы / Test" onChanged={onChanged} onClose={onClose}/>)
+  return {enqueueReplacement,onChanged,onClose}
+}
+beforeEach(()=>{vi.clearAllMocks();vi.mocked(api.getFileVersions).mockResolvedValue(history);vi.mocked(api.restoreFileVersion).mockResolvedValue({id:'request',generation:'new'});vi.mocked(api.deleteFileVersion).mockResolvedValue({cleanupPending:true});vi.mocked(api.setFileVersionLimit).mockResolvedValue({limit:4})})
+afterEach(()=>cleanup())
+describe('FileVersionPanel',()=>{
+  it('restores a chosen version in one click and never implicitly deletes another',async()=>{
+    const {onChanged}=mount();const restore=await screen.findByRole('button',{name:/Восстановить версию/});fireEvent.click(restore)
+    await waitFor(()=>expect(api.restoreFileVersion).toHaveBeenCalledWith(history,history.versions[0].id,expect.any(String),expect.any(Number)))
+    expect(api.deleteFileVersion).not.toHaveBeenCalled();await waitFor(()=>expect(onChanged).toHaveBeenCalled())
+  })
+  it('requires explicit historical deletion and reports delayed quota cleanup',async()=>{
+    mount();fireEvent.click(await screen.findByRole('button',{name:/Удалить версию/}));expect(api.deleteFileVersion).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button',{name:'Удалить навсегда'}));await screen.findByText(/Место освободится после проверки и очистки/)
+    expect(api.deleteFileVersion).toHaveBeenCalledTimes(1)
+  })
+  it('queues an explicit replacement with stable logical name only when confirmed',async()=>{
+    const {enqueueReplacement,onClose}=mount('replace');const input=await screen.findByLabelText('Выбрать новый файл');const source=new File(['new'],'different.bin')
+    fireEvent.change(input,{target:{files:[source]}});expect(enqueueReplacement).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button',{name:'Заменить файл'}));expect(enqueueReplacement).toHaveBeenCalledWith(source,{fileId:7,name:'original.bin',generation:history.generation,parentId:2},'Мои файлы / Test');expect(onClose).toHaveBeenCalled()
+  })
+  it('blocks new replacement when all three total slots are occupied',async()=>{
+    vi.mocked(api.getFileVersions).mockResolvedValue({...history,versions:[...history.versions,{...history.versions[0],id:'a0000000-0000-4000-8000-000000000003'}]})
+    mount();await screen.findByText(/3 из 3/);expect(screen.getByRole('button',{name:'Заменить файл'})).toBeDisabled();expect(screen.getByLabelText('Выбрать новый файл')).toBeDisabled();expect(api.deleteFileVersion).not.toHaveBeenCalled()
+  })
+})
