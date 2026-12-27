@@ -1,0 +1,488 @@
+import { randomUUID } from "node:crypto";
+import type { INestApplication, ExecutionContext } from "@nestjs/common";
+import { ConfigService } from "@nestjs/config";
+import { Test } from "@nestjs/testing";
+import { DataSource } from "typeorm";
+import request from "supertest";
+import { JwtGuard } from "../../auth/guards/jwt.guard";
+import { ExternalLibrariesController } from "../external-libraries.controller";
+import { ExternalLibrariesService } from "../external-libraries.service";
+import { ExternalLibraryGuestService } from "../library-guest.service";
+import { ExternalLibraryUploadsService } from "../library-uploads.service";
+import { createExternalDeliverySchema } from "../library-delivery-schema-v1";
+import { createNfsAppendOperationsSchema } from "../nfs-append/nfs-append-schema";
+import {
+  createLibraryTables,
+  libraryPathKey,
+  SqlLibrarySnapshotStore,
+} from "../library-store";
+import { parseExternalSources } from "../library-catalog";
+import { DescriptorLibraryScan } from "../library-scan";
+import type { LibrarySnapshot } from "../library-index";
+import { ManagementProfileRegistry } from "./management-client";
+import {
+  makeManagementTlsFixture,
+  readFixtureJson,
+  fixtureReply,
+} from "./management-tls.fixture";
+import type { AuthorityReceipt } from "./management-admission";
+
+const url = process.env.HOMECLOUD_TEST_DATABASE_URL;
+const pg = url ? describe : describe.skip;
+const source = {
+  key: "archive",
+  root: "/external-libraries/archive",
+  source: "/dev/sdb1",
+  filesystemRoot: "/",
+  filesystemType: "ext4",
+  filesystemUuid: "00000000-0000-0000-0000-000000000001",
+  device: "2050",
+  inode: "2",
+  birthtimeNs: "1790000000000000000",
+};
+const config = new ConfigService({
+  HOMECLOUD_EXTERNAL_LIBRARY_SOURCES: JSON.stringify([source]),
+});
+const identity = parseExternalSources(JSON.stringify([source])).get(
+  "archive",
+)!.identity;
+const root = libraryPathKey([]);
+const rootNative = "native-v1:8:2:2:1790000000000000000",
+  childNative = "native-v1:8:2:3:12345",
+  childCatalogue = "3:12345";
+pg(
+  "real Nest HTTP + PostgreSQL durable coordinator + mutually authenticated TLS",
+  () => {
+    jest.setTimeout(30_000);
+    const schema = "management_http_" + randomUUID().replace(/-/g, ""),
+      id = randomUUID();
+    let db: DataSource,
+      app: INestApplication,
+      service: ExternalLibrariesService,
+      tls: ReturnType<typeof makeManagementTlsFixture>;
+    let active = true,
+      mismatchRoot = false,
+      mode: "lost" | "unknown" | "normal" = "normal",
+      executeHits = 0,
+      inspectHits = 0,
+      bindHits = 0;
+    let records = new Map<string, AuthorityReceipt>();
+    let snapshot: LibrarySnapshot = { sourceIdentity: identity, entries: [] };
+    const base = "/external-libraries/",
+      path = base + id;
+    function actor(user = 1) {
+      return {
+        userId: user,
+        email: "fixture@example.test",
+        sessionVersion: "1",
+      };
+    }
+    function auth(method: "get" | "post" | "put", route: string, user = 1) {
+      const agent = request(app.getHttpServer());
+      return agent[method](route).set(
+        "Authorization",
+        "Bearer fixture-" + user,
+      );
+    }
+    beforeAll(async () => {
+      db = await new DataSource({
+        type: "postgres",
+        url,
+        extra: { options: `-c search_path=${schema}` },
+      }).initialize();
+      await db.query(`CREATE SCHEMA "${schema}"`);
+      await db.query(
+        "CREATE TABLE users(id int PRIMARY KEY,email text,\"isActive\" bool,\"sessionVersion\" bigint,\"legacyAccessRevoked\" bool,role text);INSERT INTO users VALUES(1,'admin@example.test',true,1,false,'ADMIN'),(2,'user@example.test',true,1,false,'USER')",
+      );
+      await db.query(
+        "CREATE TABLE upload_admission_settings(id int PRIMARY KEY,manual_paused bool);INSERT INTO upload_admission_settings VALUES(1,false)",
+      );
+      await db.transaction(async (manager) => {
+        await createLibraryTables(manager);
+        await createExternalDeliverySchema(manager);
+        await createNfsAppendOperationsSchema(manager);
+      });
+      service = new ExternalLibrariesService(db, config);
+      // Keep actual admission and scan orchestration; only the platform-specific
+      // descriptor port is synthetic (native Linux authority independently tested).
+      jest
+        .spyOn(service, "checkSource")
+        .mockReturnValue({} as ReturnType<typeof service.checkSource>);
+      jest.spyOn(DescriptorLibraryScan, "fromSource").mockImplementation(
+        () =>
+          ({
+            sourceIdentity: identity,
+            verify: async () => {},
+            async *children(parts: readonly string[]) {
+              for (const entry of snapshot.entries) {
+                if (
+                  entry.path.length !== parts.length + 1 ||
+                  !parts.every((x, i) => entry.path[i] === x)
+                )
+                  continue;
+                yield { ...entry, name: entry.path.at(-1)! };
+              }
+            },
+          }) as unknown as DescriptorLibraryScan,
+      );
+      tls = makeManagementTlsFixture();
+      const endpoint = await tls.listen((req, res) => {
+        void (async () => {
+          if (req.url === "/v1/bind") {
+            bindHits++;
+            const body = await readFixtureJson(req),
+              nodes = body.nodes as {
+                path: string[];
+                kind: string;
+                catalogueIdentity: string;
+              }[];
+            if (body.sourceIdentity !== identity || !Array.isArray(nodes)) {
+              fixtureReply(res, {}, 409);
+              return;
+            }
+            const ids: string[] = [];
+            for (const node of nodes) {
+              if (
+                !node.path.length &&
+                node.catalogueIdentity === identity &&
+                node.kind === "folder"
+              ) {
+                ids.push(
+                  mismatchRoot
+                    ? "native-v1:8:2:999:1790000000000000000"
+                    : rootNative,
+                );
+                continue;
+              }
+              const actual = snapshot.entries.find(
+                (e) =>
+                  JSON.stringify(e.path) === JSON.stringify(node.path) &&
+                  e.kind === node.kind &&
+                  e.identity === node.catalogueIdentity,
+              );
+              if (!actual) {
+                fixtureReply(res, {}, 409);
+                return;
+              }
+              ids.push(childNative);
+            }
+            fixtureReply(res, { sourceIdentity: identity, identities: ids });
+            return;
+          }
+          if (req.url === "/v1/execute") {
+            executeHits++;
+            const body = await readFixtureJson(req),
+              op = body.operationId as string;
+            if (mode === "unknown") {
+              res.destroy();
+              return;
+            }
+            if (
+              body.operation !== "mkdir" ||
+              body.source !== null ||
+              body.expectedDestinationParent !== rootNative ||
+              !Array.isArray(body.destination)
+            ) {
+              fixtureReply(res, {
+                operationId: op,
+                state: "rejected",
+                identity: null,
+              });
+              return;
+            }
+            snapshot = {
+              sourceIdentity: identity,
+              entries: [
+                ...snapshot.entries,
+                {
+                  path: body.destination as string[],
+                  kind: "folder",
+                  identity: childCatalogue,
+                },
+              ],
+            };
+            const receipt: AuthorityReceipt = {
+              operationId: op,
+              state: "done",
+              identity: childNative,
+            };
+            records.set(op, receipt);
+            if (mode === "lost") {
+              res.destroy();
+              return;
+            }
+            fixtureReply(res, receipt);
+            return;
+          }
+          const op = req.url!.split("/").at(-1)!;
+          inspectHits++;
+          fixtureReply(
+            res,
+            records.get(op) ?? {
+              operationId: op,
+              state: "pending",
+              identity: null,
+            },
+          );
+        })().catch(() => res.destroy());
+      });
+      jest
+        .spyOn(ManagementProfileRegistry.prototype, "find")
+        .mockImplementation((sourceIdentity) =>
+          active && sourceIdentity === identity
+            ? endpoint.client(identity)
+            : undefined,
+        );
+      const moduleRef = await Test.createTestingModule({
+        controllers: [ExternalLibrariesController],
+        providers: [
+          { provide: ExternalLibrariesService, useValue: service },
+          { provide: ExternalLibraryGuestService, useValue: {} },
+          { provide: ExternalLibraryUploadsService, useValue: {} },
+        ],
+      })
+        .overrideGuard(JwtGuard)
+        .useValue({
+          canActivate(context: ExecutionContext) {
+            const req = context.switchToHttp().getRequest();
+            const m = /^Bearer fixture-([12])$/.exec(
+              req.headers.authorization ?? "",
+            );
+            if (!m) return false;
+            req.user = actor(Number(m[1]));
+            return true;
+          },
+        })
+        .compile();
+      app = moduleRef.createNestApplication();
+      await app.init();
+    });
+    beforeEach(async () => {
+      active = true;
+      mismatchRoot = false;
+      mode = "normal";
+      executeHits = 0;
+      inspectHits = 0;
+      bindHits = 0;
+      records = new Map();
+      snapshot = { sourceIdentity: identity, entries: [] };
+      await db.query(
+        "TRUNCATE external_library_management_operations,external_libraries CASCADE",
+      );
+      await db.query(
+        'UPDATE users SET "sessionVersion"=1,"legacyAccessRevoked"=false',
+      );
+      await db.query(
+        "INSERT INTO external_libraries(id,name,source_identity) VALUES($1,'Archive',$2)",
+        [id, identity],
+      );
+      await new SqlLibrarySnapshotStore(db, {
+        id,
+        generation: null,
+        revision: "0",
+      }).publish(id, snapshot);
+      await db.query(
+        "INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode) VALUES($1,decode($2,'hex'),$3,'all')",
+        [id, root, identity],
+      );
+    });
+    afterAll(async () => {
+      if (app) await app.close();
+      jest.restoreAllMocks();
+      if (tls) await tls.close();
+      if (db?.isInitialized) {
+        await db.query(`DROP SCHEMA "${schema}" CASCADE`);
+        await db.destroy();
+      }
+    });
+    async function enable() {
+      let admin = (await auth("get", base + "admin").expect(200)).body
+        .libraries[0];
+      expect(admin).toMatchObject({
+        managementAvailable: true,
+        managementEnabled: false,
+      });
+      await auth("put", base + "admin/" + id + "/management")
+        .send({
+          enabled: true,
+          expectedRevision: admin.revision,
+          expectedGeneration: admin.generation,
+        })
+        .expect(200);
+      admin = (await auth("get", base + "admin").expect(200)).body.libraries[0];
+      expect(admin.managementEnabled).toBe(true);
+      await auth(
+        "put",
+        base + "admin/" + id + "/folders/" + root + "/management",
+      )
+        .send({
+          expectedIdentity: identity,
+          expectedRevision: admin.revision,
+          expectedGeneration: admin.generation,
+          manageUsers: [1],
+        })
+        .expect(200);
+      const folderView = (
+        await auth("get", base + "admin/" + id + "/folders?parent=root").expect(
+          200,
+        )
+      ).body;
+      expect(folderView.entries[0]).toMatchObject({ manageUsers: [1] });
+      const ownerView = (
+        await auth("get", path + "/entries?parent=" + root).expect(200)
+      ).body;
+      expect(ownerView).toMatchObject({
+        canManage: true,
+        managementAvailable: true,
+        managementEnabled: true,
+        folderName: "Archive",
+      });
+      return ownerView;
+    }
+    it("does not grant authority without a mounted profile or accept unauthenticated/forged source inputs", async () => {
+      active = false;
+      const admin = (await auth("get", base + "admin").expect(200)).body
+        .libraries[0];
+      expect(admin).toMatchObject({
+        managementAvailable: false,
+        managementEnabled: false,
+      });
+      expect(
+        (
+          await auth(
+            "get",
+            base + "admin/" + id + "/folders?parent=root",
+          ).expect(200)
+        ).body.entries[0],
+      ).not.toHaveProperty("manageUsers");
+      await auth("put", base + "admin/" + id + "/management")
+        .send({
+          enabled: true,
+          expectedRevision: admin.revision,
+          expectedGeneration: admin.generation,
+        })
+        .expect(503);
+      expect(executeHits).toBe(0);
+      await request(app.getHttpServer())
+        .post(path + "/manage")
+        .send({})
+        .expect(403);
+    });
+    it("rejects a correctly authenticated authority pinned to a different local native root", async () => {
+      mismatchRoot = true;
+      const admin = (await auth("get", base + "admin").expect(200)).body
+        .libraries[0];
+      expect(admin.managementAvailable).toBe(false);
+      await auth("put", base + "admin/" + id + "/management")
+        .send({
+          enabled: true,
+          expectedRevision: admin.revision,
+          expectedGeneration: admin.generation,
+        })
+        .expect(503);
+      expect(executeHits).toBe(0);
+    });
+
+    it("lost response inspects only, then reconciles through a fresh scan and preserves idempotence", async () => {
+      const current = await enable(),
+        op = {
+          operationId: randomUUID(),
+          operation: "mkdir",
+          expectedGeneration: current.generation,
+          destinationFolderId: root,
+          name: "New",
+        };
+      await auth("post", path + "/manage", 2)
+        .send(op)
+        .expect(404);
+      await auth("post", path + "/manage")
+        .send({ ...op, path: ["forged"] })
+        .expect(400);
+      expect(executeHits).toBe(0);
+      mode = "lost";
+      expect(
+        (
+          await auth("post", path + "/manage")
+            .send(op)
+            .expect(200)
+        ).body,
+      ).toEqual({ operationId: op.operationId, state: "reconciled" });
+      expect(executeHits).toBe(1);
+      expect(inspectHits).toBe(1);
+      expect(
+        (await auth("get", path + "/entries?parent=" + root).expect(200)).body
+          .entries,
+      ).toEqual([expect.objectContaining({ name: "New", canManage: true })]);
+      expect(
+        (
+          await auth("post", path + "/manage")
+            .send(op)
+            .expect(200)
+        ).body.state,
+      ).toBe("reconciled");
+      expect(executeHits).toBe(1);
+      await auth("get", path + "/manage/" + op.operationId, 2).expect(404);
+      expect(
+        (await auth("get", path + "/trash").expect(200)).body.entries,
+      ).toEqual([]);
+    });
+    it("unknown inspect retains fence, no blind execute, ACL fresh on owner status, later receipt reconciles", async () => {
+      const current = await enable(),
+        op = {
+          operationId: randomUUID(),
+          operation: "mkdir",
+          expectedGeneration: current.generation,
+          destinationFolderId: root,
+          name: "Late",
+        };
+      mode = "unknown";
+      expect(
+        (
+          await auth("post", path + "/manage")
+            .send(op)
+            .expect(200)
+        ).body.state,
+      ).toBe("ambiguous");
+      expect(executeHits).toBe(1);
+      await auth("get", path + "/entries?parent=" + root).expect(404);
+      expect(
+        (
+          await auth("post", path + "/manage")
+            .send(op)
+            .expect(200)
+        ).body.state,
+      ).toBe("ambiguous");
+      expect(executeHits).toBe(1);
+      const before = inspectHits;
+      await db.query('UPDATE users SET "sessionVersion"=2 WHERE id=1');
+      await auth("get", path + "/manage/" + op.operationId).expect(404);
+      expect(inspectHits).toBe(before);
+      await db.query('UPDATE users SET "sessionVersion"=1 WHERE id=1');
+      active = false;
+      expect(
+        (await auth("get", path + "/manage/" + op.operationId).expect(200)).body
+          .state,
+      ).toBe("ambiguous");
+      expect(inspectHits).toBe(before);
+      active = true;
+      snapshot = {
+        sourceIdentity: identity,
+        entries: [{ path: ["Late"], kind: "folder", identity: childCatalogue }],
+      };
+      records.set(op.operationId, {
+        operationId: op.operationId,
+        state: "done",
+        identity: childNative,
+      });
+      expect(
+        (await auth("get", path + "/manage/" + op.operationId).expect(200)).body
+          .state,
+      ).toBe("reconciled");
+      expect(executeHits).toBe(1);
+      expect(
+        (await auth("get", path + "/entries?parent=" + root).expect(200)).body
+          .entries[0].name,
+      ).toBe("Late");
+    });
+  },
+);

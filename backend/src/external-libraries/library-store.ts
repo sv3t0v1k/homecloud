@@ -137,11 +137,12 @@ type ActiveFolderRow = {
 export async function readLibraryAccess(
   db: Pick<EntityManager, "query">,
   id: string,
+  pendingOperationId?: string,
 ): Promise<LibraryAccess | undefined> {
   const rows = await db.query<ActiveFolderRow[]>(
     `WITH library AS (
         SELECT id, generation, source_identity FROM external_libraries
-        WHERE id = $1::uuid AND enabled AND management_pending IS NULL AND generation IS NOT NULL
+        WHERE id = $1::uuid AND enabled AND (management_pending IS NULL OR management_pending=$3::uuid) AND generation IS NOT NULL
       ), folders AS (
         SELECT id AS library_id, decode($2, 'hex') AS path_key, NULL::bytea AS parent_key,
                source_identity AS identity FROM library
@@ -157,7 +158,7 @@ export async function readLibraryAccess(
              a.read_mode, a.read_users, a.upload_users, a.publish_users, CASE WHEN (SELECT management_enabled FROM external_libraries WHERE id=f.library_id) THEN a.manage_users ELSE NULL END AS manage_users
       FROM folders f LEFT JOIN external_library_acl a
         ON a.library_id = f.library_id AND a.path_key = f.path_key`,
-    [id, libraryPathKey([])],
+    [id, libraryPathKey([]), pendingOperationId ?? null],
   );
   if (rows.length === 0) return undefined;
   return new LibraryAccess(

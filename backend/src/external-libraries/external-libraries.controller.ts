@@ -96,6 +96,33 @@ export class ExternalLibrariesController {
     return this.libraries.setEnabled(req.user, id, input);
   }
 
+  @Put("admin/:id/management")
+  @Header("Cache-Control", "private, no-store")
+  configureManagement(@Req() req:AccountRequest,@Param("id") id:string,@Body() input:unknown) {
+    return this.libraries.configureManagement(req.user,id,input);
+  }
+  @Put("admin/:id/folders/:folder/management")
+  @Header("Cache-Control", "private, no-store")
+  managementPolicy(@Req() req:AccountRequest,@Param("id") id:string,@Param("folder") folder:string,@Body() input:unknown) {
+    return this.libraries.setManagementPolicy(req.user,id,folder,input);
+  }
+  @Post(":id/manage")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  manage(@Req() req:AccountRequest,@Param("id") id:string,@Body() input:unknown) {
+    return this.libraries.manage(req.user,id,input);
+  }
+  @Get(":id/manage/:operationId")
+  @Header("Cache-Control", "private, no-store")
+  managementStatus(@Req() req:AccountRequest,@Param("id") id:string,@Param("operationId") operationId:string) {
+    return this.libraries.managementStatus(req.user,id,operationId);
+  }
+  @Get(":id/trash")
+  @Header("Cache-Control", "private, no-store")
+  managementTrash(@Req() req:AccountRequest,@Param("id") id:string) {
+    return this.libraries.managementTrash(req.user,id);
+  }
+
   @Post("admin/:id/scan")
   scan(@Req() req: AccountRequest, @Param("id") id: string) {
     return this.libraries.reindex(req.user, id);

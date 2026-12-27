@@ -654,14 +654,167 @@ export class ManagementAdmission {
     });
   }
 
-  async status(actor: UserInfo, id: string, operationId: string) {
+  /** Internal status authority; the public route projects only opaque state.
+   * Check current manage/read ACL even during exact pending fence. */
+  async ownerOperation(actor: UserInfo, id: string, operationId: string) {
     if (!externalLibraryId.test(id) || !uuid.test(operationId)) denied();
     return this.db.transaction(async (m) => {
       await assertNfsActor(m, actor);
-      const op = await journal(m, operationId);
-      if (!op || op.library_id !== id || op.owner_id !== actor.userId) denied();
-      return { operationId, state: op.phase };
+      const row = await lockLibrary(m, id),
+        op = await journal(m, operationId);
+      if (
+        !op ||
+        op.library_id !== id ||
+        op.owner_id !== actor.userId ||
+        row.source_identity !== op.source_identity ||
+        !row.enabled ||
+        !row.management_enabled
+      )
+        denied();
+      const pending = row.management_pending === op.operation_id;
+      if (row.management_pending && !pending) denied();
+      const access = await readLibraryAccess(
+        m,
+        id,
+        pending ? op.operation_id : undefined,
+      );
+      if (!access) denied();
+      for (const path of [op.request.source, op.request.destination]) {
+        if (
+          path &&
+          !access.canManage(
+            libraryPathKey(path.slice(0, -1)),
+            String(actor.userId),
+          )
+        )
+          denied();
+      }
+      return {
+        operationId,
+        state: op.phase,
+        sourceIdentity: op.source_identity,
+        generation: row.generation!,
+        revision: row.revision,
+      };
     });
+  }
+  async status(actor: UserInfo, id: string, operationId: string) {
+    const { state } = await this.ownerOperation(actor, id, operationId);
+    return { operationId, state };
+  }
+
+  /** Authorized visible page only; no client-supplied path. Management on a
+   * folder entry is conservatively denied if the subtree carries explicit ACL. */
+  async navigationCandidates(
+    actor: UserInfo,
+    id: string,
+    parent: string | null,
+    entryIds: readonly string[],
+  ) {
+    if (
+      !externalLibraryId.test(id) ||
+      (parent !== null && !key.test(parent)) ||
+      entryIds.length > 100 ||
+      entryIds.some((k) => !key.test(k)) ||
+      new Set(entryIds).size !== entryIds.length
+    )
+      denied();
+    return this.db.transaction(async (m) => {
+      await assertNfsActor(m, actor);
+      const row = await lockLibrary(m, id),
+        access = await readLibraryAccess(m, id);
+      if (!access || !row.enabled || row.management_pending) denied();
+      const nodes = await catalogue(m, row),
+        user = String(actor.userId);
+      const candidates = [folder(nodes, root)];
+      const eligible = new Set<string>();
+      const current = parent === null ? undefined : folder(nodes, parent);
+      if (current && !access.canRead(current.key, user)) denied();
+      const entryPoints =
+        parent === null ? new Set(access.entryPoints(user)) : undefined;
+      const aclRows = row.management_enabled
+        ? await m.query<{ key: string }[]>(
+            "SELECT encode(path_key,'hex') AS key FROM external_library_acl WHERE library_id=$1",
+            [id],
+          )
+        : [];
+      const explicit = new Set(aclRows.map((r) => r.key));
+      const canManage =
+        current !== undefined &&
+        row.management_enabled &&
+        access.canManage(current.key, user);
+      if (canManage && current) candidates.push(current);
+      for (const entry of entryIds) {
+        const node = nodes.get(entry);
+        if (!node) denied();
+        const actualParent = libraryPathKey(node.path.slice(0, -1));
+        if (entryPoints) {
+          if (node.kind !== "folder" || !entryPoints.has(entry)) denied();
+        } else if (
+          actualParent !== parent ||
+          (node.kind === "folder" && !access.canRead(entry, user))
+        )
+          denied();
+        if (
+          !row.management_enabled ||
+          entry === root ||
+          !access.canManage(actualParent, user)
+        )
+          continue;
+        if (
+          node.kind === "folder" &&
+          (!access.canManageSubtree(entry, actualParent, user) ||
+            [...nodes.values()].some(
+              (n) => inside(n.path, node.path) && explicit.has(n.key),
+            ))
+        )
+          continue;
+        candidates.push(node);
+        eligible.add(entry);
+      }
+      return {
+        ...this.context(row, candidates),
+        managementEnabled: row.management_enabled,
+        canManage,
+        manageableEntryIds: [...eligible],
+      };
+    });
+  }
+  async navigationCapabilities(
+    actor: UserInfo,
+    id: string,
+    parent: string | null,
+    entryIds: readonly string[],
+    capability: VerifiedManagementCapability,
+  ) {
+    const current = await this.navigationCandidates(
+      actor,
+      id,
+      parent,
+      entryIds,
+    );
+    if (
+      capability.libraryId !== current.libraryId ||
+      capability.sourceIdentity !== current.sourceIdentity ||
+      capability.revision !== current.revision ||
+      capability.generation !== current.generation ||
+      capability.exclusive !== true ||
+      Date.now() - capability.verifiedAt > 10_000 ||
+      capability.verifiedAt > Date.now()
+    )
+      changed();
+    if (
+      current.candidates.some((n) => {
+        const proof = capability.nativeIdentity(
+          n.path,
+          n.catalogueIdentity,
+          n.kind,
+        );
+        return typeof proof !== "string" || !native.test(proof);
+      })
+    )
+      denied();
+    return current;
   }
   private async trashRecords(m: EntityManager, row: Library, actor: UserInfo) {
     if (!row.enabled || !row.management_enabled || row.management_pending)
@@ -728,6 +881,8 @@ export class ManagementAdmission {
                   trashId: op.operation_id,
                   name: path.at(-1),
                   path,
+                  destinationFolderId: parent.key,
+                  kind: op.source_catalogue_snapshot?.[0]?.kind ?? "file",
                   trashedAt: op.completed_at,
                 },
               ]
