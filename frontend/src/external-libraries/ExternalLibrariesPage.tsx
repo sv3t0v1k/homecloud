@@ -18,7 +18,7 @@ type AdminPanel = {
   sources: { key: string; available: boolean; registered: boolean; readOnly?: boolean; appendOnly?: boolean }[]
   libraries: AdminLibrary[]
 }
-type AdminLibrary = ManagementCapability & { managementPending?:boolean; id: string; name: string; indexed: boolean; scanning: boolean; readOnly?: boolean; appendOnly?: boolean; enabled: boolean; available: boolean; revision: string }
+type AdminLibrary = ManagementCapability & { managementPending?:boolean; managementOperationId?:string|null; id: string; name: string; indexed: boolean; scanning: boolean; readOnly?: boolean; appendOnly?: boolean; enabled: boolean; available: boolean; revision: string }
 type Folder = {
   id: string; path: string[]; identity: string; replaced: boolean;
   readMode: 'closed' | 'all' | 'users' | null; readUsers: number[] | null;
@@ -110,6 +110,7 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
   const canEnroll = !busy && Boolean(key && name.trim()) && panel?.sources.some(source => source.key === key && source.available && !source.registered)
   const preferredSource = useRef<string | null>(null)
   const mutation = useRef(false)
+  const recoveryRefresh=useRef<string|null>(null)
   const onNasSending = useCallback((value:boolean) => {
     setNasSending(value); onMutationBusyChange(value)
   }, [onMutationBusyChange])
@@ -125,6 +126,13 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
         if (controller.signal.aborted) return
         if (!result || !Array.isArray(result.sources) || !Array.isArray(result.libraries)) {setPanel(null);setRefreshing(false);setError('Настройки библиотек недоступны.');return}
         setPanel(result); setRefreshing(false)
+        if(recoveryRefresh.current){
+          const recovered=result.libraries.find(library=>library.id===recoveryRefresh.current)
+          recoveryRefresh.current=null
+          if(recovered?.managementPending===false){
+            setStatus(recovered.enabled===true&&recovered.available===true?'Доступность библиотеки восстановлена.':'Проверка завершена. Библиотека пока недоступна.')
+          }else setStatus('Операция ещё проверяется. Действие не отправлено повторно.')
+        }
         setId(previous=>result.libraries.some(library=>library.id===previous)?previous:result.libraries[0]?.id??'')
         const candidate = preferredSource.current
         if (candidate && result.sources.some(s => s.key === candidate && s.available && !s.registered)) {
@@ -174,6 +182,18 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
     if(library.managementPending!==false||typeof library.generation!=='string'||!managementUuid.test(library.generation)||!managementRevision.test(library.revision)||enabled&&library.managementAvailable!==true)return
     setManageConfirm(null)
     void perform(()=>apiRequest({method:'PUT',url:`${endpoint}/admin/${library.id}/management`,data:{enabled,expectedRevision:library.revision,expectedGeneration:library.generation}}),enabled?'Режим управления включён. Назначьте отдельные права папок.':'Режим управления отключён.',true)
+  }
+  async function recoverManagement(library:AdminLibrary){
+    const operationId=library.managementOperationId
+    if(busy||mutation.current||library.managementPending!==true||typeof operationId!=='string'||!managementUuid.test(operationId))return
+    mutation.current=true;setBusy(true);onMutationBusyChange(true);setError('');setStatus('')
+    try{
+      const result=await apiRequest<{operationId:string;state:string}>({method:'POST',url:`${endpoint}/admin/${library.id}/management/recover`,data:{operationId},skipRefresh:true})
+      if(!result||result.operationId!==operationId||!['reserved','ambiguous','reconciled','rejected'].includes(result.state))throw Error('invalid receipt')
+      recoveryRefresh.current=library.id
+      setStatus(result.state==='reconciled'||result.state==='rejected'?'Проверка завершена. Сверяем доступность библиотеки.':'Операция ещё проверяется. Действие не отправлено повторно.')
+    }catch{setError('Состояние операции не подтверждено. Повторите проверку позже; действие не было отправлено повторно.')}
+    finally{reload();onUpdate?.();mutation.current=false;setBusy(false);onMutationBusyChange(false)}
   }
   const scan = (library: AdminLibrary) => void perform(
     () => apiRequest({ method: 'POST', url: `${endpoint}/admin/${library.id}/scan` }), 'Индекс обновлён.', true,
@@ -239,8 +259,9 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
       {selected.enabled === false && <p className="library-admin__hint">Библиотека скрыта от пользователей; файлы и права сохранены.</p>}
       {typeof selected.managementEnabled==='boolean'&&<section className="library-admin__management-mode" aria-label="Режим управления">
         <div><h4>Управление файлами и папками</h4>
-        <p className="library-admin__hint">{selected.managementPending===true?'Незавершённая операция: дождитесь подтверждения состояния.':selected.managementEnabled?'Включено. Доступ только по отдельным правам.':selected.managementAvailable===true?'Доступна проверенная служба управления. По умолчанию выключено.':'Недоступно: необходима проверенная служба управления на стороне хранилища.'}</p>
+        <p className="library-admin__hint">{selected.managementPending===true?'Незавершённая операция. Проверьте её состояние; повторное выполнение не требуется.':selected.managementEnabled?'Включено. Доступ только по отдельным правам.':selected.managementAvailable===true?'Доступна проверенная служба управления. По умолчанию выключено.':'Недоступно: необходима проверенная служба управления на стороне хранилища.'}</p>
         <p className="library-admin__hint">Без перезаписи, окончательного удаления или истории версий. Прежняя загрузка не используется в режиме управления.</p></div>
+        {selected.managementPending===true&&typeof selected.managementOperationId==='string'&&managementUuid.test(selected.managementOperationId)&&<button className="button button--ghost" type="button" disabled={busy} onClick={()=>void recoverManagement(selected)}>Проверить операцию</button>}
         {selected.managementEnabled===true?<button className="button button--ghost" type="button" disabled={busy||!managementTarget} onClick={()=>setManageConfirm(selected)}>Отключить управление</button>:selected.managementAvailable===true?<button className="button button--ghost" type="button" disabled={busy||!managementTarget||selected.enabled!==true} onClick={()=>setManageConfirm(selected)}>Включить управление</button>:null}
       </section>}
       {selected.indexed && !refreshing ? <FolderWorkspace key={selected.id+':'+revision} library={selected} busy={busy||selected.managementPending===true} saveManage={(folder,manageUsers)=>{if(!readyManagement(selected)||selected.managementPending!==false)return;void perform(()=>apiRequest({method:'PUT',url:`${endpoint}/admin/${selected.id}/folders/${folder.id}/management`,data:{expectedIdentity:folder.identity,expectedRevision:selected.revision,expectedGeneration:selected.generation,manageUsers}}),'Права управления сохранены.',true)}} save={(folder,data)=>void perform(

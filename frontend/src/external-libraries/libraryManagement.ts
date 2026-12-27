@@ -59,7 +59,7 @@ function resultOf(value:unknown,operationId:string):ManagementResult{
   return result
 }
 function definitiveRefusal(error:unknown):boolean{
-  return error instanceof ApiError&&(error.status===400||error.status===403||error.status===404||
+  return error instanceof ApiError&&(error.status===400||
     error.status===409&&['LIBRARY_CHANGED','LIBRARY_BUSY','NAME_EXISTS'].includes(error.code??''))
 }
 export async function beginManagement(ownerId:string,libraryId:string,generation:string,command:ManagementCommand,signal:AbortSignal):Promise<ManagementResult>{

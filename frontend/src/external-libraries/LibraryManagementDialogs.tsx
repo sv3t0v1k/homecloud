@@ -100,20 +100,27 @@ function ManagementDestinationPicker({libraryId,origin,excluded,generation,revis
 
 export function LibraryTrashDialog({libraryId,generation,revision,busy,close,restore}:{libraryId:string;generation:string;revision:string;busy:boolean;close():void;restore(entry:TrashEntry):void}){
   const [entries,setEntries]=useState<TrashEntry[]|null>(null),[error,setError]=useState(false),[attempt,setAttempt]=useState(0)
+  const [offset,setOffset]=useState(0),[nextOffset,setNextOffset]=useState<number|null>(null),[loading,setLoading]=useState(true)
   useEffect(()=>{
     const controller=new AbortController()
-    void apiRequest<{entries:TrashEntry[];generation:string;revision:string}>({url:`/external-libraries/${libraryId}/trash`,signal:controller.signal}).then(result=>{
+    const fail=()=>{setEntries(null);setNextOffset(null);setError(true);setLoading(false)}
+    void apiRequest<{entries:TrashEntry[];generation:string;revision:string;nextOffset:number|null}>({url:`/external-libraries/${libraryId}/trash`,params:{offset},signal:controller.signal}).then(result=>{
       if(controller.signal.aborted)return
-      if(!result||result.generation!==generation||result.revision!==revision||!Array.isArray(result.entries)||result.entries.length>50000||result.entries.some(item=>!item||!managementUuid.test(item.trashId)||!opaqueFolder.test(item.destinationFolderId)||!validManagementName(item.name)||!Array.isArray(item.path)||item.path.some(part=>typeof part!=='string')||!['file','folder'].includes(item.kind)||!Number.isFinite(Date.parse(item.trashedAt)))){setError(true);return}
-      setEntries(result.entries)
-    },()=>{if(!controller.signal.aborted)setError(true)})
+      if(!result||result.generation!==generation||result.revision!==revision||!Array.isArray(result.entries)||result.entries.length>100||result.nextOffset!==null&&(!Number.isSafeInteger(result.nextOffset)||result.nextOffset<=offset)||result.entries.some(item=>!item||!managementUuid.test(item.trashId)||!opaqueFolder.test(item.destinationFolderId)||!validManagementName(item.name)||!Array.isArray(item.path)||item.path.some(part=>typeof part!=='string')||!['file','folder'].includes(item.kind)||!Number.isFinite(Date.parse(item.trashedAt)))){fail();return}
+      if(new Set(result.entries.map(item=>item.trashId)).size!==result.entries.length){fail();return}
+      // Use a bounded page rather than retaining unbounded history; a filtered
+      // page may legitimately be empty while older pages still exist.
+      setEntries(result.entries);setNextOffset(result.nextOffset);setLoading(false)
+    },()=>{if(!controller.signal.aborted)fail()})
     return()=>controller.abort()
-  },[libraryId,generation,revision,attempt])
+  },[libraryId,generation,revision,attempt,offset])
+  function requestPage(next:number){setEntries(null);setNextOffset(null);setError(false);setLoading(true);setOffset(next);setAttempt(n=>n+1)}
   return <ManagementDialogShell title="Корзина библиотеки" busy={busy} close={close}>
     <p className="muted">Восстановление в исходную папку, без замены файлов. Окончательное удаление недоступно.</p>
-    {!entries&&!error&&<p role="status">Загружаем корзину…</p>}
-    {error&&<p className="inline-alert" role="alert">Корзина недоступна или её состояние изменилось. <button type="button" className="text-link" onClick={()=>{setEntries(null);setError(false);setAttempt(n=>n+1)}}>Повторить</button></p>}
-    {entries?.length===0&&<p>Корзина пуста.</p>}
-    {entries?.length?<ul className="library-management-trash">{entries.map(entry=><li key={entry.trashId}><Icon name={entry.kind==='folder'?'folder':'file'}/><span><strong>{entry.name}</strong><small>{entry.path.join(' / ')}</small><small>{new Date(entry.trashedAt).toLocaleString('ru-RU')}</small></span><button className="button button--ghost" type="button" disabled={busy} onClick={()=>restore(entry)}>Восстановить</button></li>)}</ul>:null}
+    {loading&&<p role="status">Загружаем корзину…</p>}
+    {error&&<p className="inline-alert" role="alert">Корзина недоступна или её состояние изменилось. <button type="button" className="text-link" disabled={busy} onClick={()=>requestPage(0)}>Повторить</button></p>}
+    {entries?.length===0&&<p>{nextOffset===null&&offset===0?'Корзина пуста.':'На этой странице нет доступных объектов.'}</p>}
+    {entries?.length?<ul className="library-management-trash">{entries.map(entry=><li key={entry.trashId}><Icon name={entry.kind==='folder'?'folder':'file'}/><span><strong>{entry.name}</strong><small>{entry.path.join(' / ')}</small><small>{new Date(entry.trashedAt).toLocaleString('ru-RU')}</small></span><button className="button button--ghost" type="button" disabled={busy||loading||error} onClick={()=>restore(entry)}>Восстановить</button></li>)}</ul>:null}
+    {!loading&&!error&&(offset>0||nextOffset!==null)&&<nav className="library-management-actions" aria-label="Страницы корзины">{offset>0&&<button type="button" className="button button--ghost" disabled={busy} onClick={()=>requestPage(0)}>В начало</button>}{nextOffset!==null&&<button type="button" className="button button--ghost" disabled={busy} onClick={()=>requestPage(nextOffset)}>Показать ещё</button>}</nav>}
   </ManagementDialogShell>
 }

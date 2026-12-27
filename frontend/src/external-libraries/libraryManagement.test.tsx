@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import { apiRequest } from '../api/client'
+import { ApiError } from '../api/errors'
 import { AdminLibraries, ExternalLibrariesPage } from './ExternalLibrariesPage'
 
 vi.mock('../api/client',()=>({apiRequest:vi.fn()}))
@@ -23,7 +24,7 @@ function mock(handler:(cfg:Parameters<typeof apiRequest>[0])=>unknown=()=>undefi
     const v=await handler(cfg);if(v!==undefined)return v as never
     if(cfg.url==='/external-libraries')return [library] as never
     if(cfg.url===base+'/entries')return dir() as never
-    if(cfg.url===base+'/trash')return {entries:[{trashId:trash,name:'Архив.pdf',path:['Incoming','Архив.pdf'],destinationFolderId:root,kind:'file',trashedAt:'2026-12-27T00:00:00Z'}],generation,revision:'4'} as never
+    if(cfg.url===base+'/trash')return {entries:[{trashId:trash,name:'Архив.pdf',path:['Incoming','Архив.pdf'],destinationFolderId:root,kind:'file',trashedAt:'2026-12-27T00:00:00Z'}],generation,revision:'4',nextOffset:null} as never
     if(cfg.url===base+'/manage')return {operationId:cfg.data.operationId,state:'reconciled'} as never
     throw new Error('Unexpected request')
   })
@@ -165,4 +166,56 @@ it('never enables an automatic HTTP authentication replay for management POST',a
  fireEvent.click(screen.getByRole('button',{name:'Создать'}))
  await waitFor(()=>expect(mutation()).toHaveLength(1))
  expect(mutation()[0][0].skipRefresh).toBe(true)
+})
+
+it.each([403,404])('preserves ambiguous POST %s and permits only exact-ID inspection',async status=>{
+ let operationId=''
+ mock(cfg=>{
+  if(cfg.url===base+'/manage'){operationId=cfg.data.operationId;throw new ApiError('Access changed','authorization',status)}
+  if(operationId&&cfg.url===base+'/manage/'+operationId)return {operationId,state:'reconciled'}
+ })
+ mount();fireEvent.click(await screen.findByRole('button',{name:'Новая папка'}))
+ fireEvent.change(screen.getByRole('textbox',{name:'Название'}),{target:{value:'Тест'}})
+ fireEvent.click(screen.getByRole('button',{name:'Создать'}))
+ expect(await screen.findByText(/Результат операции не подтверждён/)).toBeVisible()
+ expect(sessionStorage.getItem('homecloud.library-management:42:'+lib)).toBe(operationId)
+ fireEvent.click(await screen.findByRole('button',{name:'Проверить операцию'}))
+ expect(await screen.findByText('Операция завершена.')).toBeVisible()
+ expect(mutation()).toHaveLength(1)
+})
+it('continues past an empty filtered trash page and loads older entries',async()=>{
+ mock(cfg=>cfg.url===base+'/trash'?cfg.params?.offset===100?{entries:[{trashId:trash,name:'Архив.pdf',path:['Incoming','Архив.pdf'],destinationFolderId:root,kind:'file',trashedAt:'2026-12-27T00:00:00Z'}],generation,revision:'4',nextOffset:null}:{entries:[],generation,revision:'4',nextOffset:100}:undefined)
+ mount();fireEvent.click(await screen.findByRole('button',{name:'Корзина библиотеки'}))
+ const shelf=await screen.findByRole('dialog',{name:'Корзина библиотеки'})
+ expect(within(shelf).queryByText('Корзина пуста.')).toBeNull()
+ fireEvent.click(await within(shelf).findByRole('button',{name:'Показать ещё'}))
+ expect(await within(shelf).findByText('Архив.pdf')).toBeVisible()
+ expect(within(shelf).queryByRole('button',{name:'Показать ещё'})).toBeNull()
+ expect(within(shelf).getByRole('button',{name:'Восстановить'})).toBeEnabled()
+})
+it('fails closed on a stale trash continuation without permitting old restores',async()=>{
+ mock(cfg=>cfg.url===base+'/trash'?cfg.params?.offset===100?{entries:[],generation,revision:'5',nextOffset:null}:{entries:[{trashId:trash,name:'Архив.pdf',path:['Incoming','Архив.pdf'],destinationFolderId:root,kind:'file',trashedAt:'2026-12-27T00:00:00Z'}],generation,revision:'4',nextOffset:100}:undefined)
+ mount();fireEvent.click(await screen.findByRole('button',{name:'Корзина библиотеки'}))
+ const shelf=await screen.findByRole('dialog',{name:'Корзина библиотеки'})
+ expect(await within(shelf).findByText('Архив.pdf')).toBeVisible()
+ fireEvent.click(await within(shelf).findByRole('button',{name:'Показать ещё'}))
+ expect(await within(shelf).findByRole('alert')).toHaveTextContent('состояние изменилось')
+ expect(within(shelf).queryByRole('button',{name:'Восстановить'})).toBeNull()
+ expect(mutation()).toHaveLength(0)
+})
+
+it('admin recovery only submits an opaque pending operation ID and confirms availability after refresh',async()=>{
+ const operationId='10000000-0000-4000-8000-000000000004'
+ let pending=true
+ const admin='/external-libraries/admin'
+ vi.mocked(apiRequest).mockImplementation(async cfg=>{
+  if(cfg.url===admin)return {sources:[],libraries:[{...library,indexed:false,enabled:true,scanning:false,managementEnabled:true,managementAvailable:true,managementPending:pending,managementOperationId:pending?operationId:null,generation,revision:pending?'4':'5'}]} as never
+  if(cfg.url===admin+'/'+lib+'/management/recover'){pending=false;return {operationId,state:'reconciled'} as never}
+  throw Error('Unexpected request')
+ })
+ render(<AdminLibraries onMutationBusyChange={()=>{}}/>)
+ fireEvent.click(await screen.findByRole('button',{name:'Проверить операцию'}))
+ expect(await screen.findByText('Доступность библиотеки восстановлена.')).toBeVisible()
+ expect(apiRequest).toHaveBeenCalledWith({method:'POST',url:admin+'/'+lib+'/management/recover',data:{operationId},skipRefresh:true})
+ expect(screen.queryByRole('button',{name:'Проверить операцию'})).toBeNull()
 })
