@@ -8,7 +8,7 @@ afterEach(()=>{cleanup();apiClient.defaults.adapter=undefined})
 it('reports observed coverage and absent latest values instead of synthetic zeros',async()=>{
  apiClient.defaults.adapter=async config=>({data:{success:true,data:payload},status:200,statusText:'OK',headers:{},config})
  render(<StorageHistoryPanel/>)
- expect(await screen.findByText('Наблюдалось 60 с из 3600 с')).toBeVisible()
+ expect(await screen.findByText('Сумма длительностей выборок: 60 с · окно 1 ч')).toBeVisible()
  expect(screen.getByRole('img',{name:'Скорость передачи — история'})).toBeVisible()
  expect(screen.getByLabelText('Последние CPU backend')).toHaveTextContent('Нет данных')
  await userEvent.click(screen.getByRole('button',{name:'24 ч'}))

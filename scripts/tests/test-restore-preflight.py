@@ -21,7 +21,7 @@ COPY_CURRENT = CORE + ' upload_chunks download_capabilities storage_locations up
 PREVIEW = COPY_CURRENT + ' user_deletion_operations'
 VIEWER = PREVIEW + ' viewer_capabilities'
 PREVIOUS = VIEWER + ' public_share_appearance public_folder_showcase external_libraries external_library_nodes external_library_acl external_library_links external_library_uploads owner_admission_receipts upload_admission_settings user_favorites nfs_append_operations file_activity recent_files file_versions file_version_operations file_version_cleanup'
-CURRENT = PREVIOUS + ' external_library_management_operations external_library_management_refusals external_library_replacement_captures'
+CURRENT = PREVIOUS + ' external_library_management_operations external_library_management_refusals external_library_replacement_captures storage_history_samples'
 MIGRATIONS = []
 for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     timestamp = path.name.split('-', 1)[0]
@@ -29,7 +29,7 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 61 or MIGRATIONS[-20:] != [
+if len(MIGRATIONS) != 62 or MIGRATIONS[-21:] != [
     "1792832400000:PublicShareAppearance1792832400000",
     "1792832500000:FinalizeOwnerSsdFilename1792832500000",
     "1792832600000:PublicFolderShowcase1792832600000",
@@ -50,6 +50,7 @@ if len(MIGRATIONS) != 61 or MIGRATIONS[-20:] != [
     "1792834000000:ExternalLibraryManagement1792834000000",
     "1792834100000:ExternalLibraryReplacement1792834100000",
     "1792834200000:ExternalLibraryReplacementCapture1792834200000",
+    "1792834300000:CreateStorageHistorySamples1792834300000",
 ]:
     raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -120,9 +121,9 @@ class RestorePreflight(unittest.TestCase):
                                     legacy_session else tables),
                        TEST_MIGRATIONS=inventory((MIGRATIONS[:40] + MIGRATIONS[-1:]) if missing_ssd_migration else MIGRATIONS),
                        TEST_CURRENT=CURRENT,
-                       TEST_PRIOR_RELEASE_MIGRATIONS=inventory(MIGRATIONS[:-3]),
-                       TEST_MANAGEMENT_MIGRATIONS=inventory(MIGRATIONS[:-2]),
-                       TEST_REPLACEMENT_MIGRATIONS=inventory(MIGRATIONS[:-1]),
+                       TEST_PRIOR_RELEASE_MIGRATIONS=inventory(MIGRATIONS[:-4]),
+                       TEST_MANAGEMENT_MIGRATIONS=inventory(MIGRATIONS[:-3]),
+                       TEST_REPLACEMENT_MIGRATIONS=inventory(MIGRATIONS[:-2]),
                        TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
                        TEST_RELEASE_PREVIEW_CATALOG=RELEASE_PREVIEW_CATALOG, TEST_RELEASE_CATALOG=RELEASE_CATALOG,
                        TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
@@ -135,7 +136,7 @@ class RestorePreflight(unittest.TestCase):
                            MIGRATIONS[:35] if legacy_preview else
                            MIGRATIONS[:37] if legacy_viewer else
                            MIGRATIONS[:38] if legacy_bound_viewer else
-                           MIGRATIONS[:-3] if legacy_112 else MIGRATIONS
+                           MIGRATIONS[:-4] if legacy_112 else MIGRATIONS
                        ),
                        TEST_REPLAY_FAIL=str(int(replay_fail)), TEST_PENDING_FAIL=str(int(pending_fail)),
                        TEST_OWNERSHIP_FAIL=str(int(ownership_fail)), TEST_MIGRATION_FAIL=str(int(migration_fail)),
@@ -198,6 +199,7 @@ docker() {
         *"SELECT count(*) FROM public.migrations"*) printf '1\n' ;;
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
         *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
+        *"Exact HomeCloud 1.1.3 storage history catalog"*) printf '6ee13eb7661ff314facca604102a8599d9ddc2eceec99d87cc830ac19528b560\n' ;;
         *"Exact HomeCloud 1.1.2 activity and version catalog"*) printf '%s\n' "$TEST_RELEASE_CATALOG" ;;
         *"Exact active session management catalog"*) printf 't\n' ;;
         *"Exact NFS append operation catalog"*) printf '06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514\n' ;;

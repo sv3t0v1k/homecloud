@@ -13,6 +13,17 @@ describe('storage history',()=>{
     tick=120000;
     expect(sampler.sample(true)).toMatchObject({minute:2,observedSeconds:60,intakeBytes:900,durableBytes:0});
   });
+  it('keeps elapsed coverage rather than capping the delayed sample to a wall minute',()=>{
+    let tick=0;
+    const telemetry=new StorageTelemetry(()=>tick);
+    const sampler=new HistorySampler(telemetry,()=>tick,()=>tick,()=>({user:0,system:0}),()=>1000);
+    sampler.sample(true);
+    tick=75000;
+    const sample=sampler.sample(true)!;
+    expect(sample).toMatchObject({minute:1,observedSeconds:75});
+    const result=historyPoints(1,1,1,[sample])[0];
+    expect(result).toMatchObject({observedSeconds:75,transferSeconds:75,to:'1970-01-01T00:01:00.000Z'});
+  });
   it('never fabricates missing history after start, clock reset, or sampling delay',()=>{
     let tick=10000,wall=10000;
     const sampler=new HistorySampler(new StorageTelemetry(()=>tick),()=>tick,()=>wall,()=>({user:0,system:0}),()=>1000);

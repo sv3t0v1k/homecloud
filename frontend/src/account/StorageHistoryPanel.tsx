@@ -71,8 +71,8 @@ export function StorageHistoryPanel(){
     <div aria-label="Последние CPU backend"><span>CPU backend</span><strong>{fmt('cpuPercent',last!.cpuPercent)}</strong><small>100 % — одно ядро</small></div>
     <div aria-label="Последние RAM backend"><span>RAM backend</span><strong>{fmt('rssBytes',last!.rssBytes)}</strong><small>RSS, не память VM</small></div>
    </div>
-   <p>Наблюдалось {shown.points.reduce((n,p)=>n+p.observedSeconds,0)} с из {ranges[range].minutes*60} с</p>
-   <p>Передача наблюдалась {shown.points.reduce((n,p)=>n+p.transferSeconds,0)} с; средняя включает простой только наблюдавшихся интервалов.</p>
+   <p>Сумма длительностей выборок: {shown.points.reduce((n,p)=>n+p.observedSeconds,0)} с · окно {ranges[range].label}</p>
+   <p>Сумма наблюдений передачи: {shown.points.reduce((n,p)=>n+p.transferSeconds,0)} с; средняя включает простой только наблюдавшихся интервалов.</p>
    <Chart title="Скорость передачи — история" points={shown.points} metrics={['intakeBytesPerSecond','durableBytesPerSecond']}/>
    <div className="storage-diagnostics-grid"><Chart title="CPU процесса — история" points={shown.points} metrics={['cpuPercent']}/><Chart title="RAM процесса — история" points={shown.points} metrics={['rssBytes']}/></div>
    <details><summary>Таблица измерений</summary><div className="storage-history-table"><table><thead><tr><th>До</th><th>Наблюдение</th><th>Передача</th><th>SSD</th><th>HDD</th><th>CPU</th><th>RSS</th></tr></thead><tbody>{shown.points.map(p=><tr key={p.to}><td>{time(p.to)}</td><td>{p.observedSeconds} с</td><td>{p.transferSeconds} с</td>{(Object.keys(names) as Metric[]).map(m=><td key={m}>{fmt(m,p[m])}</td>)}</tr>)}</tbody></table></div></details>
