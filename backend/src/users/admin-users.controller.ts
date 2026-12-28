@@ -2,6 +2,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   Patch,
   Post,
   Put,
@@ -94,6 +95,25 @@ export class AdminUsersController {
         userId: request.user.userId,
         sessionVersion: request.user.sessionVersion,
       },
+      request.params.id,
+      request.body,
+    );
+  }
+
+  @Get(":id/private-shares")
+  @Header("Cache-Control", "private, no-store")
+  async privateShareSummary(@Req() request: AuthenticatedRequest) {
+    return this.deletion.privateShareSummary(
+      { userId: request.user.userId, sessionVersion: request.user.sessionVersion },
+      request.params.id,
+    );
+  }
+
+  @Post(":id/private-shares/revoke-all")
+  @Header("Cache-Control", "private, no-store")
+  async revokeOutgoingPrivateShares(@Req() request: AuthenticatedRequest) {
+    return this.deletion.revokeOutgoingPrivateShares(
+      { userId: request.user.userId, sessionVersion: request.user.sessionVersion },
       request.params.id,
       request.body,
     );

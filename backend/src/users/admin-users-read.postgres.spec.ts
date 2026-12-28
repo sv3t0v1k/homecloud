@@ -24,6 +24,7 @@ import { UploadSessionEntity } from "../entities/upload-session.entity";
 import { UploadChunkEntity } from "../entities/upload-chunk.entity";
 import { UserDeletionEntity } from "../entities/user-deletion.entity";
 import { AdminUserDeletionService } from "./admin-user-deletion.service";
+import { CreatePrivateShareGrants1792834400000 } from "../migrations/1792834400000-CreatePrivateShareGrants";
 import { HttpExceptionFilter } from "../common/errors/http-exception.filter";
 import { TransformInterceptor } from "../common/interceptors/transform.interceptor";
 import { StorageService } from "../storage/storage.service";
@@ -190,6 +191,16 @@ postgres("Admin users real PostgreSQL HTTP contract", () => {
 
     if (identity.schema !== schema) {
       throw new Error("Incorrect isolated test schema");
+    }
+
+    // This historical HTTP fixture synchronizes entities, not migration-only
+    // tables. Execute the exact production grant migration instead of a copy.
+    const grantMigrationRunner = db.createQueryRunner();
+    await grantMigrationRunner.connect();
+    try {
+      await new CreatePrivateShareGrants1792834400000().up(grantMigrationRunner);
+    } finally {
+      await grantMigrationRunner.release();
     }
 
     const password = await bcrypt.hash(PASSWORD, 12);
@@ -639,6 +650,144 @@ postgres("Admin users real PostgreSQL HTTP contract", () => {
     expect(await db.getRepository(UserEntity).findOneBy({
       id: administrator.id,
     })).not.toBeNull();
+  });
+
+  async function grant(ownerId: number, recipientId: number, fileId: number) {
+    const id = randomUUID();
+    await db.query(`INSERT INTO private_share_grants(id,"ownerUserId","recipientUserId","targetFileId") VALUES ($1,$2,$3,$4)`,
+      [id,ownerId,recipientId,fileId]);
+    return id;
+  }
+
+  it("blocks owner deletion before cleanup, and requires separate explicit administrator revoke", async () => {
+    const { user, file, credentials, share } = await alternativeAccessFixture("private-owner@example.test");
+    const id = await grant(user.id, ordinary.id, file.id);
+    // A soft-deleted grant target remains an unrevoked outgoing grant.
+    await db.getRepository(FileEntity).update(file.id, { isDeleted: true });
+    const foreign = await alternativeAccessFixture("private-foreign@example.test");
+    const foreignGrant = await grant(foreign.user.id, ordinary.id, foreign.file.id);
+    const endpoint = `${ENDPOINT}/${user.id}/private-shares`;
+    const auth = { Authorization: `Bearer ${adminToken}` };
+    deletePhysicalFile.mockClear();
+    await request(app.getHttpServer()).delete(`${ENDPOINT}/${user.id}`).set(auth)
+      .expect(409).expect(response => expect(response.body.code).toBe("PRIVATE_SHARES_ACTIVE"));
+    expect(await db.getRepository(UserDeletionEntity).countBy({ userId: user.id })).toBe(0);
+    expect(await db.getRepository(ShareLinkEntity).findOneByOrFail({ id: share.id })).toMatchObject({ isActive: true });
+    expect(deletePhysicalFile).not.toHaveBeenCalled();
+    await get(ME, credentials.accessToken).then(response => expect(response.status).toBe(200));
+    await request(app.getHttpServer()).get(endpoint).set(auth).expect(200)
+      .expect(response => expect(response.body.data).toEqual({ activeOutgoing: 1 }));
+    await request(app.getHttpServer()).post(`${endpoint}/revoke-all`).set("Authorization", `Bearer ${credentials.accessToken}`)
+      .send({ confirmationEmail: user.email }).expect(403);
+    await request(app.getHttpServer()).post(`${endpoint}/revoke-all`).set(auth).send({}).expect(400);
+    await request(app.getHttpServer()).post(`${endpoint}/revoke-all`).set(auth).send({ confirmationEmail: foreign.user.email }).expect(409);
+    await request(app.getHttpServer()).post(`${endpoint}/revoke-all`).set(auth)
+      .send({ confirmationEmail: user.email }).expect(201)
+      .expect(response => expect(response.body.data).toEqual({ revokedCount: 1 }));
+    expect((await db.query('SELECT "revokedAt" FROM private_share_grants WHERE id=$1',[id]))[0].revokedAt).toBeInstanceOf(Date);
+    expect((await db.query('SELECT "revokedAt" FROM private_share_grants WHERE id=$1',[foreignGrant]))[0].revokedAt).toBeNull();
+    expect(await db.getRepository(FileEntity).findOneBy({ id: file.id })).not.toBeNull();
+    expect(deletePhysicalFile).not.toHaveBeenCalled();
+    await request(app.getHttpServer()).post(`${endpoint}/revoke-all`).set(auth)
+      .send({ confirmationEmail: user.email }).expect(201)
+      .expect(response => expect(response.body.data).toEqual({ revokedCount: 0 }));
+    await db.getRepository(FileEntity).update(file.id, { isDeleted: false });
+    await grant(user.id, ordinary.id, file.id);
+    // A revocation does not authorize future deletion, and a new grant
+    // created between the two explicit admin actions blocks again.
+    await request(app.getHttpServer()).delete(`${ENDPOINT}/${user.id}`).set(auth).expect(409);
+    expect(deletePhysicalFile).not.toHaveBeenCalled();
+    await request(app.getHttpServer()).post(`${endpoint}/revoke-all`).set(auth)
+      .send({ confirmationEmail: user.email }).expect(201);
+    await request(app.getHttpServer()).delete(`${ENDPOINT}/${user.id}`).set(auth).expect(200);
+    expect(await db.getRepository(FileEntity).findOneBy({ id: file.id })).toBeNull();
+    expect(await db.getRepository(FileEntity).findOneBy({ id: foreign.file.id })).not.toBeNull();
+    expect(deletePhysicalFile).not.toHaveBeenCalledWith(foreign.file.storagePath);
+  });
+
+  it("waits behind grant creation and observes its commit before cleanup", async () => {
+    const { user, file } = await alternativeAccessFixture("private-race-owner@example.test");
+    const runner = db.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    let pending: Promise<request.Response> | undefined;
+    deletePhysicalFile.mockClear();
+    try {
+      // Task 1 authority obtains these exact ascending user-row locks
+      // before insertion. Hold the grant uncommitted while deletion starts.
+      for (const id of [user.id, ordinary.id].sort((a,b) => a-b)) {
+        await runner.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [id]);
+      }
+      await runner.query(`INSERT INTO private_share_grants(id,"ownerUserId","recipientUserId","targetFileId") VALUES ($1,$2,$3,$4)`,
+        [randomUUID(),user.id,ordinary.id,file.id]);
+      pending = request(app.getHttpServer()).delete(`${ENDPOINT}/${user.id}`)
+        .set("Authorization", `Bearer ${adminToken}`).then(response => response);
+      const deadline = Date.now()+10000;
+      let waiting = false;
+      while (Date.now() < deadline) {
+        const [row] = await adminConnection.query(`SELECT count(*)::int AS count FROM pg_stat_activity
+          WHERE application_name=$1 AND wait_event_type='Lock' AND query ILIKE '%FOR UPDATE%'`, [schema]);
+        if (row.count > 0) { waiting=true; break; }
+        await new Promise(resolve => setTimeout(resolve,25));
+      }
+      expect(waiting).toBe(true);
+      await runner.commitTransaction();
+      const response = await pending;
+      expect(response.status).toBe(409);
+      expect(response.body.code).toBe("PRIVATE_SHARES_ACTIVE");
+      expect(await db.getRepository(UserDeletionEntity).countBy({ userId:user.id })).toBe(0);
+      expect(await db.getRepository(FileEntity).findOneBy({ id:file.id })).not.toBeNull();
+      expect(deletePhysicalFile).not.toHaveBeenCalled();
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      if (pending) await pending;
+      await runner.release();
+    }
+  },30000);
+
+  it("fails closed on a user lock timeout without cleanup", async () => {
+    const { user, file } = await alternativeAccessFixture("private-timeout-owner@example.test");
+    const id = await grant(user.id, ordinary.id, file.id);
+    // A disposable second connection with intentionally short lock timeout.
+    const short = await new DataSource({
+      ...db.options,
+      synchronize: false,
+      extra: { options: `-c search_path=${schema} -c lock_timeout=150 -c statement_timeout=2000` },
+    } as typeof db.options).initialize();
+    const runner = db.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    deletePhysicalFile.mockClear();
+    const service = new AdminUserDeletionService(short, {
+      deleteFile: deletePhysicalFile,
+      resolveFilePath: (record: FileEntity) => record.storagePath,
+    } as unknown as StorageService);
+    try {
+      await runner.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [user.id]);
+      await expect(service.delete({ userId: administrator.id, sessionVersion: "1" }, String(user.id))).rejects.toMatchObject({ driverError: { code: "55P03" } });
+      await expect(service.revokeOutgoingPrivateShares({ userId: administrator.id, sessionVersion: "1" }, String(user.id), { confirmationEmail:user.email })).rejects.toMatchObject({ driverError: { code: "55P03" } });
+      expect(await db.getRepository(UserDeletionEntity).countBy({ userId:user.id })).toBe(0);
+      expect(await db.getRepository(FileEntity).findOneBy({ id:file.id })).not.toBeNull();
+      expect((await db.query('SELECT "revokedAt" FROM private_share_grants WHERE id=$1',[id]))[0].revokedAt).toBeNull();
+      expect(deletePhysicalFile).not.toHaveBeenCalled();
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      await runner.release();
+      service.onModuleDestroy();
+      await short.destroy();
+    }
+  });
+
+  it("recipient deletion cascades grants but preserves the foreign original", async () => {
+    const owner = await alternativeAccessFixture("private-recipient-owner@example.test");
+    const { user: recipient } = await passwordTarget("private-recipient@example.test");
+    const id = await grant(owner.user.id, recipient.id, owner.file.id);
+    deletePhysicalFile.mockClear();
+    await request(app.getHttpServer()).delete(`${ENDPOINT}/${recipient.id}`)
+      .set("Authorization", `Bearer ${adminToken}`).expect(200);
+    expect(await db.query('SELECT id FROM private_share_grants WHERE id=$1',[id])).toEqual([]);
+    expect(await db.getRepository(FileEntity).findOneBy({ id: owner.file.id })).not.toBeNull();
+    expect(deletePhysicalFile).not.toHaveBeenCalledWith(owner.file.storagePath);
   });
 
   it("deletes owned records, revokes credentials and cleans physical files", async () => {

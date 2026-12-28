@@ -8,6 +8,8 @@ import {
   changeAdminUserStatus,
   createAdminUser,
   deleteAdminUser,
+  getAdminPrivateShareSummary,
+  revokeAdminPrivateShares,
   getAdminUsers,
   updateAdminUser,
   type AdminUser,
@@ -27,6 +29,7 @@ type Editor =
   | { kind: 'password'; user: AdminUser; password: string; confirmation: string }
   | { kind: 'status'; user: AdminUser }
   | { kind: 'delete'; user: AdminUser; confirmation: string }
+  | { kind: 'revoke-private'; user: AdminUser; confirmation: string }
 
 type UsersSectionProps = {
   onMutationBusyChange?: (busy: boolean) => void
@@ -44,6 +47,9 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
   const [status, setStatus] = useState<LoadStatus>('loading')
   const [editor, setEditor] = useState<Editor | null>(null)
   const [busy, setBusy] = useState(false)
+  const [privateBlocked, setPrivateBlocked] = useState(false)
+  const [privateCount, setPrivateCount] = useState<number | null>(null)
+  const [privateCountError, setPrivateCountError] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [warning, setWarning] = useState<string | null>(null)
@@ -97,6 +103,21 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
     return () => controller.abort()
   }, [page, refresh, search])
 
+  const revokeTargetId = editor?.kind === 'revoke-private' ? editor.user.id : null
+  useEffect(() => {
+    if (revokeTargetId === null) return
+    const controller = new AbortController()
+    void getAdminPrivateShareSummary(revokeTargetId, controller.signal).then(result => {
+      if (!controller.signal.aborted) {
+        if (!Number.isSafeInteger(result.activeOutgoing) || result.activeOutgoing < 0) setPrivateCountError(true)
+        else setPrivateCount(result.activeOutgoing)
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setPrivateCountError(true)
+    })
+    return () => controller.abort()
+  }, [revokeTargetId])
+
   function submitSearch(event: FormEvent) {
     event.preventDefault()
     setPage(1)
@@ -108,6 +129,9 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
     setError(null)
     setNotice(null)
     setWarning(null)
+    setPrivateBlocked(false)
+    setPrivateCount(null)
+    setPrivateCountError(false)
     returnFocusId.current = editorTriggerId(next)
     setEditor(next)
   }
@@ -136,6 +160,10 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
       setError('Введите имя пользователя.')
       return
     }
+    if ((editor.kind === 'delete' || editor.kind === 'revoke-private') &&
+      editor.confirmation.trim().toLowerCase() !== editor.user.email.toLowerCase()) return
+    if (editor.kind === 'revoke-private' && (privateCount === null || privateCountError)) return
+    if (editor.kind === 'delete' && privateBlocked) return
     let currentEditor = editor
     if ('quota' in editor) {
       if (storageQuota === null) {
@@ -194,6 +222,11 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
         if (target.id === currentUserId && updated.isActive !== target.isActive) onCurrentUserSessionRevoked?.()
         setStatus('loading')
         setRefresh((value) => value + 1)
+      } else if (currentEditor.kind === 'revoke-private') {
+        const revoked = await revokeAdminPrivateShares(currentEditor.user.id, currentEditor.confirmation.trim())
+        setEditor(null)
+        setPrivateBlocked(false)
+        setNotice(`Личные доступы отозваны: ${revoked.revokedCount}. Аккаунт и файлы не удалены. Удаление выполняется отдельно.`)
       } else {
         const target = currentEditor.user
         const deleted = await deleteAdminUser(target.id)
@@ -208,6 +241,10 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
         else setRefresh((value) => value + 1)
       }
     } catch (cause) {
+      if (currentEditor.kind === 'delete' && cause instanceof ApiError && cause.code === 'PRIVATE_SHARES_ACTIVE') {
+        setPrivateBlocked(true)
+        setEditor({ ...currentEditor, confirmation: '' })
+      }
       setError(adminMutationError(cause))
     } finally {
       mutationLock.current = false
@@ -285,16 +322,31 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
           : `Реактивировать ${editor.user.email}? Пользователь снова сможет войти, но прежние сеансы и публичные ссылки не восстановятся.`}</p> : null}
 
         {editor.kind === 'delete' ? <>
-          <p>Удаление <strong>{editor.user.email}</strong> необратимо. Будут удалены аккаунт, файлы, папки, сеансы и связанные разрешения. Операции восстановления хранилища могут безопасно заблокировать удаление.</p>
+          <p>Удаление <strong>{editor.user.email}</strong> необратимо. Будут удалены аккаунт, принадлежащие ему файлы и папки, сеансы и входящие разрешения. Выданные личные доступы требуется предварительно отозвать. Операции восстановления хранилища могут безопасно заблокировать удаление.</p>
           <label className="field">Введите email пользователя для подтверждения
             <input autoComplete="off" className="input" disabled={busy} onChange={(event) => setEditor({ ...editor, confirmation: event.target.value })} required type="email" value={editor.confirmation} />
           </label>
         </> : null}
 
+        {editor.kind === 'revoke-private' ? <>
+          <p>Все личные доступы, выданные <strong>{editor.user.email}</strong>, будут окончательно отозваны. Получатели потеряют доступ; файлы, аккаунт и публичные ссылки не изменятся. Повторное предоставление доступа потребует нового разрешения.</p>
+          {privateCountError ? <p role="alert">Не удалось проверить число доступов. Закройте форму и повторите.</p> : privateCount === null
+            ? <p role="status">Проверяем выданные доступы…</p> : <p>Неотозванных доступов: {privateCount}.</p>}
+          <label className="field">Введите email пользователя для подтверждения отзыва
+            <input autoComplete="off" className="input" disabled={busy} onChange={(event) => setEditor({ ...editor, confirmation: event.target.value })} required type="email" value={editor.confirmation} />
+          </label>
+        </> : null}
+        {editor.kind === 'delete' && privateBlocked ? <button className="button button--danger" disabled={busy} type="button" onClick={() => {
+          setError(null)
+          setPrivateCount(null)
+          setPrivateCountError(false)
+          setEditor({ kind: 'revoke-private', user: editor.user, confirmation: '' })
+        }}>Отозвать личные доступы</button> : null}
+
         {error ? <p className="alert alert--danger" role="alert">{error}</p> : null}
         <div className="dialog-actions">
           <button className="button button--ghost" disabled={busy} onClick={closeEditor} type="button">Отмена</button>
-          <button className={`button ${editor.kind === 'delete' || (editor.kind === 'status' && editor.user.isActive) ? 'button--danger' : 'button--primary'}`} disabled={busy || (editor.kind === 'delete' && editor.confirmation.trim().toLowerCase() !== editor.user.email.toLowerCase())} type="submit">
+          <button className={`button ${(editor.kind === 'delete' || editor.kind === 'revoke-private') || (editor.kind === 'status' && editor.user.isActive) ? 'button--danger' : 'button--primary'}`} disabled={busy || ((editor.kind === 'delete' || editor.kind === 'revoke-private') && editor.confirmation.trim().toLowerCase() !== editor.user.email.toLowerCase()) || (editor.kind === 'delete' && privateBlocked) || (editor.kind === 'revoke-private' && (privateCount === null || privateCountError))} type="submit">
             {busy ? 'Выполняется…' : editorSubmitLabel(editor)}
           </button>
         </div>
@@ -354,6 +406,7 @@ function editorTitle(editor: Editor): string {
   if (editor.kind === 'edit') return `Редактирование: ${editor.user.email}`
   if (editor.kind === 'password') return 'Смена пароля'
   if (editor.kind === 'status') return editor.user.isActive ? 'Блокировка пользователя' : 'Реактивация пользователя'
+  if (editor.kind === 'revoke-private') return 'Отзыв личных доступов'
   return 'Удаление пользователя'
 }
 
@@ -362,6 +415,7 @@ function editorSubmitLabel(editor: Editor): string {
   if (editor.kind === 'edit') return 'Сохранить изменения'
   if (editor.kind === 'password') return 'Изменить пароль пользователя'
   if (editor.kind === 'status') return editor.user.isActive ? 'Заблокировать пользователя' : 'Реактивировать пользователя'
+  if (editor.kind === 'revoke-private') return 'Отозвать все личные доступы'
   return 'Удалить навсегда'
 }
 
@@ -378,6 +432,8 @@ function adminMutationError(cause: unknown): string {
   if (cause.code === 'QUOTA_BELOW_COMMITMENTS') return 'Квота меньше занятого или зарезервированного места. Увеличьте значение.'
   if (cause.code === 'LAST_ACTIVE_ADMIN') return 'Нельзя заблокировать, понизить или удалить последнего активного администратора.'
   if (cause.code === 'CANNOT_DELETE_SELF') return 'Нельзя удалить собственный аккаунт администратора.'
+  if (cause.code === 'PRIVATE_SHARES_ACTIVE') return 'Удаление приостановлено: сначала явно отзовите выданные личные доступы.'
+  if (cause.code === 'ADMIN_CONFIRMATION_MISMATCH') return 'Email аккаунта изменился. Обновите список пользователей и повторите подтверждение.'
   if (cause.code === 'USER_RECOVERY_REQUIRED') return 'Удаление приостановлено: сначала завершите восстановление данных пользователя.'
   if (cause.code === 'USER_STORAGE_OPERATIONS_ACTIVE') return 'Удаление приостановлено: дождитесь завершения активных операций хранилища.'
   if (cause.code === 'USER_NOT_FOUND' || cause.status === 404) return 'Пользователь уже удалён или недоступен. Обновите список.'
