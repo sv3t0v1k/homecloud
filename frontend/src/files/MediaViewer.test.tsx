@@ -69,7 +69,7 @@ afterEach(() => {
 describe('Native media viewer', () => {
   it('uses the exact private grant-bound native media URI and rejects another file scope', () => {
     const grantId='c0d0e0f0-1234-4abc-8def-123456789abc'
-    const contentUrl=new URL(`/api/v1/private-shares/${grantId}/files/42/${ID}/content`,window.location.origin).href
+    const contentUrl=new URL(`/api/v1/uploads/session/hc-private-v1-${grantId}.42.${ID}/complete`,window.location.origin).href
     const scoped={...fixture(),contentUrl,privateGrantId:grantId,privateFileId:42,previewKind:'native' as const}
     const view=render(<MediaViewer session={scoped} signal={new AbortController().signal} onError={vi.fn()}/>)
     expect(mediaElement(view.container).src).toBe(contentUrl)

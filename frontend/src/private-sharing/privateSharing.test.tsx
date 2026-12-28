@@ -72,28 +72,30 @@ describe('Private read transport',()=>{
     const {openViewerSession}=await import('../files/viewerSession')
     const sessionId='00000000-0000-4000-8000-000000000001'
     const scope=`/private-shares/${grantId}/files/13`
+    const alias=`/uploads/session/hc-private-v1-${grantId}.13.${sessionId}`
     let invalidated=false;const requests:InternalAxiosRequestConfig[]=[]
     tokenStorage.set({accessToken:'recipient',refreshToken:'refresh'})
     vi.useFakeTimers()
     try{
-      apiClient.defaults.adapter=async config=>{requests.push(config);if(config.url===scope+'/prepare')return reply(config,{sessionId,name:'photo.png',size:42,mimeType:'image/png',previewKind:'native',contentPath:`${scope}/${sessionId}/content`,expiresInSeconds:900});if(config.url===`${scope}/${sessionId}/renew`)throw Error('Revoked');return reply(config,{})}
+      apiClient.defaults.adapter=async config=>{requests.push(config);if(config.url===scope+'/prepare')return reply(config,{sessionId,name:'photo.png',size:42,mimeType:'image/png',previewKind:'native',contentPath:`${alias}/complete`,expiresInSeconds:900});if(config.url===`${alias}/renew`)throw Error('Revoked');return reply(config,{})}
       const session=await openViewerSession(13,undefined,()=>{invalidated=true},grantId)
-      expect(session.contentUrl).toContain(`${scope}/${sessionId}/content`)
+      expect(session.contentUrl).toContain(`${alias}/complete`)
       expect(JSON.parse(requests[0].data)).toEqual({purpose:'preview'})
       await vi.advanceTimersByTimeAsync(30_001)
       expect(invalidated).toBe(true)
-      expect(requests[1].url).toBe(`${scope}/${sessionId}/renew`)
+      expect(requests[1].url).toBe(`${alias}/renew`)
       expect(requests[2].headers.Authorization).toBe('Bearer recipient')
-      expect(requests.every(x=>x.url!.includes('/private-shares/'))).toBe(true)
+      expect(requests[0].url).toBe(scope+'/prepare');expect(requests[1].url).toBe(alias+'/renew');expect(requests[2].url).toContain(alias+'/session')
     }finally{vi.useRealTimers()}
   })
   it('native download rejects an unexpected path and stale owner, then delegates only valid same-origin attachment',async()=>{
     const {downloadPrivate}=await import('./api')
-    const path=`/private-shares/${grantId}/files/13/00000000-0000-4000-8000-000000000001/content`
+    const path=`/uploads/session/hc-private-v1-${grantId}.13.00000000-0000-4000-8000-000000000001/complete`
     const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>undefined)
     let resultPath='/native-downloads/13';let interrupted=false
     apiClient.defaults.adapter=async config=>{if(interrupted)tokenStorage.clear();return reply(config,{sessionId:'00000000-0000-4000-8000-000000000001',contentPath:resultPath})}
     await expect(downloadPrivate(child,new AbortController().signal)).rejects.toThrow('Invalid download path');expect(click).not.toHaveBeenCalled()
+    for(const bad of [path.replace(".13.",".14."),path.replace(grantId,"00000000-0000-4000-8000-000000000002"),path+"/",path+"?x=1",`/private-shares/${grantId}/files/13/00000000-0000-4000-8000-000000000001/content`]){resultPath=bad;await expect(downloadPrivate(child,new AbortController().signal)).rejects.toThrow("Invalid download path");expect(click).not.toHaveBeenCalled()}
     resultPath=path;interrupted=true
     await expect(downloadPrivate(child,new AbortController().signal)).rejects.toMatchObject({name:'AbortError'});expect(click).not.toHaveBeenCalled()
     interrupted=false;await downloadPrivate(child,new AbortController().signal);expect(click).toHaveBeenCalledTimes(1)
@@ -119,14 +121,14 @@ describe('Private literal text viewer',()=>{
     const sid='00000000-0000-4000-8000-000000000001',scope=`/private-shares/${grantId}/files/13`
     const payload='<b>literal private text</b>'
     const requests:string[]=[]
-    apiClient.defaults.adapter=async config=>{requests.push(config.url!);return reply(config,{sessionId:sid,name:'text.txt',size:payload.length,mimeType:'text/plain',contentPath:`${scope}/${sid}/content`,expiresInSeconds:900,previewKind:'text',truncated:false})}
+    apiClient.defaults.adapter=async config=>{requests.push(config.url!);return reply(config,{sessionId:sid,name:'text.txt',size:payload.length,mimeType:'text/plain',contentPath:`/uploads/session/hc-private-v1-${grantId}.13.${sid}/complete`,expiresInSeconds:900,previewKind:'text',truncated:false})}
     vi.stubGlobal('fetch',vi.fn(async()=>new Response(payload,{headers:{'Content-Type':'text/plain; charset=utf-8'}})))
     try{
       render(<PreviewModal file={{id:13,name:'text.txt',size:payload.length,mimeType:'text/plain'}} privateGrantId={grantId} privateDownload={vi.fn()} onClose={vi.fn()}/>)
       await screen.findByText(payload)
       expect(document.querySelector('.preview-text b')).toBeNull()
       expect(requests).toEqual([scope+'/prepare'])
-      expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`${scope}/${sid}/content`),expect.objectContaining({credentials:'same-origin'}))
+      expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`/uploads/session/hc-private-v1-${grantId}.13.${sid}/complete`),expect.objectContaining({credentials:'same-origin'}))
     }finally{vi.unstubAllGlobals()}
   })
 })
@@ -142,9 +144,9 @@ it('matches server preview hint allowlist and rejects active content or oversize
 })
 it('accepts Office derivative PDF session with extended prepare deadline and rejects wrong renderer metadata',async()=>{
   const {openViewerSession}=await import('../files/viewerSession')
-  const sid='00000000-0000-4000-8000-000000000001',scope=`/private-shares/${grantId}/files/13`
+  const sid='00000000-0000-4000-8000-000000000001'
   let mimeType='application/pdf';const calls:InternalAxiosRequestConfig[]=[]
-  apiClient.defaults.adapter=async config=>{calls.push(config);return reply(config,{sessionId:sid,name:'doc.docx',size:1024,mimeType,contentPath:`${scope}/${sid}/content`,expiresInSeconds:900,previewKind:'office',truncated:false})}
+  apiClient.defaults.adapter=async config=>{calls.push(config);return reply(config,{sessionId:sid,name:'doc.docx',size:1024,mimeType,contentPath:`/uploads/session/hc-private-v1-${grantId}.13.${sid}/complete`,expiresInSeconds:900,previewKind:'office',truncated:false})}
   const viewer=await openViewerSession(13,undefined,undefined,grantId)
   expect(viewer.previewKind).toBe('office');expect(viewer.mimeType).toBe('application/pdf');expect(calls[0].timeout).toBe(58_000)
   await viewer.close();mimeType='text/html'

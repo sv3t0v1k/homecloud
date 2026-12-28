@@ -1,3 +1,4 @@
+import { privateReadTransportPath } from "./privateReadTransportPath"
 import { apiClient, apiRequest } from '../api/client'
 import { tokenStorage } from '../auth/tokenStorage'
 import { nativeDownloadUrl } from './download'
@@ -72,7 +73,7 @@ export interface ViewerSession {
 export function isViewerContentPath(path:string,sessionId:string,privateGrantId?:string,privateFileId?:number):boolean {
   if(!SESSION_ID.test(sessionId))return false
   if(privateGrantId!==undefined||privateFileId!==undefined){
-    return typeof privateGrantId==='string'&&SESSION_ID.test(privateGrantId)&&typeof privateFileId==='number'&&Number.isSafeInteger(privateFileId)&&privateFileId>0&&privateFileId<=2147483647&&path===`/api/v1/private-shares/${privateGrantId}/files/${privateFileId}/${sessionId}/content`
+    return typeof privateGrantId==='string'&&SESSION_ID.test(privateGrantId)&&typeof privateFileId==='number'&&Number.isSafeInteger(privateFileId)&&privateFileId>0&&privateFileId<=2147483647&&path===`/api/v1${privateReadTransportPath(privateGrantId,privateFileId,sessionId)}/complete`
   }
   const match=/^\/api\/v1\/viewer\/([1-9][0-9]{0,9})\/([^/]+)\/content$/.exec(path)
   return Boolean(match&&Number(match[1])<=2147483647&&match[2]===sessionId)
@@ -159,8 +160,8 @@ export async function openViewerSession(
     throw new TypeError('Invalid viewer session id')
   }
 
-  const root = `${scope}/${sessionId}`
-  const contentPath = `${root}/content`
+  const root = privateGrantId===undefined ? `${scope}/${sessionId}` : privateReadTransportPath(privateGrantId,fileId,sessionId)
+  const contentPath = `${root}/${privateGrantId===undefined?"content":"complete"}`
   const endPath = `${root}/session`
 
   let releasePromise: Promise<void> | undefined
