@@ -441,6 +441,28 @@ class CaptureActivationStateTests(unittest.TestCase):
             with self.assertRaises(w.Refusal):w.publish_stopped_capture_binding(*args)
             self.assertEqual(self.overlay.read_bytes(),new['payload'])
 
+    def test_cutover_durable_drain_fence_requires_exact_owner_and_replays_link(self):
+        root=self.root/'maintenance';root.mkdir(mode=0o711);root.chmod(0o711)
+        active={**self.proof,'phase':'active'}
+        roles={name:digit*64 for name,digit in (('db','1'),('backend','2'),('frontend','3'),('ingress','4'))}
+        confirm=mock.Mock();marker=root/'maintenance.inhibit';pending=root/'nfs-capture.pending.json'
+        with mock.patch.object(w.os,'link',side_effect=OSError('synthetic crash before marker link')):
+            with self.assertRaises(OSError):
+                w.begin_capture_cutover(root,self.old,self.manifest,self.inventory,'fixture',active,roles,confirm)
+        self.assertTrue(pending.exists());self.assertFalse(marker.exists())
+        state=w.read_capture_cutover(root)
+        self.assertEqual(state['phase'],'drained');self.assertEqual(state['oldGeneration'],active)
+        self.assertEqual(state['oldAuthoritySha256'],self.old['authority_sha256'])
+        w.finish_capture_inhibitor_publication(root,state)
+        self.assertTrue(marker.exists());self.assertEqual(marker.read_bytes(),b'homecloud-maintenance-v1\n')
+        self.assertEqual(w.os.getxattr(marker,'user.homecloud.update-operation'),state['operationId'].encode())
+        w.finish_capture_inhibitor_publication(root,state)
+        with self.assertRaises(w.Refusal):w.begin_capture_cutover(root,self.old,self.manifest,self.inventory,'fixture',active,roles,confirm)
+        marker.unlink();marker.write_bytes(b'foreign');marker.chmod(0o600)
+        with self.assertRaises(w.Refusal):w.finish_capture_inhibitor_publication(root,state)
+        self.assertEqual(marker.read_bytes(),b'foreign');self.assertEqual(w.read_capture_cutover(root),state)
+        self.assertGreaterEqual(confirm.call_count,2)
+
     def test_partial_never_accepts_foreign_receipt_or_unjournaled_overlay(self):
         self.active.write_bytes(self.capability);self.overlay.write_bytes(self.new['payload'])
         with mock.patch.object(w,'write_private_file') as write:

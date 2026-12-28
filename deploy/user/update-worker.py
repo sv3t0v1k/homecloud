@@ -10894,6 +10894,97 @@ def publish_append_activation(root,binding,manifest,inventory,*,old_overlay=_NFS
 
 CAPTURE_ACTIVATION_FORMAT='homecloud-nfs-capture-activation-v1'
 
+CAPTURE_CUTOVER_FORMAT='homecloud-nfs-capture-cutover-v1'
+CAPTURE_CUTOVER_NAME='nfs-capture.pending.json'
+
+def capture_cutover_root(root):
+    root=Path(root);st=root.lstat()
+    require(root.resolve(strict=True)==root and stat.S_ISDIR(st.st_mode)
+            and (st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode))==(ROOT_UID,ROOT_GID,0o711),
+            'invalid NFS capture cutover root')
+    return root
+
+def validate_capture_cutover(value):
+    keys={'format','phase','operationId','manifestSha256','inventorySha256','project','oldOverlaySha256',
+          'oldAuthoritySha256','oldGeneration','roleIds','inhibitorIdentity'}
+    require(type(value) is dict and set(value)==keys and value['format']==CAPTURE_CUTOVER_FORMAT
+            and value['phase']=='drained' and all(type(value[k]) is str and HASH.fullmatch(value[k])
+                for k in ('operationId','manifestSha256','inventorySha256','oldOverlaySha256','oldAuthoritySha256'))
+            and type(value['project']) is str and re.fullmatch(r'[a-z0-9][a-z0-9_-]*',value['project']),
+            'invalid NFS capture drain intent')
+    g=validate_append_generation_receipt(value['oldGeneration'])
+    roles=value['roleIds'];identity=value['inhibitorIdentity']
+    require(g['phase']=='active' and g['authoritySha256']==value['oldAuthoritySha256']
+            and type(roles) is dict and set(roles) in ({'db','backend','frontend','ingress'},{'db','backend','frontend','ingress','preview-worker'})
+            and all(type(cid) is str and HASH.fullmatch(cid) for cid in roles.values())
+            and len(set(roles.values()))==len(roles) and g['containerId'] not in roles.values()
+            and type(identity) is list and len(identity)==2 and all(type(n) is int and n>0 for n in identity),
+            'invalid NFS capture drain identity')
+    return dict(value)
+
+def read_capture_cutover(root):
+    root=capture_cutover_root(root);raw=_nfs_read_optional(root/CAPTURE_CUTOVER_NAME,8192)
+    if raw is None:return None
+    try:state=validate_capture_cutover(json.loads(raw,object_pairs_hook=unique_upload_json))
+    except (ValueError,TypeError,UnicodeError,RecursionError) as error:raise Refusal('invalid NFS capture drain journal') from error
+    require(raw==(canonical(state)+'\n').encode('ascii'),'noncanonical NFS capture drain journal')
+    return state
+
+def capture_inhibitor_stage(root,operation):
+    require(type(operation) is str and HASH.fullmatch(operation),'invalid NFS capture operation')
+    return root/('.nfs-capture-inhibit-'+operation+'.stage')
+
+def finish_capture_inhibitor_publication(root,state):
+    """Replay publication only for the exact root-owned predeclared inode."""
+    root=capture_cutover_root(root);state=validate_capture_cutover(state)
+    require(read_capture_cutover(root)==state,'NFS capture drain intent changed')
+    operation=state['operationId'];identity=state['inhibitorIdentity']
+    stage=capture_inhibitor_stage(root,operation);marker=root/'maintenance.inhibit'
+    body=b'homecloud-maintenance-v1\n'
+    if not _nfs_profile_present(marker):
+        require(nas_stage_file_identity(stage,body,operation=operation)==(identity,1),
+                'NFS capture inhibitor before publication differs')
+        os.link(stage,marker,follow_symlinks=False);fsync_dir(root)
+    observed,links=nas_stage_file_identity(marker,body,operation=operation)
+    require(observed==identity,'NFS capture inhibitor belongs to another operation')
+    if _nfs_profile_present(stage):
+        require(links==2 and nas_stage_file_identity(stage,body,operation=operation)==(identity,2),
+                'NFS capture staged inhibitor differs')
+        stage.unlink();fsync_dir(root)
+    require(nas_stage_file_identity(marker,body,operation=operation)==(identity,1) and read_capture_cutover(root)==state,
+            'NFS capture drain fence not durable')
+    nas_verify_fence_file(marker,body,identity,operation=operation)
+
+def begin_capture_cutover(root,old,manifest,inventory,project,active,role_ids,confirm_handoff):
+    """Publish a durable admission fence only while the caller owns live drain.
+    No project mutation is performed by this function.
+    """
+    import secrets
+    root=capture_cutover_root(root);require(callable(confirm_handoff),'NFS capture drain lease unavailable')
+    require(read_capture_cutover(root) is None and not _nfs_profile_present(root/'maintenance.inhibit'),
+            'NFS capture cutover fence already exists')
+    require(external_binding_has_append(old) and type(old['payload']) is bytes and _nfs_sha(old['payload'])==old['sha256']
+            and type(inventory) is bytes,'NFS capture old overlay missing')
+    active=validate_append_generation_receipt(active);operation=secrets.token_hex(32)
+    state={'format':CAPTURE_CUTOVER_FORMAT,'phase':'drained','operationId':operation,
+           'manifestSha256':manifest,'inventorySha256':_nfs_sha(inventory),'project':project,
+           'oldOverlaySha256':old['sha256'],'oldAuthoritySha256':old['authority_sha256'],
+           'oldGeneration':active,'roleIds':role_ids,'inhibitorIdentity':[1,1]}
+    validate_capture_cutover(state) # validate entire intent before creating anything
+    confirm_handoff();confirm_handoff()
+    stage=capture_inhibitor_stage(root,operation);body=b'homecloud-maintenance-v1\n'
+    identity=nas_exclusive_private_file(stage,body,operation=operation)
+    require(nas_stage_file_identity(stage,body,operation=operation)==(identity,1),'NFS capture staged inhibitor changed')
+    state['inhibitorIdentity']=identity
+    validate_capture_cutover(state)
+    require(read_capture_cutover(root) is None and not _nfs_profile_present(root/'maintenance.inhibit'),
+            'NFS capture cutover fence appeared')
+    # This root-owned file itself inhibits fresh admission once persisted.
+    write_private_file(root/CAPTURE_CUTOVER_NAME,(canonical(state)+'\n').encode('ascii'),gid=ROOT_GID)
+    finish_capture_inhibitor_publication(root,state)
+    return state
+
+
 def capture_activation_snapshot(root):
     return {'local':_nfs_read_optional(root/EXTERNAL_PROFILE_NAME,16384),
             'nfs':_nfs_read_optional(root/EXTERNAL_NFS_PROFILE_NAME,16384),
