@@ -25,6 +25,7 @@ import {
   type AppendOperation,
 } from "./nfs-append-operations";
 import { NfsAppendWriteService } from "./nfs-append-write-service";
+import { NfsAppendCaptureService } from "./nfs-append-capture-service";
 import {
   openWriterChannel,
   isWriterSocketReap,
@@ -162,6 +163,254 @@ integration(
         })(),
       );
     }
+    it("commits actual reaped capture steps and recovers a lost part receipt through the same writer", async () => {
+      const captureRepo = new AppendOperationRepository(
+        db,
+        undefined,
+        async (m) => {
+          expect(m.queryRunner?.isTransactionActive).toBe(true);
+          return stagePermit;
+        },
+        async () => true,
+        "append-resumable-v1",
+      );
+      const enrollment = {
+        protocol: "append-resumable-v1" as const,
+        sourceIdentity: p.identity,
+        rootHandleSha256: p.rootHandleSha256,
+        markerHandleSha256: p.markerHandleSha256,
+        markerSha256: p.markerSha256,
+        stagingHandleSha256: p.stagingHandleSha256,
+        uploadHandleSha256: p.uploadHandleSha256,
+      };
+      const active = jest.fn(async () => {});
+      const captureService = new NfsAppendCaptureService(captureRepo, active);
+      const bytes = Buffer.alloc(8 * 1024 * 1024 + 17, 0x71);
+      let o = await captureRepo.reserve(p, "17", {
+        operationId: randomUUID(),
+        finalName: "capture-" + randomUUID(),
+        size: String(bytes.length),
+        sha256: hash(bytes),
+      });
+      const r = ref(o);
+      const step = (
+        action: Parameters<typeof captureService.step>[4],
+        part?: unknown,
+        data?: Buffer,
+      ) =>
+        captureService.step(
+          p,
+          enrollment,
+          r,
+          o.revision,
+          action,
+          part,
+          data ? body(data) : undefined,
+        );
+      stagePermit = false;
+      await expect(step("capture-create")).rejects.toThrow();
+      expect((await captureRepo.load(p, r))!.revision).toBe(o.revision);
+      stagePermit = true;
+      o = await step("capture-create");
+      expect(o.capture?.stageHandleSha256).toMatch(/^[a-f0-9]{64}$/);
+      o = await step("capture-allocate");
+      expect(o.capture?.allocated).toBe(true);
+      const first = bytes.subarray(0, 8 * 1024 * 1024);
+      const part = { offset: "0", bytes: first.length, sha256: hash(first) };
+      const skip = jest
+        .spyOn(captureRepo, "finish")
+        .mockRejectedValueOnce(Error("lost part ACK"));
+      await expect(step("capture-chunk", part, first)).rejects.toThrow(
+        "lost part ACK",
+      );
+      skip.mockRestore();
+      o = (await captureRepo.load(p, r))!;
+      expect(o.capture?.cursor.offset).toBe("0");
+      expect(o.capture?.pendingPart).toEqual(part);
+      o = await captureService.collectLost(p, r, o.revision);
+      expect(o.holdReason).toBe("uncertain");
+      await expect(
+        step("capture-chunk", { ...part, sha256: "f".repeat(64) }, first),
+      ).rejects.toThrow();
+      o = await step("capture-chunk", part, first);
+      expect(o.capture?.cursor.offset).toBe(String(first.length));
+      o = await step("capture-chunk", part, first);
+      expect(o.capture?.cursor.offset).toBe(String(first.length));
+      const tail = bytes.subarray(first.length);
+      o = await step(
+        "capture-chunk",
+        {
+          offset: String(first.length),
+          bytes: tail.length,
+          sha256: hash(tail),
+        },
+        tail,
+      );
+      o = await step("capture-verify");
+      expect(o.phase).toBe("prepared");
+      const stage = join(
+        dir,
+        p.key,
+        ".homecloud-nfs-staging",
+        o.reservation.stageName,
+      );
+      expect(hash(readFileSync(stage))).toBe(hash(bytes));
+      expect(
+        existsSync(join(dir, p.key, "inbox", o.reservation.finalName)),
+      ).toBe(false);
+      await expect(
+        captureService.step(
+          p,
+          enrollment,
+          r,
+          o.revision,
+          "capture-cancel",
+          undefined,
+          undefined,
+          async () => false,
+        ),
+      ).rejects.toThrow();
+      expect(existsSync(stage)).toBe(true);
+      o = await captureService.step(
+        p,
+        enrollment,
+        r,
+        o.revision,
+        "capture-cancel",
+        undefined,
+        undefined,
+        async () => true,
+      );
+      expect(o.phase).toBe("cancelled");
+      expect(existsSync(stage)).toBe(false);
+      expect(active.mock.calls.length).toBeGreaterThan(7);
+    });
+    it.each([false, true])(
+      "reconciles lost capture LINK (foreign collision: %s)",
+      async (collision) => {
+        const captureRepo = new AppendOperationRepository(
+          db,
+          undefined,
+          async () => true,
+          async () => true,
+          "append-resumable-v1",
+        );
+        const enrollment = {
+          protocol: "append-resumable-v1" as const,
+          sourceIdentity: p.identity,
+          rootHandleSha256: p.rootHandleSha256,
+          markerHandleSha256: p.markerHandleSha256,
+          markerSha256: p.markerSha256,
+          stagingHandleSha256: p.stagingHandleSha256,
+          uploadHandleSha256: p.uploadHandleSha256,
+        };
+        const service = new NfsAppendCaptureService(
+          captureRepo,
+          async () => {},
+        );
+        {
+          const bytes = Buffer.from("actual capture publication" + collision);
+          let o = await captureRepo.reserve(p, "17", {
+            operationId: randomUUID(),
+            finalName: "publish-" + randomUUID(),
+            size: String(bytes.length),
+            sha256: hash(bytes),
+          });
+          const r = ref(o),
+            target = join(dir, p.key, "inbox", o.reservation.finalName);
+          if (collision)
+            writeFileSync(target, "foreign", { flag: "wx", mode: 0o600 });
+          o = await service.step(
+            p,
+            enrollment,
+            r,
+            o.revision,
+            "capture-create",
+          );
+          o = await service.step(
+            p,
+            enrollment,
+            r,
+            o.revision,
+            "capture-allocate",
+          );
+          o = await service.step(
+            p,
+            enrollment,
+            r,
+            o.revision,
+            "capture-chunk",
+            { offset: "0", bytes: bytes.length, sha256: hash(bytes) },
+            body(bytes),
+          );
+          o = await service.step(
+            p,
+            enrollment,
+            r,
+            o.revision,
+            "capture-verify",
+          );
+          await expect(
+            service.publication(
+              p,
+              enrollment,
+              r,
+              o.revision,
+              "link",
+              async () => null,
+            ),
+          ).rejects.toThrow();
+          expect((await captureRepo.load(p, r))!.revision).toBe(o.revision);
+          const skip = jest
+            .spyOn(captureRepo, "finish")
+            .mockRejectedValueOnce(Error("lost LINK"));
+          await expect(
+            service.publication(
+              p,
+              enrollment,
+              r,
+              o.revision,
+              "link",
+              async () => ({
+                authorizationId: randomUUID(),
+                accessRevision: "1",
+              }),
+            ),
+          ).rejects.toThrow("lost LINK");
+          skip.mockRestore();
+          o = (await captureRepo.load(p, r))!;
+          expect(o.claim?.intentDigest).not.toBe(o.intent?.intentDigest);
+          o = await service.collectLost(p, r, o.revision);
+          o = await service.publication(
+            p,
+            enrollment,
+            r,
+            o.revision,
+            "reconcile",
+          );
+          expect(o.holdReason).toBe(collision ? "conflict" : null);
+          expect(hash(readFileSync(target))).toBe(
+            hash(collision ? Buffer.from("foreign") : bytes),
+          );
+          if (collision) {
+            o = await service.publication(
+              p,
+              enrollment,
+              r,
+              o.revision,
+              "discard-conflict",
+              undefined,
+              async () => true,
+            );
+          }
+          expect(o.phase).toBe(collision ? "cancelled" : "done");
+          expect(hash(readFileSync(target))).toBe(
+            hash(collision ? Buffer.from("foreign") : bytes),
+          );
+          expect(statSync(target).nlink).toBe(1);
+        }
+      },
+    );
     it("streams a multi-chunk file, commits fresh publish admission, exposes only after exact reconcile; also empty", async () => {
       for (const bytes of [
         Buffer.alloc(5 * 1024 * 1024 + 27, 0x6a),

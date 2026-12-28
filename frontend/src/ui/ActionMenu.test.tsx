@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -7,6 +7,35 @@ import { ActionMenu } from './ActionMenu'
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe('workspace primary action contract', () => {
+  it('keeps the popover aligned while the shared Add trigger expands', async () => {
+    let update: ResizeObserverCallback | undefined
+    const observe = vi.fn()
+    const disconnect = vi.fn()
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: ResizeObserverCallback) { update = callback }
+      observe = observe
+      disconnect = disconnect
+    })
+    let right = 320
+    vi.stubGlobal('innerWidth', 800)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('role') === 'menu') return { top: 0, left: 0, right: 216, bottom: 60, width: 216, height: 60 } as DOMRect
+      return { top: 40, left: 276, right, bottom: 84, width: right - 276, height: 44 } as DOMRect
+    })
+    render(<ActionMenu label="Добавить" triggerLabel="Добавить" items={[{label:'Загрузить файл',icon:'upload',onSelect:vi.fn()}]} />)
+    const trigger = screen.getByRole('button', {name:'Добавить'})
+    await userEvent.setup().click(trigger)
+    const menu = screen.getByRole('menu')
+    expect(observe).toHaveBeenCalledWith(trigger)
+    expect(menu.style.left).toBe('104px')
+    right = 392
+    await act(async () => { update?.([], {} as ResizeObserver) })
+    expect(menu.style.left).toBe('176px')
+    await userEvent.setup().keyboard('{Escape}')
+    expect(disconnect).toHaveBeenCalledTimes(1)
+    expect(trigger).toHaveFocus()
+  })
+
   it('uses the single shared Add trigger and exposes only supplied actions', async () => {
     const upload = vi.fn()
     render(<ActionMenu label="Добавить" triggerLabel="Добавить" items={[{label:'Загрузить файл',icon:'upload',onSelect:upload}]} />)

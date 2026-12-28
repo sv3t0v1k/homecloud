@@ -35,6 +35,7 @@ import {
   createAppendPublishIntent,
 } from "./nfs-append-intent";
 import { createNfsAppendAdmission } from "./nfs-append-admission";
+import * as writerClient from "./nfs-append-writer-client";
 import * as generationRegistry from "./nfs-append-generation-registry";
 import type { UserInfo } from "../../auth/jwt.strategy";
 const socket = process.env.HOMECLOUD_NFS_APPEND_TEST_PG_SOCKET,
@@ -233,6 +234,99 @@ pg("pinned owner append HTTP transport on isolated PG", () => {
     expect(response.headers["cache-control"]).toContain("no-store");
     return { o, url: route + "/" + o.operationId };
   }
+  it("capture metadata endpoints require exact host enrollment and isolate owner and protocol", async () => {
+    const capRoute = route + "/capture";
+    const o = { ...make(), size: String(12 * 1024 ** 3) };
+    const envName = "HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES";
+    const prior = process.env[envName];
+    const channel = jest
+      .spyOn(writerClient, "openCaptureWriterChannel")
+      .mockResolvedValue({
+        generationId: randomUUID(),
+        close: jest.fn(),
+        dispatch: jest.fn(),
+      });
+    jest
+      .spyOn(generationRegistry, "assertActiveNfsAppendGeneration")
+      .mockResolvedValue(undefined);
+    try {
+      delete process.env[envName];
+      await http()
+        .post(capRoute)
+        .set("Authorization", "Bearer fixture-one")
+        .send(o)
+        .expect(404);
+      expect(channel).not.toHaveBeenCalled();
+      process.env[envName] = JSON.stringify([
+        {
+          protocol: "append-resumable-v1",
+          sourceIdentity: p.identity,
+          rootHandleSha256: p.rootHandleSha256,
+          markerHandleSha256: p.markerHandleSha256,
+          markerSha256: p.markerSha256,
+          stagingHandleSha256: p.stagingHandleSha256,
+          uploadHandleSha256: p.uploadHandleSha256,
+        },
+      ]);
+      const reserved = await http()
+        .post(capRoute)
+        .set("Authorization", "Bearer fixture-one")
+        .send(o)
+        .expect(200);
+      expect(reserved.body).toMatchObject({
+        operationId: o.operationId,
+        confirmedBytes: "0",
+        state: "initializing",
+        active: false,
+      });
+      expect(JSON.stringify(reserved.body)).not.toContain(o.sha256);
+      await http()
+        .get(capRoute + "/" + o.operationId)
+        .set("Authorization", "Bearer fixture-two")
+        .expect(404);
+      await http()
+        .get(route + "/" + o.operationId)
+        .set("Authorization", "Bearer fixture-one")
+        .expect(404);
+      const own = await http()
+        .get(capRoute + "/" + o.operationId)
+        .set("Authorization", "Bearer fixture-one")
+        .expect(200);
+      expect(own.body).toEqual(reserved.body);
+      const list = await http()
+        .get(capRoute)
+        .set("Authorization", "Bearer fixture-one")
+        .expect(200);
+      expect(list.body).toEqual([reserved.body]);
+      const other = await http()
+        .get(capRoute)
+        .set("Authorization", "Bearer fixture-two")
+        .expect(200);
+      expect(other.body).toEqual([]);
+      await mutate(capRoute + "/" + o.operationId, "capture-chunk", "0")
+        .set("Authorization", "Bearer fixture-one")
+        .set("X-HomeCloud-NFS-Append-Protocol", "append-resumable-v1")
+        .set("X-HomeCloud-NFS-Append-Offset", "0")
+        .set("X-HomeCloud-NFS-Append-Part-SHA256", hash("abc"))
+        .set("Content-Type", "application/octet-stream")
+        .send(Buffer.from("abc"))
+        .expect(409);
+      const cancelled = await mutate(
+        capRoute + "/" + o.operationId,
+        "capture-cancel",
+        "0",
+      )
+        .set("Authorization", "Bearer fixture-one")
+        .set("X-HomeCloud-NFS-Append-Protocol", "append-resumable-v1")
+        .send({ revision: "0" })
+        .expect(200);
+      expect(cancelled.body).toMatchObject({ state: "cancelled" });
+      expect(legacyAccount).not.toHaveBeenCalled();
+    } finally {
+      if (prior === undefined) delete process.env[envName];
+      else process.env[envName] = prior;
+    }
+  });
   it("legacy exact owner path is unchanged, partial/mixed v3 never reaches either publisher, old v3 body path is gone", async () => {
     const body = Buffer.from("abc"),
       path = route.replace(/nfs-append$/, "upload");

@@ -21,6 +21,36 @@ type AccountRequest = Request & { user: UserInfo };
 @UseGuards(JwtGuard)
 export class NfsAppendUploadController {
   constructor(private readonly uploads: NfsAppendUploadService) {}
+  @Post("capture")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  captureReserve(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+    @Body() input: unknown,
+  ) {
+    return this.uploads.captureReserve(req.user, id, folder, input);
+  }
+  @Get("capture")
+  @Header("Cache-Control", "private, no-store")
+  captureOutstanding(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+  ) {
+    return this.uploads.captureOutstanding(req.user, id, folder);
+  }
+  @Get("capture/:operation")
+  @Header("Cache-Control", "private, no-store")
+  captureStatus(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+    @Param("operation") operation: string,
+  ) {
+    return this.uploads.captureStatus(req.user, id, folder, operation);
+  }
   @Post()
   @HttpCode(200)
   @Header("Cache-Control", "private, no-store")

@@ -337,7 +337,7 @@ describe('global search in the shared authenticated workspace', () => {
     const center = screen.getByRole('dialog', { name: 'Центр передач' })
     expect(within(center).getByText('paused-upload.bin')).toBeInTheDocument()
     await user.keyboard('{Escape}')
-    expect(center).not.toBeInTheDocument()
+    expect(center).not.toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Поиск во всех файлах' }))
     const input = await screen.findByRole('searchbox', { name: 'Название файла или папки' })
     expect(screen.getByRole('button', { name: 'Передачи' })).toBe(launcher)

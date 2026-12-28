@@ -66,3 +66,16 @@ it("denies new admissions for durable site-edge intent even without the old inhi
     response: { code: "SSD_UPLOAD_ADMISSION_PAUSED" },
   });
 });
+
+it("denies writes while a durable NAS capture activation is pending, including before inhibit publication or during restart", async () => {
+  const query = jest.fn(async (_sql: string) => [{ acquired: true }]);
+  jest.spyOn(fs, "lstat").mockImplementation(async path => {
+    if (path === root) return qualified as never;
+    if (path === marker || path === edge) throw missing;
+    if (path === root + "/nfs-capture.pending.json") return {} as never;
+    throw Error("unexpected path");
+  });
+  await expect(requireSsdUpdateAdmission({ query: query as Parameters<typeof requireSsdUpdateAdmission>[0]["query"] })).rejects.toMatchObject({
+    response: { code: "SSD_UPLOAD_ADMISSION_PAUSED" },
+  });
+});

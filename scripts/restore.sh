@@ -181,6 +181,7 @@ validation_psql() {
 
 validate_restored_database() {
   local HC_PRIVATE_GRANTS=false EXPECTED_PRIVATE_GRANT_MIGRATIONS PRIVATE_GRANT_CATALOG
+  local HC_NFS_CAPTURE=false EXPECTED_NFS_CAPTURE_MIGRATIONS
   local HC113=false EXPECTED_HISTORY_MIGRATIONS HISTORY_CATALOG HC112=false HC112_LIBRARY_ENABLED=false HC112_MANAGEMENT=false HC112_REPLACEMENT=false HC112_CAPTURE=false EXPECTED_REPLACEMENT_MIGRATIONS EXPECTED_MANAGEMENT_MIGRATIONS EXPECTED_ENABLED_MIGRATIONS EXPECTED_RELEASE_BASE_MIGRATIONS EXPECTED_RELEASE_MIGRATIONS RELEASE_CATALOG
   local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS MIGRATION_JSON EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_PREVIEW_MIGRATIONS EXPECTED_VIEWER_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
   TABLE_COUNT=$(validation_psql -tAc \
@@ -410,8 +411,11 @@ except (ValueError, TypeError):
 1792834300000:CreateStorageHistorySamples1792834300000"
         EXPECTED_PRIVATE_GRANT_MIGRATIONS="$EXPECTED_HISTORY_MIGRATIONS
 1792834400000:CreatePrivateShareGrants1792834400000"
+        EXPECTED_NFS_CAPTURE_MIGRATIONS="$EXPECTED_PRIVATE_GRANT_MIGRATIONS
+1792834500000:AddNfsResumableCapture1792834500000"
         if [ "$TABLE_COUNT" -ge 35 ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ENABLED_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_BASE_MIGRATIONS" ]; then
           case "$MIGRATIONS" in
+            "$EXPECTED_NFS_CAPTURE_MIGRATIONS") [ "$TABLE_COUNT" = 40 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true; HC_PRIVATE_GRANTS=true; HC_NFS_CAPTURE=true ;;
             "$EXPECTED_PRIVATE_GRANT_MIGRATIONS") [ "$TABLE_COUNT" = 40 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true; HC_PRIVATE_GRANTS=true ;;
             "$EXPECTED_HISTORY_MIGRATIONS") [ "$TABLE_COUNT" = 39 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true ;;
             "$EXPECTED_RELEASE_MIGRATIONS") [ "$TABLE_COUNT" = 38 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true ;;
@@ -511,6 +515,7 @@ WITH t AS (
  UNION ALL SELECT jsonb_build_array('constraint',conname,pg_get_constraintdef(k.oid,false),convalidated,condeferrable,condeferred,connoinherit)::text FROM t JOIN pg_constraint k ON k.conrelid=t.oid
  UNION ALL SELECT jsonb_build_array('index',pg_get_indexdef(i.indexrelid,0,false),i.indisvalid,i.indisready,i.indislive)::text FROM t JOIN pg_index i ON i.indrelid=t.oid
  UNION ALL SELECT jsonb_build_array('trigger',g.tgname,pg_get_triggerdef(g.oid,false),g.tgenabled)::text FROM t JOIN pg_trigger g ON g.tgrelid=t.oid WHERE NOT g.tgisinternal
+ UNION ALL SELECT jsonb_build_array('trigger-function',pg_get_functiondef(g.tgfoid))::text FROM t JOIN pg_trigger g ON g.tgrelid=t.oid WHERE NOT g.tgisinternal
  UNION ALL SELECT jsonb_build_array('policy',p.polname,p.polcmd,p.polpermissive,p.polroles,pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))::text FROM t JOIN pg_policy p ON p.polrelid=t.oid
  UNION ALL SELECT jsonb_build_array('rule',r.rulename,r.ev_enabled,pg_get_ruledef(r.oid,false))::text FROM t JOIN pg_rewrite r ON r.ev_class=t.oid
  UNION ALL SELECT jsonb_build_array('inheritance',i.inhseqno)::text FROM t JOIN pg_inherits i ON i.inhrelid=t.oid OR i.inhparent=t.oid
@@ -518,7 +523,11 @@ WITH t AS (
 SELECT CASE WHEN (SELECT count(*) FROM t)=1 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM inventory;
 NFS_APPEND_SQL
           )") || die "NFS append catalog check failed"
-          [ "$NFS_APPEND_CATALOG" = "06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514" ] || die "NFS append catalog differs from confirmed schema"
+          if [ "$HC_NFS_CAPTURE" = true ]; then
+            [ "$NFS_APPEND_CATALOG" = "54961118c1428da9a1c79dab6f5a9ef1735893028391aa7e499294c5a0c51574" ] || die "NFS capture catalog differs from confirmed schema"
+          else
+            [ "$NFS_APPEND_CATALOG" = "06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514" ] || die "NFS append catalog differs from confirmed schema"
+          fi
         fi
         if { [ "$TABLE_COUNT" -ge 30 ] && [ "$MIGRATIONS" = "$EXPECTED_NFS_APPEND_MIGRATIONS" ]; } || {
           [ "$TABLE_COUNT" = 29 ] && [ "${1:-historical}" != current ] &&
@@ -1280,7 +1289,7 @@ PRIVATE_GRANT_SCHEMA_SQL
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
   { printf "SET homecloud.management_restore = 'on';\n"; cat "$SCRIPT_DIR/recovery-pending.sql"; } | validation_psql >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$HC_PRIVATE_GRANTS" = true ] && [ "$TABLE_COUNT" = 40 ] || die "Migration compatibility failed: expected current 40-table schema"
+    [ "$HC_NFS_CAPTURE" = true ] && [ "$TABLE_COUNT" = 40 ] || die "Migration compatibility failed: expected current 40-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \

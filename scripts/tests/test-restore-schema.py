@@ -39,10 +39,11 @@ def source_migrations():
         "1792834200000:ExternalLibraryReplacementCapture1792834200000",
         "1792834300000:CreateStorageHistorySamples1792834300000",
         "1792834400000:CreatePrivateShareGrants1792834400000",
+        "1792834500000:AddNfsResumableCapture1792834500000",
     ]
-    if len(rows) != 63 or rows[-11:] != expected_release:
+    if len(rows) != 64 or rows[-12:] != expected_release:
         raise AssertionError('Unexpected 1.1.3 migration suffix')
-    rows = rows[:-11]
+    rows = rows[:-12]
     if len(rows) != 52 or rows.pop() != "1792833400000:CreateNfsAppendOperations1792833400000" or rows.pop() != "1792833300000:CreateUserFavorites1792833300000" or rows.pop() != "1792833200000:ActiveSessionManagement1792833200000" or rows.pop() != "1792833100000:NativeDownloadContinuation1792833100000" or rows.pop() != "1792833000000:UploadAdmissionSettings1792833000000" or rows.pop() != "1792832900000:OwnerAdmissionReceipts1792832900000" or rows.pop() != "1792832800000:ExternalLibraryDeliveries1792832800000" or rows.pop() != "1792832700000:CreateExternalLibraries1792832700000" or rows.pop() != "1792832600000:PublicFolderShowcase1792832600000" or rows.pop() != "1792832500000:FinalizeOwnerSsdFilename1792832500000" or rows.pop() != "1792832400000:PublicShareAppearance1792832400000":
         raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
     if rows[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -121,7 +122,9 @@ MANAGEMENT_MIGRATIONS = ENABLED_MIGRATIONS + ["1792834000000:ExternalLibraryMana
 REPLACEMENT_MIGRATIONS = MANAGEMENT_MIGRATIONS + ["1792834100000:ExternalLibraryReplacement1792834100000"]
 CAPTURE_MIGRATIONS = REPLACEMENT_MIGRATIONS + ["1792834200000:ExternalLibraryReplacementCapture1792834200000"]
 HISTORY_MIGRATIONS = CAPTURE_MIGRATIONS + ["1792834300000:CreateStorageHistorySamples1792834300000"]
-RELEASE_MIGRATIONS = HISTORY_MIGRATIONS + ["1792834400000:CreatePrivateShareGrants1792834400000"]
+PRIVATE_GRANT_MIGRATIONS = HISTORY_MIGRATIONS + ["1792834400000:CreatePrivateShareGrants1792834400000"]
+RELEASE_MIGRATIONS = PRIVATE_GRANT_MIGRATIONS + ["1792834500000:AddNfsResumableCapture1792834500000"]
+NFS_RESUME_CATALOG = "54961118c1428da9a1c79dab6f5a9ef1735893028391aa7e499294c5a0c51574"
 PRIVATE_GRANT_CATALOG = "c038c45c9e5380b228c2835ab81ff219fe9fab10fdc60116bb10ddc5e117c151"
 HISTORY_CATALOG = "6ee13eb7661ff314facca604102a8599d9ddc2eceec99d87cc830ac19528b560"
 EXTERNAL_MANAGEMENT_CATALOG = "f80f6e717d52f97d541bff8fd892357db430b478c3519da649cb30ce08ffe951"
@@ -132,6 +135,12 @@ EXTERNAL_DELIVERY_CATALOG = 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae1
 EXTERNAL_CATALOG = '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895'
 
 class RestoreSchema(unittest.TestCase):
+    def test_resumable_capture_requires_exact_catalog_and_accepts_prior_as_history(self):
+        self.assertEqual(self.gate(CURRENT_TABLES,migrations=PRIVATE_GRANT_MIGRATIONS).returncode,0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES,current=True,migrations=PRIVATE_GRANT_MIGRATIONS).returncode,0)
+        self.assertEqual(self.gate(CURRENT_TABLES,current=True,migrations=RELEASE_MIGRATIONS).returncode,0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES,current=True,migrations=RELEASE_MIGRATIONS,append_catalog=False).returncode,0)
+
     def test_private_grants_requires_current_schema_and_exact_catalog(self):
         previous = HISTORY_TABLES
         current = CURRENT_TABLES
@@ -283,7 +292,7 @@ class RestoreSchema(unittest.TestCase):
                    TEST_COVER_CATALOG='t' if cover_catalog else 'f',
                    TEST_SSD_FILENAME_CATALOG='t' if ssd_filename_catalog else 'f',
                    TEST_SHOWCASE_CATALOG='t' if showcase_catalog else 'f',
-                   TEST_EXTERNAL_CATALOG=external_catalog_override or ((EXTERNAL_CAPTURE_CATALOG if migrations in (RELEASE_MIGRATIONS,HISTORY_MIGRATIONS,CAPTURE_MIGRATIONS) else EXTERNAL_REPLACEMENT_CATALOG if migrations==REPLACEMENT_MIGRATIONS else EXTERNAL_MANAGEMENT_CATALOG if migrations==MANAGEMENT_MIGRATIONS else EXTERNAL_ENABLED_CATALOG if migrations==ENABLED_MIGRATIONS else EXTERNAL_CATALOG) if external_catalog else 'wrong'),
+                   TEST_EXTERNAL_CATALOG=external_catalog_override or ((EXTERNAL_CAPTURE_CATALOG if migrations in (RELEASE_MIGRATIONS,PRIVATE_GRANT_MIGRATIONS,HISTORY_MIGRATIONS,CAPTURE_MIGRATIONS) else EXTERNAL_REPLACEMENT_CATALOG if migrations==REPLACEMENT_MIGRATIONS else EXTERNAL_MANAGEMENT_CATALOG if migrations==MANAGEMENT_MIGRATIONS else EXTERNAL_ENABLED_CATALOG if migrations==ENABLED_MIGRATIONS else EXTERNAL_CATALOG) if external_catalog else 'wrong'),
                    TEST_OWNER_ADMISSION_CATALOG=(
                        '87d4a1982a6ff3a63bdc28191a5b385f8d72b960381dbb4df77cde8f80495f31' if restored_owner_catalog
                        else '1bdfd91f551015019257a4e953cbeb8fca8f7327107d3862661ccb7908c5fc78' if owner_catalog else 'wrong'
@@ -294,7 +303,7 @@ class RestoreSchema(unittest.TestCase):
                    TEST_RELEASE_CATALOG=RELEASE_CATALOG if release_catalog else "invalid",
                    TEST_HISTORY_CATALOG=HISTORY_CATALOG if history_catalog else "invalid",
                    TEST_PRIVATE_GRANT_CATALOG=PRIVATE_GRANT_CATALOG if private_grant_catalog else "invalid",
-                   TEST_NFS_APPEND_CATALOG='06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514' if append_catalog else 'invalid',
+                   TEST_NFS_APPEND_CATALOG=(NFS_RESUME_CATALOG if migrations==RELEASE_MIGRATIONS else '06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514') if append_catalog else 'invalid',
                    TEST_FAVORITES_CATALOG='758e7c3f76c05f5de3a1c8756e6696e7360950ee8ee88d46210167228ba0f590' if favorites_catalog else 'invalid',
                    TEST_MAINTENANCE_CATALOG='eb8c4d756d1f2584b8e76937409b7679833d252074de0a5ca652f86b9d4896c2' if maintenance_catalog else 'wrong',
                    TEST_MAINTENANCE_ROW='t' if maintenance_row else 'f',
@@ -302,11 +311,11 @@ class RestoreSchema(unittest.TestCase):
                    TEST_VIEWER_BOUND='true' if len(migrations) >= 38 else 'false',
                    TEST_VIEWER_CATALOG='t' if viewer_catalog else 'f',
                    TEST_MISSING_COLUMNS=missing_columns, TEST_PENDING='1' if pending else '0',
-                    TEST_PREVIEW_CATALOG=(RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, ENABLED_MIGRATIONS, MANAGEMENT_MIGRATIONS, REPLACEMENT_MIGRATIONS, CAPTURE_MIGRATIONS, HISTORY_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
+                    TEST_PREVIEW_CATALOG=(RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, ENABLED_MIGRATIONS, MANAGEMENT_MIGRATIONS, REPLACEMENT_MIGRATIONS, CAPTURE_MIGRATIONS, HISTORY_MIGRATIONS, PRIVATE_GRANT_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
                         'triggers:6:', f'triggers:{trigger_count}:'
                     ).replace(
                         catalog_failure + ':', catalog_failure + ':invalid:'
-                    ) if catalog_failure else (RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, ENABLED_MIGRATIONS, MANAGEMENT_MIGRATIONS, REPLACEMENT_MIGRATIONS, CAPTURE_MIGRATIONS, HISTORY_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
+                    ) if catalog_failure else (RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, ENABLED_MIGRATIONS, MANAGEMENT_MIGRATIONS, REPLACEMENT_MIGRATIONS, CAPTURE_MIGRATIONS, HISTORY_MIGRATIONS, PRIVATE_GRANT_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
                         'triggers:6:', f'triggers:{trigger_count}:'
                     ))
         script = '''set -euo pipefail

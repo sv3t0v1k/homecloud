@@ -30,7 +30,7 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 63 or MIGRATIONS[-22:] != [
+if len(MIGRATIONS) != 64 or MIGRATIONS[-23:] != [
     "1792832400000:PublicShareAppearance1792832400000",
     "1792832500000:FinalizeOwnerSsdFilename1792832500000",
     "1792832600000:PublicFolderShowcase1792832600000",
@@ -53,6 +53,7 @@ if len(MIGRATIONS) != 63 or MIGRATIONS[-22:] != [
     "1792834200000:ExternalLibraryReplacementCapture1792834200000",
     "1792834300000:CreateStorageHistorySamples1792834300000",
     "1792834400000:CreatePrivateShareGrants1792834400000",
+    "1792834500000:AddNfsResumableCapture1792834500000",
 ]:
     raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -123,11 +124,11 @@ class RestorePreflight(unittest.TestCase):
                                     legacy_session else tables),
                        TEST_MIGRATIONS=inventory((MIGRATIONS[:40] + MIGRATIONS[-1:]) if missing_ssd_migration else MIGRATIONS),
                        TEST_CURRENT=CURRENT,
-                       TEST_HISTORY_MIGRATIONS=inventory(MIGRATIONS[:-1]),
+                       TEST_HISTORY_MIGRATIONS=inventory(MIGRATIONS[:-2]),
                        TEST_PRIVATE_GRANT_CATALOG_FAIL=str(int(private_grant_catalog_fail)),
-                       TEST_PRIOR_RELEASE_MIGRATIONS=inventory(MIGRATIONS[:-5]),
-                       TEST_MANAGEMENT_MIGRATIONS=inventory(MIGRATIONS[:-4]),
-                       TEST_REPLACEMENT_MIGRATIONS=inventory(MIGRATIONS[:-3]),
+                       TEST_PRIOR_RELEASE_MIGRATIONS=inventory(MIGRATIONS[:-6]),
+                       TEST_MANAGEMENT_MIGRATIONS=inventory(MIGRATIONS[:-5]),
+                       TEST_REPLACEMENT_MIGRATIONS=inventory(MIGRATIONS[:-4]),
                        TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
                        TEST_RELEASE_PREVIEW_CATALOG=RELEASE_PREVIEW_CATALOG, TEST_RELEASE_CATALOG=RELEASE_CATALOG,
                        TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
@@ -140,7 +141,7 @@ class RestorePreflight(unittest.TestCase):
                            MIGRATIONS[:35] if legacy_preview else
                            MIGRATIONS[:37] if legacy_viewer else
                            MIGRATIONS[:38] if legacy_bound_viewer else
-                           MIGRATIONS[:-5] if legacy_112 else MIGRATIONS[:-1] if legacy_history else MIGRATIONS
+                           MIGRATIONS[:-6] if legacy_112 else MIGRATIONS[:-2] if legacy_history else MIGRATIONS
                        ),
                        TEST_REPLAY_FAIL=str(int(replay_fail)), TEST_PENDING_FAIL=str(int(pending_fail)),
                        TEST_OWNERSHIP_FAIL=str(int(ownership_fail)), TEST_MIGRATION_FAIL=str(int(migration_fail)),
@@ -207,7 +208,7 @@ docker() {
         *"Exact HomeCloud 1.1.3 storage history catalog"*) printf '6ee13eb7661ff314facca604102a8599d9ddc2eceec99d87cc830ac19528b560\n' ;;
         *"Exact HomeCloud 1.1.2 activity and version catalog"*) printf '%s\n' "$TEST_RELEASE_CATALOG" ;;
         *"Exact active session management catalog"*) printf 't\n' ;;
-        *"Exact NFS append operation catalog"*) printf '06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514\n' ;;
+        *"Exact NFS append operation catalog"*) if [ -f "$TEST_TMP/migrated" ] || [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MIGRATIONS" ]; then printf '54961118c1428da9a1c79dab6f5a9ef1735893028391aa7e499294c5a0c51574\n'; else printf '06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514\n'; fi ;;
         *"Exact user favorites catalog"*) printf '758e7c3f76c05f5de3a1c8756e6696e7360950ee8ee88d46210167228ba0f590\n' ;;
         *"Exact native download continuation catalog"*) printf 't\n' ;;
         *"Exact upload admission settings catalog"*) printf 'eb8c4d756d1f2584b8e76937409b7679833d252074de0a5ca652f86b9d4896c2\n' ;;

@@ -396,8 +396,35 @@ export class ExternalLibrariesController {
     // exact v3 discriminator never falls through to a local/guest publisher.
     response.status(200);
     response.setHeader("Cache-Control", "private, no-store");
-    return runAppendHttp(() => {
+    return runAppendHttp(async () => {
       const { action, operation, revision } = selected;
+      if (action === "capture-chunk")
+        return nfsAppend.captureChunk(
+          req.user,
+          id,
+          folder,
+          operation,
+          revision,
+          selected.part,
+          req,
+        );
+      if (action === "capture-advance")
+        return nfsAppend.captureAdvance(
+          req.user,
+          id,
+          folder,
+          operation,
+          revision,
+        );
+      if (action === "capture-cancel")
+        return nfsAppend.captureCancel(
+          req.user,
+          id,
+          folder,
+          operation,
+          revision,
+          selected.kind,
+        );
       if (action === "stage")
         return nfsAppend.stage(req.user, id, folder, operation, revision, req);
       if (action === "cancel")

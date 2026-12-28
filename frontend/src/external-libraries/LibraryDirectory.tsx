@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
-import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useOutletContext } from 'react-router-dom'
+import { WorkspaceDirectoryToolbar, WorkspaceEmptyState, WorkspacePageHeader, WorkspaceRefreshButton } from '../workspace/WorkspaceSectionChrome'
 import { apiRequest } from '../api/client'
 import { ObjectName, OpenObjectButton } from '../files/FileOpenControls'
 import { useFavorites } from '../favorites/FavoritesContext'
@@ -127,6 +128,7 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
   saveTrail(id: string, trail: Crumb[]): void
 }) {
   const navigate = useNavigate()
+  const workspaceMode=Boolean(useOutletContext<{hubMode?:boolean}|null>()?.hubMode)
   const { context, closeContext, openContext, keyboardContext } = useLibraryContext()
   const [page, setPage] = useState<{ directory: Directory; resolvedParent?: string } | null>(null)
   const [offset, setOffset] = useState(0)
@@ -313,27 +315,27 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
   const previous = offset > 0 ? Math.max(0, offset - pageSize) : null
   const next = page?.directory.nextOffset
 
-  return <section className="files-page library-directory" aria-labelledby="library-directory-heading">
+  const count=page?(offset>0||next!=null?`Показано: ${page.directory.entries.length}`:`Папок: ${page.directory.entries.filter(entry=>entry.kind==='folder').length} · Файлов: ${page.directory.entries.filter(entry=>entry.kind==='file').length}`):error?'Список недоступен':'Загружаем папку…'
+  return <section className="files-page library-directory workspace-section-page" aria-labelledby="library-directory-heading">
     <nav className="breadcrumbs" aria-label="Путь библиотеки">
       <ol>
-        <li><Link className="text-link" to="/files">Мои файлы</Link></li>
-        <li><span aria-hidden="true">/</span>{parent
+        <li><Link className="text-link" to={workspaceMode?'/files/libraries':'/files'}>{workspaceMode?'Библиотеки':'Мои файлы'}</Link></li>
+        {parent||!workspaceMode?<li><span aria-hidden="true">/</span>{parent
           ? <button className="text-link library-crumb" type="button" onClick={() => navigate(path)}>{library.name}</button>
-          : <span aria-current="page">{library.name}</span>}</li>
+          : <span aria-current="page">{library.name}</span>}</li>:null}
         {trail.slice(0, -1).map(crumb => <li key={crumb.id}><span aria-hidden="true">/</span>
           <button type="button" className="text-link library-crumb" onClick={() => navigate(folderPath(crumb.id))}>{crumb.name}</button>
         </li>)}
         {parent ? <li><span aria-hidden="true">/</span><span aria-current="page">{name}</span></li> : null}
       </ol>
     </nav>
-    <header className="files-page-header">
-      <div className="page-heading"><h2 id="library-directory-heading" ref={heading} tabIndex={-1}>{name}</h2><p className="library-directory__hint">{capability ? (readOnly?'NFS · Управление по правам':'Управление по правам') : readOnly ? (page?.directory.canAppend===true ? 'NFS · Добавление новых файлов' : 'NFS · Только чтение') : 'Внешняя библиотека'}</p></div>
-      {addItems.length || toolbar.length || canOpenTrash ? <div className="files-toolbar library-directory__toolbar">
+    <WorkspacePageHeader id="library-directory-heading" title={name} headingRef={heading} description={capability ? (readOnly?'NFS · Управление по правам':'Управление по правам') : readOnly ? (page?.directory.canAppend===true ? 'NFS · Добавление новых файлов' : 'NFS · Только чтение') : 'Внешняя библиотека'} actionsClassName="library-directory__toolbar" actions={addItems.length || toolbar.length || canOpenTrash ? <>
         {addItems.length ? <ActionMenu label="Добавить" triggerLabel="Добавить" items={addItems} /> : null}
         {canOpenTrash?<button className="icon-button" aria-label="Корзина библиотеки" title="Корзина библиотеки" type="button" onClick={event=>{event.currentTarget.focus({preventScroll:true});setTrashOpen(true)}}><Icon name="trash"/></button>:null}
         {toolbar.length ? <ActionMenu objectName={name} label={`Действия папки: ${name}`} items={toolbar} /> : null}
-      </div> : null}
-    </header>
+      </> : null}/>
+    <WorkspaceDirectoryToolbar secondary summary={count}><WorkspaceRefreshButton busy={!page&&!error} onRefresh={retry}/></WorkspaceDirectoryToolbar>
+    <div className="workspace-section-body">
     <LibraryManagementRecovery ownerId={ownerId} libraryId={library.id} onSettled={refreshManagement} blocked={managementBusy}/>
     {managementNotice&&<p role="status">{managementNotice}</p>}
     {downloadMessage === 'success' ? <p role="status">Скачивание передано браузеру.</p> : null}
@@ -342,7 +344,7 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
       <p>Папка недоступна. Проверьте подключение диска и права.</p><button className="text-link" type="button" onClick={retry}>Повторить</button>
     </div> : null}
     {!page && !error ? <p role="status">Загружаем папку…</p> : null}
-    {page?.directory.entries.length === 0 ? <div className="empty-state"><Icon name="folder" /><p>В этой папке пока нет файлов.</p></div> : null}
+    {page?.directory.entries.length === 0 ? <WorkspaceEmptyState icon="folder" title="В этой папке пока нет файлов." description={addItems.length>0?'Воспользуйтесь доступными действиями в меню «Добавить».':'Доступные файлы этой папки появятся здесь.'}/> : null}
     {page?.directory.entries.length ? <table className="directory-list library-directory__list" aria-label="Содержимое папки">
       <thead><tr className="directory-header"><th scope="col">Имя</th><th scope="col">Размер</th><th scope="col">Действия</th></tr></thead>
       <tbody>{page.directory.entries.map(entry => {
@@ -367,6 +369,7 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
       {previous !== null ? <button className="button button--ghost" type="button" onClick={() => switchPage(previous)}>Назад</button> : null}
       {next != null ? <button className="button button--ghost" type="button" onClick={() => switchPage(next)}>Дальше</button> : null}
     </nav> : null}
+    </div>
     {context && contextEntry ? <ContextMenu x={context.x} y={context.y} objectName={contextEntry.name} label={`Действия: ${contextEntry.name}`} items={actionsFor(contextEntry)} onClose={closeContext} /> : null}
     {trashOpen&&capability&&!managementDialog?<LibraryTrashDialog key={library.id+':'+capability.generation+':'+capability.revision} libraryId={library.id} generation={capability.generation} revision={capability.revision} busy={managementBusy} close={()=>setTrashOpen(false)} restore={entry=>{setTrashOpen(false);showManagement({kind:'restore',trash:entry})}}/>:null}
     {managementDialog?<LibraryManagementDialog key={managementDialog.kind} libraryId={library.id} target={managementDialog} generation={managementGeneration} revision={managementRevision} busy={managementBusy} current={Boolean(capability&&capability.generation===managementGeneration&&capability.revision===managementRevision&&(!managementPending||managementBusy)&&(managementDialog.kind==='restore'?canOpenTrash||managementBusy:canManageHere||managementBusy)&&(managementDialog.kind!=='replace'||capability.replacementAvailable===true))} rejected={managementRejected} replacementProgress={replacementProgress} resumable={managementDialog.kind==='replace'&&Boolean(readReplacementCapture(ownerId,library.id,managementDialog.entry.id))} cancelReplacement={()=>void cancelReplacement()} close={()=>setManagementDialog(null)} submit={command=>void submitManagement(command)}/>:null}

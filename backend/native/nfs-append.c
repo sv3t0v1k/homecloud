@@ -213,6 +213,112 @@ static napi_value unlink_conflict_stage(napi_env env,napi_callback_info info){
   if(rc<0||napi_get_undefined(env,&result)!=napi_ok)return reject(env);
   return result;
 }
+/* Resumable capture primitives. Only an exact private-stage name and open
+ * descriptor may be mutated. The caller must enforce the durable capture
+ * protocol, one exclusive worker, qualified mount/profile and journal claim;
+ * these functions never authorize a public/legacy upload or publish by name. */
+#define CAPTURE_PART (8ULL * 1024 * 1024)
+#define CAPTURE_FREE_FLOOR (64ULL * 1024 * 1024)
+#define CAPTURE_SAFE_INT 9007199254740991ULL
+static int capture_number(napi_env env,napi_value value,uint64_t *out){
+  double n;
+  if(napi_get_value_double(env,value,&n)!=napi_ok||!isfinite(n)||n<0||n>CAPTURE_SAFE_INT||(double)(uint64_t)n!=n)return -1;
+  *out=(uint64_t)n;return 0;
+}
+static int capture_bound(int parent,const char *name,int source,struct snapshot *s){
+  struct snapshot p,a;
+  if(!stage_name(name)||inspect(parent,&p)<0||!stage_dir(&p)||inspect(source,s)<0||
+     !service_file(s,1)||!same_mount(&p,s))return -1;
+  int flags=fcntl(source,F_GETFL);
+  if(flags<0||(flags&O_ACCMODE)!=O_RDWR||(flags&O_APPEND))return -1;
+  int anchor=anchored_at(parent,name,O_PATH|O_CLOEXEC,0);
+  if(anchor<0)return -1;
+  int valid=inspect(anchor,&a)==0&&same_snapshot(&a,s);
+  close(anchor);return valid?0:-1;
+}
+static int capture_blocks(int fd,uint64_t size){
+  struct statx st;
+  unsigned mask=STATX_BLOCKS|STATX_SIZE;
+  return statx(fd,"",AT_EMPTY_PATH|AT_STATX_FORCE_SYNC,mask,&st)==0&&
+    (st.stx_mask&mask)==mask&&st.stx_size==size&&st.stx_blocks>=(size+511)/512;
+}
+static int capture_free(int fd,uint64_t size){
+  struct statvfs vfs;
+  if(fstatvfs(fd,&vfs)<0||!vfs.f_frsize||(vfs.f_flag&ST_RDONLY))return 0;
+  /* Division avoids multiplication overflow from hostile/malformed statvfs.
+   * size is bounded by the JS safe integer range; reserve is additional. */
+  uint64_t need=size+CAPTURE_FREE_FLOOR, block=vfs.f_frsize;
+  return vfs.f_bavail>=need/block+(need%block!=0);
+}
+static napi_value open_capture_stage(napi_env env,napi_callback_info info){
+  napi_value args[4];size_t argc=4;int parent,anchor=-1,proc=-1,fd=-1;
+  char name[256],fd_name[32];struct snapshot p,a,s;double handle_type;bool is_buffer;
+  void *expected;size_t expected_len;
+  if(napi_get_cb_info(env,info,&argc,args,NULL,NULL)!=napi_ok||argc!=4||
+     (parent=fd_arg(env,args[0]))<0||key_arg(env,args[1],name)<0||!stage_name(name)||
+     napi_get_value_double(env,args[2],&handle_type)!=napi_ok||!isfinite(handle_type)||
+     handle_type<INT32_MIN||handle_type>INT32_MAX||(double)(int32_t)handle_type!=handle_type||
+     napi_is_buffer(env,args[3],&is_buffer)!=napi_ok||!is_buffer||
+     napi_get_buffer_info(env,args[3],&expected,&expected_len)!=napi_ok||!expected_len||expected_len>HANDLE_LIMIT||
+     inspect(parent,&p)<0||!stage_dir(&p))return reject(env);
+  anchor=anchored_at(parent,name,O_PATH|O_CLOEXEC,0);
+  if(anchor<0)return reject(env);
+  if(inspect(anchor,&a)<0||!service_file(&a,1)||!same_mount(&p,&a)||
+     a.h.handle_type!=(int32_t)handle_type||a.h.handle_bytes!=expected_len||memcmp(a.h.bytes,expected,expected_len))goto fail;
+  proc=proc_dir();if(proc<0)goto fail;
+  snprintf(fd_name,sizeof(fd_name),"%d",anchor);
+  fd=openat(proc,fd_name,O_RDWR|O_CLOEXEC|O_NONBLOCK);
+  if(fd<0||capture_bound(parent,name,fd,&s)<0||!same_snapshot(&a,&s))goto fail;
+  close(proc);close(anchor);return transfer(env,fd);
+fail:
+  if(fd>=0)close(fd);
+  if(proc>=0)close(proc);
+  close(anchor);return reject(env);
+}
+static napi_value allocate_capture(napi_env env,napi_callback_info info){
+  napi_value args[4],result;size_t argc=4;int parent,source;char name[256];uint64_t size;struct snapshot before,after;
+  if(napi_get_cb_info(env,info,&argc,args,NULL,NULL)!=napi_ok||argc!=4||
+     (parent=fd_arg(env,args[0]))<0||key_arg(env,args[1],name)<0||(source=fd_arg(env,args[2]))<0||
+     capture_number(env,args[3],&size)<0||!size||capture_bound(parent,name,source,&before)<0)return reject(env);
+  if(before.st.stx_size==0){
+    if(!capture_free(source,size)||fallocate(source,0,0,(off_t)size)<0)return reject(env);
+  }else if(before.st.stx_size!=size||!capture_blocks(source,size))return reject(env);
+  /* No posix_fallocate emulation, sparse truncate, resize or uncertain ACK.
+   * Repeated exact fully allocated stage is allowed after lost allocation ACK. */
+  if(fsync(source)<0||capture_bound(parent,name,source,&after)<0||!same_object(&before,&after)||
+     after.st.stx_size!=size||!capture_blocks(source,size)||napi_get_undefined(env,&result)!=napi_ok)return reject(env);
+  return result;
+}
+static napi_value write_capture_part(napi_env env,napi_callback_info info){
+  napi_value args[6],result;size_t argc=6;int parent,source;char name[256];uint64_t size,offset;struct snapshot before,after;
+  bool is_buffer;void *bytes;size_t length;
+  if(napi_get_cb_info(env,info,&argc,args,NULL,NULL)!=napi_ok||argc!=6||
+     (parent=fd_arg(env,args[0]))<0||key_arg(env,args[1],name)<0||(source=fd_arg(env,args[2]))<0||
+     capture_number(env,args[3],&size)<0||capture_number(env,args[4],&offset)<0||
+     !size||offset>=size||offset%CAPTURE_PART||napi_is_buffer(env,args[5],&is_buffer)!=napi_ok||!is_buffer||
+     napi_get_buffer_info(env,args[5],&bytes,&length)!=napi_ok||length!=(size-offset<CAPTURE_PART?size-offset:CAPTURE_PART)||
+     capture_bound(parent,name,source,&before)<0||before.st.stx_size!=size||!capture_blocks(source,size))return reject(env);
+  size_t written=0;
+  while(written<length){
+    ssize_t n=pwrite(source,(const unsigned char *)bytes+written,length-written,(off_t)(offset+written));
+    if(n<0&&errno==EINTR)continue;
+    if(n<=0)return reject(env);
+    written+=(size_t)n;
+  }
+  if(fsync(source)<0||capture_bound(parent,name,source,&after)<0||!same_object(&before,&after)||
+     after.st.stx_size!=size||!capture_blocks(source,size)||napi_get_undefined(env,&result)!=napi_ok)return reject(env);
+  return result;
+}
+static napi_value cancel_capture_stage(napi_env env,napi_callback_info info){
+  napi_value args[3],result;size_t argc=3;int parent,source,anchor;char name[256];struct snapshot s;
+  if(napi_get_cb_info(env,info,&argc,args,NULL,NULL)!=napi_ok||argc!=3||
+     (parent=fd_arg(env,args[0]))<0||key_arg(env,args[1],name)<0||(source=fd_arg(env,args[2]))<0||
+     capture_bound(parent,name,source,&s)<0||unlinkat(parent,name,0)<0)return reject(env);
+  anchor=anchored_at(parent,name,O_PATH|O_CLOEXEC,0);
+  if(anchor>=0){close(anchor);return reject(env);}
+  if(errno!=ENOENT||napi_get_undefined(env,&result)!=napi_ok)return reject(env);
+  return result;
+}
 static int set_string(napi_env env,napi_value obj,const char *name,const char *text){
   napi_value value;
   return napi_create_string_utf8(env,text,NAPI_AUTO_LENGTH,&value)==napi_ok&&napi_set_named_property(env,obj,name,value)==napi_ok;
@@ -248,6 +354,10 @@ NAPI_MODULE_INIT(){
     {.utf8name="snapshot",.method=snapshot_fd},{.utf8name="createStage",.method=create_stage},
     {.utf8name="linkFile",.method=link_file},{.utf8name="unlinkOwnStage",.method=unlink_stage},
     {.utf8name="unlinkConflictStage",.method=unlink_conflict_stage},
+    {.utf8name="openCaptureStage",.method=open_capture_stage},
+    {.utf8name="allocateCapture",.method=allocate_capture},
+    {.utf8name="writeCapturePart",.method=write_capture_part},
+    {.utf8name="cancelCaptureStage",.method=cancel_capture_stage},
   };
   if(napi_define_properties(env,exports,sizeof(methods)/sizeof(methods[0]),methods)!=napi_ok)return reject(env);
   return exports;

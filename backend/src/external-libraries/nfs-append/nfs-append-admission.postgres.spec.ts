@@ -10,6 +10,7 @@ import { UploadWorkspaceEntity } from "../../entities/upload-workspace.entity";
 import { UploadSessionEntity } from "../../entities/upload-session.entity";
 import { UploadChunkEntity } from "../../entities/upload-chunk.entity";
 import { CreateNfsAppendOperations1792833400000 } from "../../migrations/1792833400000-CreateNfsAppendOperations";
+import { AddNfsResumableCapture1792834500000 } from "../../migrations/1792834500000-AddNfsResumableCapture";
 import { createLibraryTables } from "../library-store";
 import { libraryPathKey } from "../library-store";
 import { parseNfsAppendProfile } from "./nfs-append-profile";
@@ -96,6 +97,7 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
     const runner = db.createQueryRunner();
     try {
       await new CreateNfsAppendOperations1792833400000().up(runner);
+      await new AddNfsResumableCapture1792834500000().up(runner);
     } finally {
       await runner.release();
     }
@@ -135,6 +137,48 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
       );
       await db.destroy();
     }
+  });
+  it("large capture admission is separate from main quota and legacy daily budget, bounded by active reservations", async () => {
+    const a = createNfsAppendAdmission(
+      p,
+      actor,
+      library,
+      "append-resumable-v1",
+    );
+    const repo = new AppendOperationRepository(
+      db,
+      undefined,
+      a.stage,
+      a.reserve,
+      "append-resumable-v1",
+    );
+    const big = data(String(12 * 1024 ** 3));
+    const o = await repo.reserve(p, "1", big);
+    expect(o.capture?.cursor.size).toBe(big.size);
+    for (let i = 0; i < 3; i++)
+      await repo.reserve(p, "1", data(String(12 * 1024 ** 3)));
+    await expect(
+      repo.reserve(p, "1", data(String(12 * 1024 ** 3))),
+    ).rejects.toThrow();
+    await expect(repo.reserve(p, "1", big)).resolves.toMatchObject({
+      revision: o.revision,
+    });
+    await expect(reserve()).resolves.toMatchObject({ phase: "reserved" });
+    const ref = { operationId: big.operationId, ownerId: "1" };
+    await db.query("UPDATE upload_admission_settings SET manual_paused=true");
+    await expect(
+      repo.claimCapture(p, ref, o.revision, randomUUID(), "capture-create"),
+    ).rejects.toThrow();
+    await db.query(
+      "UPDATE upload_admission_settings SET manual_paused=false; UPDATE external_library_acl SET upload_users=ARRAY[2]",
+    );
+    await expect(
+      repo.claimCapture(p, ref, o.revision, randomUUID(), "capture-create"),
+    ).rejects.toThrow();
+    await db.query("UPDATE external_library_acl SET upload_users=ARRAY[1]");
+    await expect(
+      repo.claimCapture(p, ref, o.revision, randomUUID(), "capture-create"),
+    ).resolves.toMatchObject({ claim: { action: "capture-create" } });
   });
   it("denies new reserve under manual pause or held exclusive update admission; existing stage can drain", async () => {
     const o = await reserve();

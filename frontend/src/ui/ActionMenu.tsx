@@ -45,13 +45,19 @@ export function ActionMenu({ label, disabled, items, triggerLabel, objectName }:
       })
     }
     updatePosition()
+    // The Add trigger animates its width, so keyboard opening during that
+    // animation must keep the menu next to the moving anchor.
+    const observer = triggerLabel && typeof ResizeObserver !== 'undefined' && trigger.current
+      ? new ResizeObserver(updatePosition) : null
+    if (observer && trigger.current) observer.observe(trigger.current)
     window.addEventListener('resize', updatePosition)
     window.addEventListener('scroll', updatePosition, true)
     return () => {
+      observer?.disconnect()
       window.removeEventListener('resize', updatePosition)
       window.removeEventListener('scroll', updatePosition, true)
     }
-  }, [popover])
+  }, [popover, triggerLabel])
   useEffect(() => {
     if (!popover) return
     menu.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()

@@ -81,6 +81,28 @@ BEGIN
       INTO pending_count;
     IF pending_count <> 0 THEN RAISE EXCEPTION 'Unsupported pending NFS append operations'; END IF;
   END IF;
+  -- The capture protocol is an additive migration, never inferred merely
+  -- from a row or a column. Historical v3 archives remain supported.
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $capture_identity$SELECT count(*) FROM public.migrations WHERE timestamp=1792834500000 OR name='AddNfsResumableCapture1792834500000'$capture_identity$ INTO pending_count;
+    IF pending_count=0 THEN
+      IF EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='nfs_append_operations' AND column_name IN ('protocol','capture')) THEN
+        RAISE EXCEPTION 'Unqualified NFS append capture schema';
+      END IF;
+    ELSE
+      IF pending_count<>1 OR to_regclass('public.nfs_append_operations') IS NULL OR (SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='nfs_append_operations' AND column_name IN ('protocol','capture'))<>2 THEN
+        RAISE EXCEPTION 'Missing NFS append capture schema';
+      END IF;
+      EXECUTE $capture_exact$SELECT count(*) FROM public.migrations WHERE timestamp=1792834500000 AND name='AddNfsResumableCapture1792834500000'$capture_exact$ INTO pending_count;
+      IF pending_count<>1 THEN RAISE EXCEPTION 'Invalid NFS append capture migration identity'; END IF;
+      EXECUTE $capture_pending$SELECT count(*) FROM public.nfs_append_operations WHERE (
+        (protocol='append-v3' AND capture IS NULL) OR
+        (protocol='append-resumable-v1' AND capture IS NOT NULL AND capture->'pendingPart'='null'::jsonb AND
+          ((phase='done' AND prepared IS NOT NULL AND capture->>'stageHandleSha256'=prepared->>'stageHandleSha256' AND capture->'cursor'->>'offset'=reservation->>'size' AND capture->'allocated'='true'::jsonb AND capture->'cancelRequested'='false'::jsonb) OR
+          (phase='cancelled' AND (conflict_discard_approved OR capture->'cancelRequested'='true'::jsonb))))) IS NOT TRUE$capture_pending$ INTO pending_count;
+      IF pending_count<>0 THEN RAISE EXCEPTION 'Unsupported pending NFS append capture operations'; END IF;
+    END IF;
+  END IF;
   -- Namespace operations are external to ordinary database/byte backup.
   -- Stable trash is allowed in a backup; uncertain/pending authority state
   -- is not. A destructive restore needs separate native journal proof and

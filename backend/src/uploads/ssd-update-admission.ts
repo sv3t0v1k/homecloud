@@ -18,12 +18,12 @@ export async function liveMaintenanceInhibit(): Promise<boolean> {
   const state = await fs.lstat(MAINTENANCE_ROOT);
   if (!state.isDirectory() || state.uid !== 0 || state.gid !== 0 ||
       (state.mode & 0o7777) !== 0o711) throw new Error("invalid maintenance directory");
-  for (const name of ["maintenance.inhibit", "site-edge.pending.json"]) {
+  for (const name of ["maintenance.inhibit", "site-edge.pending.json", "nfs-capture.pending.json"]) {
     try {
       await fs.lstat(MAINTENANCE_ROOT + "/" + name);
       // All entries, including unexpected file types or dangling symlinks,
-      // refuse new uploads. A site-edge enrollment intent inhibits admission
-      // but does not prevent the existing backend from starting for recovery.
+      // refuse new uploads. Site-edge enrollment and NAS capture activation intents inhibit
+      // admission but permit the existing backend to start for recovery.
       return true;
     } catch (error) {
       if ((error as { code?: string }).code !== "ENOENT") throw error;

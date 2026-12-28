@@ -309,7 +309,9 @@
 
 /* The center reuses the upload row, not another queue or floating list. */
 .liquid-topbar-transfers, .transfer-dock-launcher { position: relative; }
-.transfer-badge { position: absolute; top: 0; right: 0; min-width: 18px; padding: 1px 3px; border-radius: 999px; background: var(--accent); color: var(--on-accent, #17200d); font-size: 10px; text-align: center; }
+.transfer-launcher-icon { position: relative; display: grid; place-items: center; flex: 0 0 20px; width: 20px; height: 20px; }
+.transfer-launcher-icon > svg { width: 20px; height: 20px; }
+.transfer-badge { position: absolute; top: -8px; right: -8px; min-width: 18px; padding: 1px 3px; border-radius: 999px; background: var(--accent); color: var(--on-accent, #17200d); font-size: 10px; text-align: center; }
 .ux-v2 .workspace-dock > .transfer-dock-launcher { grid-column: 1; order: 4; justify-self: end; width: 46px; height: 46px; min-width: 46px; padding: 0; border-radius: 50%; display: grid; place-items: center; }
 .transfer-center { display: grid; gap: 12px; min-width: 0; --upload-amber: var(--warning); }
 .transfer-center-summary { display: flex; flex-wrap: wrap; gap: 10px 24px; padding: 12px; border: 1px solid var(--divider); border-radius: 14px; }
@@ -348,3 +350,12 @@
 .transfer-center .upload-queue-item .state-actions > .button { border-radius: 999px; }
 .transfer-center .upload-save-note { margin: 0; }
 .transfer-center .upload-details:empty { display: none; }
+
+.transfer-group { display: grid; gap: 7px; min-width: 0; }
+.transfer-group > h3 { font-size: 13px; font-weight: 600; color: var(--text-secondary); display: flex; justify-content: space-between; margin: 0; }
+.transfer-group > h3 > span { font-variant-numeric: tabular-nums; }
+.transfer-attention > h3 { color: var(--warning); }
+.transfer-center .transfer-empty { min-height: 108px; }
+.transfer-center .transfer-empty > h3 { font-size: 15px; }
+.transfer-center .transfer-empty > p { font-size: 12px; }
+.transfer-center-summary { padding: 8px 10px; font-size: 12px; gap: 7px 12px; border-radius: 12px; }

@@ -964,8 +964,8 @@ describe('FileBrowserPage', () => {
       expect(row).not.toHaveTextContent('Готово')
       finishSaving()
       await waitFor(() => expect(screen.queryByRole('listitem', { name: 'Загрузка: saving.bin' })).not.toBeInTheDocument())
-      await userEvent.click(screen.getByRole('button', { name: /Завершены/ }))
-      expect(screen.getByRole('listitem', { name: 'Загрузка: saving.bin' })).toHaveTextContent('Готово')
+      expect(screen.queryByRole('button', { name: /Завершены/ })).not.toBeInTheDocument()
+      expect(screen.getByRole('dialog', { name: 'Центр передач' })).toHaveTextContent('Нет текущих передач')
       expect(requests.filter(path => path === '/uploads/session')).toHaveLength(1)
     } finally { view.unmount() }
   })

@@ -12,7 +12,11 @@
        маски отделяют читаемые действия и матовый список от фона. */
     --lg-wave-vertical: linear-gradient(to bottom, transparent 36%, var(--bg-app) 96%);
     --lg-wave-horizontal: linear-gradient(to right, var(--bg-app) 28%, rgb(22 23 21 / 80%) 47%, rgb(22 23 21 / 38%) 73%, var(--bg-app) 91%);
-    --lg-wave: var(--lg-wave-vertical), var(--lg-wave-horizontal), url("./liquid-hero.webp");
+    /* Fade the actual 3:1 artwork edges, independently of viewport masks.
+       Both layers share dimensions and position so a narrow desktop never
+       reveals the rectangular boundary of the WebP. */
+    --lg-wave-edge: linear-gradient(to right, var(--bg-app) 0%, transparent 14%, transparent 78%, var(--bg-app) 100%);
+    --lg-wave: var(--lg-wave-vertical), var(--lg-wave-horizontal), var(--lg-wave-edge), url("./liquid-hero.webp");
     --lg-auth-wave:
       linear-gradient(to bottom, transparent 53%, var(--bg-app) 100%),
       linear-gradient(to right, var(--bg-app) 0%, transparent 64%),
@@ -64,8 +68,8 @@
   .ux-v2 .app-frame {
     padding-top: 8px;
     background: var(--lg-wave);
-    background-size: 100% 280px, 100% 280px, auto 280px;
-    background-position: top left, top left, right 145px top;
+    background-size: 100% 280px, 100% 280px, 840px 280px, 840px 280px;
+    background-position: top left, top left, right 145px top, right 145px top;
     background-repeat: no-repeat;
   }
 
@@ -209,16 +213,16 @@
     }
     .ux-v2 .app-frame,
     .ux-v2 .workspace {
-      background-size: 100% 250px, 100% 250px, auto 250px;
+      background-size: 100% 250px, 100% 250px, 750px 250px, 750px 250px;
       background-repeat: no-repeat;
     }
     .ux-v2 .app-frame {
-      background-position: top left, top left, top right;
+      background-position: top left, top left, top right, top right;
     }
     .ux-v2 .workspace {
       background-color: var(--bg-app);
       background-image: var(--lg-wave);
-      background-position: left -64px, left -64px, right -64px;
+      background-position: left -64px, left -64px, right -64px, right -64px;
       background-attachment: local;
     }
   }
@@ -229,10 +233,10 @@
       --lg-wave-horizontal: linear-gradient(to right, rgb(22 23 21 / 96%) 0%, rgb(22 23 21 / 80%) 44%, rgb(22 23 21 / 25%) 95%);
     }
     .ux-v2 .app-frame {
-      background-position: top left, top left, right -58px top;
+      background-position: top left, top left, right -58px top, right -58px top;
     }
     .ux-v2 .workspace {
-      background-position: left -64px, left -64px, right -58px top -64px;
+      background-position: left -64px, left -64px, right -58px top -64px, right -58px top -64px;
     }
     .ux-v2 .topbar { margin-inline: 6px; padding-inline: 9px 5px; gap: 5px; }
     .ux-v2 .topbar .account-area { flex-shrink: 0; gap: 5px; }

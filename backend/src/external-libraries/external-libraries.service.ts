@@ -59,6 +59,7 @@ import {
 import { NFS_READ_LIMIT } from "./nfs/nfs-worker-core";
 import { AppendOperationRepository } from "./nfs-append/nfs-append-operations";
 import { NfsAppendCatalogue } from "./nfs-append/nfs-append-catalogue";
+import { captureEnrollmentForSource } from "./nfs-append/nfs-append-capture-wire";
 import { assertActiveNfsAppendGeneration } from "./nfs-append/nfs-append-generation-registry";
 import { openWriterChannel } from "./nfs-append/nfs-append-writer-client";
 import type { NfsAppendSource } from "./nfs-append/nfs-append-profile";
@@ -630,10 +631,16 @@ export class ExternalLibrariesService implements OnModuleInit, OnModuleDestroy {
     id: string,
     key: string,
     operationId: string,
+    protocol: "append-v3" | "append-resumable-v1" = "append-v3",
   ) {
     return (
-      this.appendCatalogue?.refreshAfterDone(actor, id, key, operationId) ??
-      false
+      this.appendCatalogue?.refreshAfterDone(
+        actor,
+        id,
+        key,
+        operationId,
+        protocol,
+      ) ?? false
     );
   }
   async isNfsLibrary(id: string) {
@@ -980,19 +987,38 @@ export class ExternalLibrariesService implements OnModuleInit, OnModuleDestroy {
           // append permission. A child indexed under a viewed root must be
           // opened before its target capability is shown.
           const allowed = new Set<string>();
+          const resumable = new Set<string>();
           if (this.appendCatalogue)
-            for (const binding of bindings)
-              if (await this.appendCatalogue.canAppend(manager, actor, binding))
-                allowed.add(binding.key);
+            for (const binding of bindings) {
+              if (
+                !(await this.appendCatalogue.canAppend(manager, actor, binding))
+              )
+                continue;
+              allowed.add(binding.key);
+              const source = this.appendCatalogue.signedTarget(binding);
+              if (
+                source &&
+                captureEnrollmentForSource(
+                  source,
+                  process.env
+                    .HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES,
+                )
+              )
+                resumable.add(binding.key);
+            }
+          const capabilities = (key: string) => ({
+            canAppend: true,
+            ...(resumable.has(key) ? { canResumeAppend: true } : {}),
+          });
           // Keep the underlying page cursor, even when protected items are omitted.
           return {
             ...fresh,
             ...(parent !== null && allowed.has(parent)
-              ? { canAppend: true }
+              ? capabilities(parent)
               : {}),
             entries: entries.map((e) =>
               e.kind === "folder" && allowed.has(e.id)
-                ? { ...e, canAppend: true }
+                ? { ...e, ...capabilities(e.id) }
                 : e,
             ),
           };

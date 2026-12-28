@@ -150,6 +150,35 @@ function fakeIo(d, rows) {
       }
       return f;
     },
+    openCaptureStage(parent, n, expected) {
+      const fd = add(name(parent, n), "r+", rec(parent).k);
+      if (handle(fs.fstatSync(fd,{bigint:true})) !== expected) {
+        fs.closeSync(fd);
+        fds.delete(fd);
+        throw Error("wrong stage");
+      }
+      return fd;
+    },
+    allocateCapture(parent,n,fd,size) {
+      if (handle(fs.statSync(name(parent,n),{bigint:true})) !== handle(fs.fstatSync(fd,{bigint:true}))) throw Error("wrong stage");
+      fs.ftruncateSync(fd,size);
+      fs.fsyncSync(fd);
+    },
+    writeCapturePart(parent,n,fd,size,offset,bytes) {
+      if (handle(fs.statSync(name(parent,n),{bigint:true})) !== handle(fs.fstatSync(fd,{bigint:true})) || fs.fstatSync(fd).size !== size) throw Error("wrong stage");
+      let at = 0;
+      while(at < bytes.length) {
+        const written=fs.writeSync(fd,bytes,at,bytes.length-at,offset+at);
+        if (!written) throw Error();
+        at+=written;
+      }
+      fs.fsyncSync(fd);
+    },
+    cancelCaptureStage(parent,n,fd) {
+      const a=fs.fstatSync(fd,{bigint:true});
+      if(a.nlink!==1n || handle(fs.statSync(name(parent,n),{bigint:true}))!==handle(a))throw Error("wrong stage");
+      fs.unlinkSync(name(parent,n));
+    },
     read(fd, at, n) {
       const b = Buffer.alloc(n);
       let i = 0;
@@ -213,10 +242,22 @@ if (require.main === module) {
         base + "/nfs-append-writer-server.js",
       ),
       { enrolledSources } = require(base + "/nfs-append-writer-wire.js");
+    const sources = enrolledSources(JSON.stringify(rows));
+    const { parseCaptureEnrollment } = require(base + "/nfs-append-capture-wire.js");
+    const captures = new Map(Array.from(sources, ([id, {source}]) => [id, parseCaptureEnrollment(source, {
+      protocol: "append-resumable-v1",
+      sourceIdentity:id,
+      rootHandleSha256:source.rootHandleSha256,
+      markerHandleSha256:source.markerHandleSha256,
+      markerSha256:source.markerSha256,
+      stagingHandleSha256:source.stagingHandleSha256,
+      uploadHandleSha256:source.uploadHandleSha256,
+    })]));
     const server = createWriterServer(
-      enrolledSources(JSON.stringify(rows)),
+      sources,
       { file: process.execPath, args: [__filename, "child", dir] },
       { handshakeMs: 3000, idleMs: 2200, totalMs: 7000 },
+      { sources: captures, program: { file: process.execPath, args: [__filename, "capture-child", dir] } },
     );
     server.listen(path.join(dir, "writer.sock"), () => process.send?.("ready"));
     process.on("message", (m) => {
@@ -225,9 +266,12 @@ if (require.main === module) {
           process.disconnect();
         });
     });
-  } else if (mode === "child") {
+  } else if (mode === "child" || mode === "capture-child") {
     try {
-      const r = require(base + "/nfs-append-child-entry.js").executeAppendChild(
+      const run = mode === "child"
+        ? require(base + "/nfs-append-child-entry.js").executeAppendChild
+        : require(base + "/nfs-append-capture-child-entry.js").executeCaptureChild;
+      const r = run(
         fakeIo(dir, rows),
         (b, at, n) => fs.readSync(0, b, at, n, null),
       );

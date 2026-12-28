@@ -554,6 +554,59 @@
 
 .workspace-add-button.button--primary > svg {width:var(--control-icon-size);height:var(--control-icon-size);}
 
+/* Keep the primary command readable on touch, but use the same compact
+   Liquid Glass disclosure as the desktop header controls. */
+@media (hover: hover) and (pointer: fine) {
+  .workspace-add-button.button--primary {
+    inline-size: var(--control-size);
+    min-inline-size: var(--control-size);
+    padding-inline: 0;
+    gap: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    transition:
+      inline-size var(--liquid-close-expand-motion),
+      padding var(--liquid-close-expand-motion),
+      gap var(--liquid-close-expand-motion),
+      background-color 250ms ease,
+      box-shadow 250ms ease;
+  }
+
+  .workspace-add-button > .action-menu-trigger-label {
+    display: block;
+    min-inline-size: 0;
+    max-inline-size: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      max-inline-size var(--liquid-close-expand-motion),
+      opacity var(--liquid-close-fade-motion);
+  }
+
+  .workspace-add-button.button--primary:not([aria-disabled="true"]):is(
+    :hover, :focus-visible, [aria-expanded="true"]
+  ) {
+    inline-size: var(--liquid-close-upload-width);
+    padding-inline: var(--space-3);
+    gap: var(--space-2);
+  }
+
+  .workspace-add-button.button--primary:not([aria-disabled="true"]):is(
+    :hover, :focus-visible, [aria-expanded="true"]
+  ) > .action-menu-trigger-label {
+    max-inline-size: var(--liquid-close-label-width);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-add-button.button--primary,
+  .workspace-add-button > .action-menu-trigger-label { transition: none; }
+}
+
+
 /* Liquid menu: opaque fallback first. */
 .files-page :is(.files-page-header, .directory-list)
 .action-menu > .action-menu-popover,
@@ -931,9 +984,9 @@ and (min-width: 741px) {
 
   .ux-v2 .topbar .account-area
   > .liquid-topbar-button:not(:disabled):is(
-    :hover, :focus-visible
+    :hover, :focus-visible, [aria-expanded="true"]
   ) {
-    inline-size: var(--topbar-expanded-width);
+    inline-size: var(--topbar-expanded-width, 130px);
     padding-inline: 12px;
     gap: 8px;
 
@@ -955,9 +1008,9 @@ and (min-width: 741px) {
 
   .ux-v2 .topbar
   .liquid-topbar-button:not(:disabled):is(
-    :hover, :focus-visible
+    :hover, :focus-visible, [aria-expanded="true"]
   ) > .liquid-topbar-label {
-    max-inline-size: var(--topbar-label-width);
+    max-inline-size: var(--topbar-label-width, 76px);
     opacity: 1;
   }
 
