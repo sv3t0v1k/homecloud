@@ -11016,6 +11016,88 @@ def publish_capture_activation(root,old,new,manifest,inventory,retired):
     return receipt
 
 
+def publish_stopped_capture_binding(config,deps,descriptors,installed,payload,project,retired_generation_id,confirm_stopped):
+    """Prepare and verify the stopped-stack cutover, leaving its journal intact.
+
+    The owning signed coordinator supplies the independently durable drain and
+    startup inhibition check. This routine cannot stop/start services, clear a
+    marker, retire an unobserved generation, or reopen the public edge.
+    """
+    require(callable(confirm_stopped) and type(retired_generation_id) is str and _APPEND_UUID.fullmatch(retired_generation_id)
+            and type(project) is str and re.fullmatch(r'[a-z0-9][a-z0-9_-]*',project),
+            'NFS capture requires exact stopped activation authority')
+    root=CONFIG_PATH.parent;key=load_public_key();journal=root/EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME
+    ledger=append_ledger_directory();retired_name='retired-'+retired_generation_id+'.json'
+    retired=append_ledger_read(ledger,retired_name)
+    require(retired is not None and retired['phase']=='retired','NFS capture requires registered retired generation')
+    inventory=read_upload_lifecycle_inventory()[2];ssd=read_upload_lifecycle_contract(config,installed)
+    require(ssd['mode']=='on','NFS capture requires SSD ON')
+    base=base_compose_command(config,upload_receipt=ssd);docker=base[:base.index('compose')]
+    def stopped():
+        verify_ssd_rollback_locks(descriptors);confirm_stopped()
+        require(verify_local_deployment(config,deps,key)==(installed,payload) and read_installed_lock()==(installed,payload)
+                and read_upload_lifecycle_inventory()[2]==inventory and read_upload_lifecycle_contract(config,installed)==ssd,
+                'NFS capture signed deployment or inventory changed')
+        require(append_ledger_read(ledger,'active.json') is None and append_ledger_read(ledger,retired_name)==retired
+                and not _nfs_profile_present(ledger/'retirement.pending.json')
+                and not _nfs_profile_present(_APPEND_IPC/'generation.json') and not _nfs_profile_present(_APPEND_IPC/'writer.sock'),
+                'NFS capture prior writer is not exactly retired')
+        selector=['--filter','label=com.docker.compose.project='+project]
+        require(not check_output(config,deps,docker+['ps','--quiet','--no-trunc',*selector],timeout=10)
+                and not check_output(config,deps,docker+['ps','--all','--quiet','--no-trunc',*selector,'--filter','label=com.docker.compose.service='+_APPEND_ROLE],timeout=10)
+                and not check_output(config,deps,docker+['ps','--all','--quiet','--no-trunc','--filter','id='+retired['containerId']],timeout=10),
+                'NFS capture requires all signed project containers stopped and the old writer removed')
+    stopped()
+    first=not _nfs_profile_present(journal)
+    previous=qualified_external_compose(config,installed) if first else None
+    if first:require(external_binding_has_append(previous) and previous['authority_sha256']==retired['authoritySha256']
+                     and not _nfs_profile_present(root/EXTERNAL_NFS_CAPTURE_PROFILE_NAME),'NFS capture old append authority differs')
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    require(preflight.get('EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL')==EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL
+            and callable(preflight.get('_ext_parse_append_profile')) and callable(preflight.get('observe_nfs_capture_capability')),
+            'signed native NFS capture proof unavailable')
+    profile=root/EXTERNAL_NFS_APPEND_PROFILE_NAME;profile_raw=read_upload_config_bytes(profile,0o600,16384)
+    sources=preflight['_ext_parse_append_profile'](profile_raw)
+    require(type(sources) is dict and len(sources)==1,'NFS capture requires one immutable approved source')
+    source_key=next(iter(sources))
+    def observe():
+        stopped()
+        require(read_upload_config_bytes(profile,0o600,16384)==profile_raw,'NFS capture append profile changed')
+        proof=preflight['observe_nfs_capture_capability'](profile,source_key)
+        require(proof=={'format':'homecloud-nfs-capture-capability-v1','profileSha256':_nfs_sha(profile_raw),
+                       'sourceIdentity':retired['sourceIdentity'],'allocation':'native-fallocate-statx-v1'},
+                'NFS capture native proof differs from exact retired source')
+        stopped()
+        return (canonical(proof)+'\n').encode('ascii')
+    wanted=observe();pending=root/EXTERNAL_NFS_CAPTURE_PENDING_NAME
+    existing=_nfs_read_optional(pending,4096)
+    if existing is None:
+        require(first,'NFS capture activation replay lost its pending proof')
+        write_private_file(pending,wanted,gid=ROOT_GID)
+    require(read_upload_config_bytes(pending,0o600,4096)==wanted,'NFS capture pending capability differs')
+    binding=qualified_external_compose(config,installed,capture_enrollment=True)
+    require(external_binding_has_append(binding) and binding['ssd']==ssd,'NFS capture projected authority unavailable')
+    old=reconstruct_capture_previous_binding(capture_activation_snapshot(root),binding)
+    if first:require(old==previous,'NFS capture old signed projection changed')
+    stopped()
+    receipt=publish_capture_activation(root,old,binding,installed['manifest_sha256'],inventory,retired)
+    command=qualified_compose_command(config,binding,upload_receipt=ssd)
+    rendered=json.loads(check_output(config,deps,command+['config','--format','json']))
+    compat=load_signed_module(config,installed,'update-compatibility.py')
+    comparison=normalize_external_compose(compat,rendered,binding)
+    edge=qualified_active_site_edge(config)
+    baseline=json.loads(check_output(config,deps,base+(['-f',edge['path']] if edge is not None else [])+['config','--format','json']))
+    require(comparison==baseline and rendered.get('name')==project,'NFS capture altered signed base project')
+    stopped()
+    require(qualified_external_compose(config,installed,capture_enrollment=True)==binding
+            and read_upload_config_bytes(pending,0o600,4096)==wanted,'NFS capture signed projection changed')
+    checked,state=capture_activation_state(capture_activation_snapshot(root),old,binding,installed['manifest_sha256'],inventory,retired,prior=receipt)
+    require(state=='complete' and checked==receipt and read_upload_config_bytes(journal,0o600,8192)==(canonical(receipt)+'\n').encode('ascii'),
+            'NFS capture publication is not durably verified')
+    stopped()
+    return binding,receipt
+
+
 def start_registered_append_writer(config,deps,installed,project,binding):
     require('append_writer' in binding,'no signed NFS append writer plan')
     directory=append_ledger_directory(create=True);journal=directory/'retirement.pending.json'

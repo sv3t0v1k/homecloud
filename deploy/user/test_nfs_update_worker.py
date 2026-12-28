@@ -386,6 +386,61 @@ class CaptureActivationStateTests(unittest.TestCase):
                     with self.assertRaises(w.Refusal):self.publish()
                     write.assert_not_called()
             finally:path.write_bytes(initial)
+    def test_stopped_coordinator_checks_ledger_and_render_before_returning(self):
+        reader='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES';writer='HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES'
+        raw='[{"protocol":"append-resumable-v1"}]'
+        backend={'environment':{'old-reader':'yes',reader:raw},'volumes':[]}
+        append={'environment':{'old-writer':'yes',writer:raw},'volumes':[]}
+        new={**self.new,'backend':backend,'append_writer':append,'path':str(self.overlay)}
+        new['payload']=(w.canonical({'services':{'backend':backend,'nfs-append-writer':append}})+'\n').encode('ascii')
+        new['sha256']=sha(new['payload'])
+        authority={'format':'external-libraries-parity-v3-capture-v1','local_profile_sha256':sha(self.local.read_bytes()),
+                   'nfs_profile_sha256':None,'nfs_append_profile_sha256':sha(self.profile.read_bytes()),
+                   'nfs_capture_capability_sha256':sha(self.pending.read_bytes()),'overlay_sha256':new['sha256']}
+        new['authority_sha256']=sha(w.canonical(authority).encode('ascii'))
+        old=w.reconstruct_capture_previous_binding(w.capture_activation_snapshot(self.root),new)
+        self.overlay.write_bytes(old['payload'])
+        retired={**self.proof,'authoritySha256':old['authority_sha256']}
+        installed={'manifest_sha256':self.manifest};signed=b'lock';inventory=self.inventory
+        config={'runtime_env':'fixture'};deps=mock.Mock();descriptors=mock.Mock();project='fixture'
+        confirm=mock.Mock()
+        preflight={'EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL':w.EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL,
+                   '_ext_parse_append_profile':lambda raw:{'nas':{'key':'nas'}},
+                   'observe_nfs_capture_capability':lambda path,key:json.loads(self.capability)}
+        actual={'name':project,'services':{'backend':{},'db':{},'frontend':{},'ingress':{},'nfs-append-writer':{}}}
+        baseline={'name':project,'services':{'backend':{},'db':{},'frontend':{},'ingress':{}}}
+        with contextlib.ExitStack() as stack:
+            ledger=stack.enter_context(mock.patch.object(w,'append_ledger_read',side_effect=lambda _d,name:None if name=='active.json' else retired))
+            for patcher in (
+                mock.patch.object(w,'CONFIG_PATH',self.root/'update-config.json'),
+                mock.patch.object(w,'_APPEND_IPC',self.root/'ipc'),
+                mock.patch.object(w,'append_ledger_directory',return_value=self.root/'ledger'),
+                mock.patch.object(w,'verify_ssd_rollback_locks'),
+                mock.patch.object(w,'verify_local_deployment',return_value=(installed,signed)),
+                mock.patch.object(w,'read_installed_lock',return_value=(installed,signed)),
+                mock.patch.object(w,'load_public_key',return_value=b'key'),
+                mock.patch.object(w,'read_upload_lifecycle_inventory',return_value=(self.root,{},inventory)),
+                mock.patch.object(w,'read_upload_lifecycle_contract',return_value=old['ssd']),
+                mock.patch.object(w,'load_signed_module',side_effect=lambda *a,**kw:preflight if a[2]=='preflight.py' else {}),
+                mock.patch.object(w,'qualified_external_compose',side_effect=lambda *a,**kw:new if kw.get('capture_enrollment') else old),
+                mock.patch.object(w,'qualified_active_site_edge',return_value=None),
+                mock.patch.object(w,'base_compose_command',return_value=['docker','compose']),
+                mock.patch.object(w,'qualified_compose_command',return_value=['docker','compose','-f','new']),
+                mock.patch.object(w,'check_output',side_effect=lambda _c,_d,argv,**kw:'' if 'ps' in argv else json.dumps(actual if 'new' in argv else baseline)),
+                mock.patch.object(w,'write_private_file',side_effect=lambda path,data,**kw:path.write_bytes(data)),
+            ):stack.enter_context(patcher)
+            normalize=stack.enter_context(mock.patch.object(w,'normalize_external_compose',return_value={}))
+            args=(config,deps,descriptors,installed,signed,project,retired['generationId'],confirm)
+            with self.assertRaises(w.Refusal):w.publish_stopped_capture_binding(*args)
+            self.assertTrue(self.journal.exists());self.assertEqual(self.overlay.read_bytes(),new['payload'])
+            normalize.return_value=baseline
+            binding,receipt=w.publish_stopped_capture_binding(*args)
+            self.assertEqual(binding,new);self.assertEqual(receipt['retired_generation_id'],retired['generationId'])
+            self.assertTrue(self.journal.exists());self.assertGreater(confirm.call_count,3)
+            ledger.side_effect=lambda _d,name:retired
+            with self.assertRaises(w.Refusal):w.publish_stopped_capture_binding(*args)
+            self.assertEqual(self.overlay.read_bytes(),new['payload'])
+
     def test_partial_never_accepts_foreign_receipt_or_unjournaled_overlay(self):
         self.active.write_bytes(self.capability);self.overlay.write_bytes(self.new['payload'])
         with mock.patch.object(w,'write_private_file') as write:
