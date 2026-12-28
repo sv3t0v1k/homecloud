@@ -26,6 +26,7 @@ import { HolidayDecorAuto, HolidayLogoDecorAuto } from './holidays/HolidayDecor'
 import { FavoritesProvider } from "./favorites/FavoritesContext"
 import { FavoritesPage } from "./favorites/FavoritesPage"
 import { HolidayPreviewPage } from './holidays/HolidayPreviewPage'
+import { WorkspaceHub, WorkspacePanel, HUB_PATH, type HubSection } from './workspace/WorkspaceHub'
 
 function App() {
   return (
@@ -37,6 +38,8 @@ function App() {
         <Route element={<ProtectedRoute />}>
           <Route path="/files" element={<FileBrowserLayout />}>
             <Route index element={<DirectoryRoute root />} />
+            <Route path="home" element={<WorkspaceHub />} />
+            <Route path="personal" element={<DirectoryRoute personal />} />
             <Route path="folders/:folderId" element={<DirectoryRoute />} />
             <Route path="trash" element={<DirectoryRoute />} />
             <Route path="favorites" element={<FavoritesPage />} />
@@ -44,7 +47,7 @@ function App() {
             <Route path="search" element={<GlobalSearchPage />} />
             <Route path="received" element={<ReceivedFilesPage />} />
             <Route path="received/:grantId/:folderId" element={<ReceivedFilesPage />} />
-            <Route path="libraries" element={<Navigate to="/files" replace />} />
+            <Route path="libraries" element={<LibrariesOverview />} />
             <Route path="libraries/:libraryId" element={<LibraryDirectoryRoute />} />
             <Route path="preview/holidays" element={<HolidayPreviewPage />} />
           </Route>
@@ -81,9 +84,14 @@ function LibraryDirectoryRoute() {
   return <ExternalLibrariesPage key={`${user?.id}:${libraryId}:${libraryRevision}`} libraryId={libraryId!} />
 }
 
-function DirectoryRoute({ root = false }: { root?: boolean }) {
-  const { revision, libraryRevision } = useOutletContext<{ revision: number; libraryRevision: number }>()
-  return <FileBrowserPage revision={revision} rootContent={root ? <><ReceivedShelf/><LibraryShelf key={libraryRevision} /></> : undefined} />
+function DirectoryRoute({ root = false, personal = false }: { root?: boolean; personal?: boolean }) {
+  const { revision, libraryRevision, hubMode } = useOutletContext<{ revision: number; libraryRevision: number; hubMode: boolean }>()
+  return <FileBrowserPage revision={revision} rootContent={root && !personal && !hubMode ? <><ReceivedShelf/><LibraryShelf key={libraryRevision} /></> : undefined} />
+}
+
+function LibrariesOverview() {
+  const { libraryRevision } = useOutletContext<{ libraryRevision: number }>()
+  return <section className="files-page"><header className="files-page-header"><div className="page-heading"><h2>Библиотеки</h2></div></header><LibraryShelf key={libraryRevision} showEmpty /></section>
 }
 
 function useOffline(): boolean {
@@ -106,6 +114,10 @@ function FileBrowserLayout() {
   const navigate = useNavigate()
   const location = useLocation()
   const trash = location.pathname === '/files/trash'
+  const [hubVisited, setHubVisited] = useState(location.pathname === HUB_PATH || location.pathname === '/files/personal' || Boolean(location.state?.workspaceHub))
+  const hubMode = hubVisited || location.pathname === HUB_PATH || location.pathname === '/files/personal' || Boolean(location.state?.workspaceHub)
+  useEffect(() => { if (location.pathname === HUB_PATH || location.pathname === '/files/personal' || location.state?.workspaceHub) setHubVisited(true) }, [location.pathname, location.state])
+  const panelSection: HubSection | null = location.pathname === '/files/personal' || (hubMode && (location.pathname === '/files' || location.pathname.startsWith('/files/folders/'))) ? 'mine' : location.pathname.startsWith('/files/received') ? 'received' : location.pathname.startsWith('/files/libraries') ? 'libraries' : null
   const received = location.pathname === '/files/received' || location.pathname.startsWith('/files/received/')
   const [accountOpen, setAccountOpen] = useState(false)
   const [collection, setCollection] = useState<CollectionKind | null>(null)
@@ -155,7 +167,7 @@ function FileBrowserLayout() {
       <div className="app-frame" ref={backgroundRef}>
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
         <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} compactTransfers={compactTransfers} accountOpen={accountOpen} collection={collection} />
-        <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision, libraryRevision, openCollection }} /></main>
+        <main className="workspace" id="workspace" tabIndex={-1}>{panelSection ? <WorkspacePanel section={panelSection}><Outlet context={{ revision, libraryRevision, openCollection, hubMode }} /></WorkspacePanel> : <Outlet context={{ revision, libraryRevision, openCollection, hubMode }} />}</main>
         <div className="workspace-dock" ref={setDockHost}>
           {compactTransfers && <TransferLauncher compact expanded={collection === "transfers"} onOpen={() => openCollection("transfers")} />}
           {!received&&<button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>}
@@ -320,7 +332,7 @@ function Navbar({ onOpenAccount, onOpenCollection, compactTransfers, accountOpen
   return (
     <>
     <header className="topbar">
-      <Link className="brand" to="/files" aria-label="HomeCloud"><span className="brand-mark"><Icon name="cloud" /><HolidayLogoDecorAuto /></span><span>HomeCloud</span></Link>
+      <Link className="brand" to={HUB_PATH} aria-label="HomeCloud"><span className="brand-mark"><Icon name="cloud" /><HolidayLogoDecorAuto /></span><span>HomeCloud</span></Link>
       <div className="spotlight-launcher-slot">
         <button
           className="global-search-launcher button button--ghost"

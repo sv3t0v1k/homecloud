@@ -1,3 +1,4 @@
+import { Icon } from '../ui/Icon'
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { ChevronDown, ChevronRight, Folder as FolderIcon, HardDrive, Plus, Search, RefreshCw, ShieldCheck } from 'lucide-react'
 import { ApiError } from '../api/errors'
@@ -54,12 +55,12 @@ function useLibraryList() {
   }
 }
 
-export function LibraryShelf() {
+export function LibraryShelf({showEmpty=false}:{showEmpty?:boolean}={}) {
   const { user } = useSession()
-  return user ? <LibraryShelfContent key={user.id} ownerId={String(user.id)} /> : null
+  return user ? <LibraryShelfContent key={user.id} ownerId={String(user.id)} showEmpty={showEmpty}/> : null
 }
 
-function LibraryShelfContent({ownerId}:{ownerId:string}) {
+function LibraryShelfContent({ownerId,showEmpty}:{ownerId:string;showEmpty:boolean}) {
   const { libraries, failed, retry } = useLibraryList()
   return <>
     <NfsAppendRecoveryShelf ownerId={ownerId}/>
@@ -67,8 +68,10 @@ function LibraryShelfContent({ownerId}:{ownerId:string}) {
     {failed ? <p className="inline-alert external-library-shelf-error">
       {listError} <button type="button" className="text-link" onClick={retry}>Повторить загрузку библиотек</button>
     </p> : null}
+    {showEmpty && !libraries && !failed ? <p role="status">Загружаем библиотеки…</p> : null}
+    {showEmpty && libraries?.length === 0 ? <div className="empty-state"><Icon name="server"/><h3>Нет доступных библиотек</h3><p>Здесь появятся подключённые хранилища, к которым у вас есть доступ.</p></div> : null}
     {libraries?.length ? <section className="external-library-shelf" aria-labelledby="external-library-shelf-title">
-      <h3 id="external-library-shelf-title">Библиотеки</h3>
+      <h3 id="external-library-shelf-title" className={showEmpty ? 'sr-only' : undefined}>Библиотеки</h3>
       <ul className="external-library-shelf__rows">
         {libraries.map(library => <LibraryMount key={library.id} library={library} />)}
       </ul>

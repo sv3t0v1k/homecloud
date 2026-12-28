@@ -16,6 +16,24 @@ import { publishSessionExpired } from './auth/sessionEvents'
 import { tokenStorage } from './auth/tokenStorage'
 
 describe('authentication UX', () => {
+  it('opens each workspace hub tile without merging sections or showing duplicate shelves', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    apiClient.defaults.adapter = async config => config.url === '/private-shares/incoming' ? response(config,{success:true,data:{items:[],nextCursor:null}}) : config.url === '/external-libraries' ? response(config,{success:true,data:[{id:'dev-library',name:'Архив',available:true}]}) : config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    renderApp('/files/home')
+    const user = userEvent.setup()
+    expect(await screen.findByRole('heading', { name: 'Хранилище' })).toBeVisible()
+    for (const [label, section] of [['Мои файлы','mine'],['Доступно мне','received'],['Библиотеки','libraries']]) {
+      await user.click(screen.getByRole('link', {name:new RegExp(label)}))
+      expect(document.querySelector(`[data-workspace-panel="${section}"]`)).toBeInTheDocument()
+      expect(document.querySelector('.workspace-glass-grid')).not.toBeInTheDocument()
+      if(section==='mine')expect(document.querySelector('.external-library-shelf')).not.toBeInTheDocument()
+      if(section==='libraries')expect(await screen.findByRole('link', {name:'Архив'})).toBeVisible()
+      await user.click(screen.getByRole('link', {name:'Хранилище'}))
+      expect(await screen.findByRole('heading', {name:'Хранилище'})).toBeVisible()
+    }
+  })
+
   it.each([['Избранное', 'Избранное', 'Сохраните нужное под рукой'], ['Недавние и история', 'Активность', 'Недавних просмотров пока нет']])('opens %s as a compact panel and preserves the workspace', async (launcher, title, empty) => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
@@ -346,7 +364,8 @@ describe('authentication UX', () => {
     }
     renderApp('/files/libraries')
     const user = userEvent.setup()
-    expect(await screen.findByRole('heading', { name: 'Мои файлы' })).toBeVisible()
+    expect(await screen.findByRole('heading', { name: /^Библиотеки$/ })).toBeVisible()
+    expect(await screen.findByText('Нет доступных библиотек')).toBeVisible()
     expect(screen.queryByRole('region', { name: 'Внешние библиотеки' })).toBeNull()
     await user.click(screen.getByRole('button', { name: 'Открыть аккаунт: Owner' }))
     await user.click(screen.getByRole('button', { name: 'Внешние библиотеки' }))
