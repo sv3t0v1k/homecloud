@@ -333,6 +333,29 @@ class CaptureActivationStateTests(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(w,'read_upload_config_bytes',side_effect=lambda path,*a,**k:Path(path).read_bytes()))
     def publish(self,proof=None):
         return w.publish_capture_activation(self.root,self.old,self.new,self.manifest,self.inventory,self.proof if proof is None else proof)
+    def test_reconstruct_previous_binding_only_exact_capture_pair(self):
+        reader='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES';writer='HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES'
+        raw='[{"protocol":"append-resumable-v1"}]'
+        backend={'environment':{'old-reader':'yes',reader:raw},'volumes':[]}
+        append={'environment':{'old-writer':'yes',writer:raw},'volumes':[]}
+        new={**self.new,'backend':backend,'append_writer':append,'path':str(self.overlay)}
+        new['payload']=(w.canonical({'services':{'backend':backend,'nfs-append-writer':append}})+'\n').encode('ascii')
+        new['sha256']=sha(new['payload'])
+        new_authority={'format':'external-libraries-parity-v3-capture-v1','local_profile_sha256':sha(self.local.read_bytes()),
+                       'nfs_profile_sha256':None,'nfs_append_profile_sha256':sha(self.profile.read_bytes()),
+                       'nfs_capture_capability_sha256':sha(self.pending.read_bytes()),'overlay_sha256':new['sha256']}
+        new['authority_sha256']=sha(w.canonical(new_authority).encode('ascii'))
+        expected={'services':{'backend':{'environment':{'old-reader':'yes'},'volumes':[]},'nfs-append-writer':{'environment':{'old-writer':'yes'},'volumes':[]}}}
+        snapshot=w.capture_activation_snapshot(self.root)
+        prior=w.reconstruct_capture_previous_binding(snapshot,new)
+        self.assertEqual(prior['payload'],(w.canonical(expected)+'\n').encode('ascii'))
+        self.assertEqual(prior['sha256'],sha(prior['payload']))
+        self.assertEqual(prior['backend'],expected['services']['backend']);self.assertEqual(prior['append_writer'],expected['services']['nfs-append-writer'])
+        self.assertEqual(new['backend']['environment'][reader],raw)
+        modified=json.loads(json.dumps({'backend':backend,'append_writer':append}))
+        modified['append_writer']['environment'][writer]='foreign'
+        with self.assertRaises(w.Refusal):w.reconstruct_capture_previous_binding(snapshot,{**new,**modified})
+        with self.assertRaises(w.Refusal):w.reconstruct_capture_previous_binding(snapshot,{**new,'payload':b'foreign'})
     def test_exact_retired_prior_and_interrupted_publication(self):
         writes=[]
         def interrupted(path,data,**kw):

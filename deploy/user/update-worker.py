@@ -10901,6 +10901,38 @@ def capture_activation_snapshot(root):
             'pending':read_upload_config_bytes(root/EXTERNAL_NFS_CAPTURE_PENDING_NAME,0o600,4096),
             'overlay':read_upload_config_bytes(root/EXTERNAL_OVERLAY_NAME,0o600,32768)}
 
+def reconstruct_capture_previous_binding(snapshot,new):
+    """Recover the preceding v3 plan from the freshly signed capture projection.
+    Only the exact equal pair of capability keys is removed. No old overlay is
+    read as trusted configuration; first admission compares with live old plan,
+    interrupted replay compares with the durable receipt.
+    """
+    import copy
+    reader='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES'
+    writer='HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES'
+    require(type(new) is dict and type(new.get('backend')) is dict and type(new.get('append_writer')) is dict
+            and type(new.get('payload')) is bytes and new['payload']==(canonical({'services':{'backend':new['backend'],
+            'nfs-append-writer':new['append_writer']}})+'\n').encode('ascii') and _nfs_sha(new['payload'])==new.get('sha256'),
+            'invalid signed NFS capture projection')
+    base=copy.deepcopy(new)
+    re,wr=base['backend'].get('environment'),base['append_writer'].get('environment')
+    require(type(re) is dict and type(wr) is dict and type(re.get(reader)) is str and bool(re[reader])
+            and re[reader]==wr.get(writer) and writer not in re and reader not in wr,
+            'invalid paired NFS capture projection')
+    authority={'format':'external-libraries-parity-v3-capture-v1','local_profile_sha256':_nfs_sha(snapshot['local']),
+               'nfs_profile_sha256':_nfs_sha(snapshot['nfs']),'nfs_append_profile_sha256':_nfs_sha(snapshot['append']),
+               'nfs_capture_capability_sha256':_nfs_sha(snapshot['pending']),'overlay_sha256':new['sha256']}
+    require(_nfs_sha(canonical(authority).encode('ascii'))==new.get('authority_sha256'),
+            'NFS capture projection authority differs')
+    del re[reader];del wr[writer]
+    base['payload']=(canonical({'services':{'backend':base['backend'],'nfs-append-writer':base['append_writer']}})+'\n').encode('ascii')
+    base['sha256']=_nfs_sha(base['payload'])
+    del authority['nfs_capture_capability_sha256']
+    authority.update(format='external-libraries-parity-v3',overlay_sha256=base['sha256'])
+    base['authority_sha256']=_nfs_sha(canonical(authority).encode('ascii'))
+    return base
+
+
 def capture_activation_state(snapshot,old,new,manifest,inventory,retired,*,prior=None):
     """Pure same-profile transition. Caller must independently prove retirement,
     stopped project and the actual native capability, not just parse a receipt.
