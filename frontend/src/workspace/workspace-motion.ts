@@ -5,12 +5,14 @@ type Box = { x: number; y: number; width: number; height: number }
 type Optic = { inset: string; background: string; transform: string; opacity: number }
 type Surface = {
   box: Box; background: string; border: string; borderColor: string; shadow: string
-  radius: string; backdrop: string; optics: Optic[]; transform: string
+  radius: string; backdrop: string; optics: Optic[]
 }
 type Flight = { cancel: (completeNavigation?: boolean) => void }
 let running: Flight | null = null
 
-const duration = 680
+const duration = 760
+const handoff = .68
+const neighborFade = 220
 const departure = 240
 const clamp = (n: number) => Math.min(1, Math.max(0, n))
 const smooth = (n: number) => { const t = clamp(n); return t * t * (3 - 2 * t) }
@@ -20,19 +22,21 @@ const mixBox = (a: Box, b: Box, n: number): Box => ({
   x: lerp(a.x, b.x, n), y: lerp(a.y, b.y, n), width: lerp(a.width, b.width, n), height: lerp(a.height, b.height, n),
 })
 
-/** All ink and geometry use this same clock. The text is never scaled, and
- * the destination begins revealing while the surface still moves. */
+/** All ink and geometry use the same clock. The text is never scaled
+ * or clipped; real ink begins revealing at the exact geometry handoff. */
 export function workspaceMotionFrame(t: number, opening: boolean) {
   const phase = clamp(t)
-  // Settle most of the geometry first. On the rightmost tile in particular,
-  // the panel's left edge must arrive before appreciable lettering appears.
-  // Optical motion continues as the content fades in; no second animation.
-  const geometry = smooth(phase / .77)
+  // Finish the actual shape before revealing the real, unmasked ink. This
+  // is the same clock, not a trailing timer or browser snapshot. In
+  // particular, avoid dynamically clipping a live backdrop-filter tile:
+  // Safari can retain that compositor clip even after CSS is restored.
+  const optical = clamp(phase / handoff)
   return {
-    geometry,
-    ink: range(phase, opening ? .64 : .62, .99),
-    siblings: range(phase, opening ? .30 : .48, .96),
-    light: Math.sin(Math.PI * phase) ** 2,
+    geometry: smooth(optical),
+    optical,
+    ink: range(phase, handoff, 1),
+    siblings: range(phase, opening ? .30 : .38, .88),
+    light: Math.sin(Math.PI * optical) ** 2,
   }
 }
 
@@ -52,7 +56,6 @@ function readSurface(el: HTMLElement): Surface {
     radius: style.borderRadius,
     backdrop: style.backdropFilter || style.getPropertyValue('-webkit-backdrop-filter') || 'none',
     optics,
-    transform: style.transform,
   }
 }
 
@@ -65,14 +68,26 @@ function otherInk(workspace: HTMLElement, surface: HTMLElement): HTMLElement[] {
   return [...workspace.querySelectorAll<HTMLElement>('.workspace-hub-heading, .workspace-hub-back, [data-workspace-tile]')].filter(el => el !== surface)
 }
 
-/** Fixed only for the flight, clipped to the actual scroll viewport.
- * This keeps the moving glass clear of both the header and mobile dock. */
-function place(el: HTMLElement, box: Box, workspace: HTMLElement) {
+/** Only this temporary viewport is clipped, at the scroll viewport's
+ * physical edges. Never animate a clip-path on the actual card or panel. */
+function place(stage: HTMLElement, el: HTMLElement, box: Box, workspace: HTMLElement) {
   const view = workspace.getBoundingClientRect()
-  const bleed = 34 // keep the edge lighting / natural shadow within the workspace
+  const x = Math.max(0, view.left)
+  const y = Math.max(0, view.top)
+  // Desktop main is content-height, not a viewport. On panel→hub its
+  // new height is only the tile row: clipping there would guillotine the
+  // moving panel's bottom before its geometry contracted. The mobile
+  // main, in contrast, is the actual scroll viewport above the dock.
+  const scrollViewport = /^(auto|scroll|hidden|clip)$/.test(getComputedStyle(workspace).overflowY)
+  const bottom = scrollViewport ? Math.min(innerHeight, view.bottom) : innerHeight
+  Object.assign(stage.style, {
+    left: `${x}px`, top: `${y}px`,
+    width: `${Math.max(1, Math.min(innerWidth, view.right) - x)}px`,
+    height: `${Math.max(1, bottom - y)}px`,
+  })
   Object.assign(el.style, {
-    left: `${box.x}px`, top: `${box.y}px`, width: `${Math.max(1, box.width)}px`, height: `${Math.max(1, box.height)}px`,
-    clipPath: `inset(${Math.max(-bleed, view.top - box.y)}px ${Math.max(-bleed, box.x + box.width - view.right)}px ${Math.max(-bleed, box.y + box.height - view.bottom)}px ${Math.max(-bleed, view.left - box.x)}px)`,
+    left: `${box.x - x}px`, top: `${box.y - y}px`,
+    width: `${Math.max(1, box.width)}px`, height: `${Math.max(1, box.height)}px`,
   })
 }
 
@@ -87,10 +102,10 @@ function pauseAnimation(el: HTMLElement, keyframes: Keyframe[]) {
  * Use the real route's components for both sides. Departing ink fades on
  * its original, still-mounted surface; once it is transparent we transfer
  * that exact empty chrome to a single temporary DOM element. The actual
- * route then mounts behind it and the destination ink reveals through its
- * moving bounds. A single paint swaps the finished chrome back to the real
- * component. Unlike native view-transition snapshots this has one border
- * and does not depend on WebKit reconstructing incoming named layers.
+ * route then mounts hidden. A single paint swaps the finished chrome back
+ * to the exact real component, whose ink continues appearing on the same
+ * clock. No live backdrop-filter tile has its mask, transform, background,
+ * or border changed. This avoids persistent Safari compositor clipping.
  */
 export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile', navigate: () => void) {
   running?.cancel()
@@ -108,6 +123,7 @@ export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile
   const root = document.documentElement
   const originalStyles = new Map<HTMLElement, Map<string, { value: string; priority: string }>>()
   const animations: Animation[] = []
+  let stage: HTMLDivElement | null = null
   let surface: HTMLDivElement | null = null
   let target: HTMLElement | null = null
   let frame = 0
@@ -126,28 +142,24 @@ export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile
   const opacity = (elements: HTMLElement[], value: number) => {
     for (const el of elements) setStyle(el, 'opacity', String(value))
   }
-  // Neighbor cards can emerge while the one glass body contracts, but
-  // never draw their own rim THROUGH its translucent interior.
-  const revealNeighbors = (elements: HTMLElement[], value: number, moving: Box, arrival: Box) => {
-    opacity(elements, value)
+  // Neighbor cards emerge only once their entire shape is clear of the
+  // contracting volume. Each gets a full, uninterrupted opacity ramp; not
+  // a clipped rectangle or a sudden jump from the common phase value.
+  const neighborRelease = new Map<HTMLElement, number>()
+  const revealNeighbors = (elements: HTMLElement[], value: number, moving: Box, now: number) => {
     for (const el of elements) {
-      if (!el.matches('[data-workspace-tile]')) continue
+      if (!el.matches('[data-workspace-tile]')) { setStyle(el, 'opacity', String(value)); continue }
       const r = el.getBoundingClientRect()
       const overlapX = Math.min(r.right, moving.x + moving.width) - Math.max(r.left, moving.x)
       const overlapY = Math.min(r.bottom, moving.y + moving.height) - Math.max(r.top, moving.y)
-      if (overlapX <= 0 || overlapY <= 0) { setStyle(el, 'clip-path', 'none'); continue }
-      const dx = (r.x + r.width / 2) - (arrival.x + arrival.width / 2)
-      const dy = (r.y + r.height / 2) - (arrival.y + arrival.height / 2)
-      const bleed = -30
-      let top = bleed, right = bleed, bottom = bleed, left = bleed
-      if (Math.abs(dx) >= Math.abs(dy)) {
-        if (dx > 0) left = Math.min(r.width, Math.max(0, moving.x + moving.width - r.left + 1))
-        else right = Math.min(r.width, Math.max(0, r.right - moving.x + 1))
-      } else {
-        if (dy > 0) top = Math.min(r.height, Math.max(0, moving.y + moving.height - r.top + 1))
-        else bottom = Math.min(r.height, Math.max(0, r.bottom - moving.y + 1))
+      if (overlapX > 0 && overlapY > 0) {
+        neighborRelease.delete(el)
+        setStyle(el, 'opacity', '0')
+        continue
       }
-      setStyle(el, 'clip-path', `inset(${top}px ${right}px ${bottom}px ${left}px)`)
+      if (!neighborRelease.has(el)) neighborRelease.set(el, now)
+      const released = neighborRelease.get(el)!
+      setStyle(el, 'opacity', String(smooth((now - released) / neighborFade)))
     }
   }
   const commit = () => {
@@ -166,7 +178,7 @@ export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile
       window.clearTimeout(timer)
       observer?.disconnect()
       for (const animation of animations) animation.cancel()
-      surface?.remove()
+      stage?.remove()
       if (target) delete target.dataset.workspaceMotionTarget
       for (const [el, properties] of originalStyles) {
         for (const [property, { value, priority }] of properties) {
@@ -213,15 +225,18 @@ export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile
   function exchange() {
     if (!source || !workspace || !source.isConnected) { interrupt(); return }
     const from = readSurface(source)
+    stage = document.createElement('div')
+    stage.className = 'workspace-motion-stage'
+    stage.setAttribute('aria-hidden', 'true')
+    stage.inert = true
     surface = document.createElement('div')
     surface.className = 'workspace-motion-surface'
-    surface.setAttribute('aria-hidden', 'true')
-    surface.inert = true
+    stage.append(surface)
     Object.assign(surface.style, {
       background: from.background, border: from.border, borderRadius: from.radius,
       boxShadow: from.shadow, backdropFilter: from.backdrop, webkitBackdropFilter: from.backdrop,
     })
-    place(surface, from.box, workspace)
+    place(stage, surface, from.box, workspace)
     // Its own two optical planes are copied from computed styles, not cloned
     // file nodes or browser images. They are still painted inside one rim.
     const optics = [document.createElement('div'), document.createElement('div')]
@@ -235,7 +250,7 @@ export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile
     const light = document.createElement('div')
     light.className = 'workspace-motion-light'
     surface.append(light)
-    workspace.append(surface)
+    workspace.append(stage)
     root.dataset.workspacePhase = 'mount'
     commit()
     // Keep the entire destination in normal document flow. The provider may
@@ -254,7 +269,6 @@ export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile
       const to = readSurface(el)
       const nextInk = selectedInk(el)
       const nextNeighbors = otherInk(workspace, el)
-      setStyle(el, 'transform', to.transform)
       el.dataset.workspaceMotionTarget = 'true'
       opacity(nextInk, 0)
       opacity(nextNeighbors, 0)
@@ -277,10 +291,11 @@ export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile
         Object.assign(optic.style, { inset: s.inset, background: s.background, transform: s.transform, opacity: String(opening ? s.opacity : 0) })
       }
       let tracked = to.box
+      let handedOff = false
       let previous = performance.now()
       const start = previous
       function animate(now: number) {
-        if (settled || !surface || !target?.isConnected || !workspace?.isConnected) { interrupt(); return }
+        if (settled || !surface || !stage || !target?.isConnected || !workspace?.isConnected) { interrupt(); return }
         const t = clamp((now - start) / duration)
         const motion = workspaceMotionFrame(t, opening)
         const bounds = target.getBoundingClientRect()
@@ -289,21 +304,28 @@ export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile
         const actual = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }
         tracked = mixBox(tracked, actual, 1 - Math.exp(-Math.max(0, now - previous) / 55))
         previous = now
-        const box = mixBox(from.box, t === 1 ? actual : tracked, motion.geometry)
-        place(surface, box, workspace)
-        shellAnimation.currentTime = t * duration
-        light.style.opacity = String(motion.light)
-        light.style.backgroundPosition = `${lerp(opening ? 105 : -25, opening ? -25 : 105, motion.geometry)}% 50%`
-        for (const [index, optic] of optics.entries()) {
-          const s = tile.optics[index]
-          if (s) optic.style.opacity = String(s.opacity * (opening ? 1 - motion.geometry : motion.geometry))
+        const box = mixBox(from.box, motion.geometry === 1 ? actual : tracked, motion.geometry)
+        if (!handedOff) {
+          place(stage, surface, box, workspace)
+          shellAnimation.currentTime = motion.optical * duration
+          light.style.opacity = String(motion.light)
+          light.style.backgroundPosition = `${lerp(opening ? 105 : -25, opening ? -25 : 105, motion.geometry)}% 50%`
+          for (const [index, optic] of optics.entries()) {
+            const s = tile.optics[index]
+            if (s) optic.style.opacity = String(s.opacity * (opening ? 1 - motion.geometry : motion.geometry))
+          }
+          if (motion.geometry === 1) {
+            // The final surface matches the actual target. Swap in one
+            // paint while the real ink is still at zero opacity. No
+            // temporary clipping, backdrop, border, or transform on it.
+            stage.remove()
+            delete target.dataset.workspaceMotionTarget
+            root.dataset.workspacePhase = 'reveal'
+            handedOff = true
+          }
         }
-        // Only reveal ink lying inside the moving contour. Its own pixels
-        // and layout are unchanged; nothing is enlarged or distorted.
-        const radiusNow = parseFloat(getComputedStyle(surface).borderTopLeftRadius) || 0
-        setStyle(target, 'clip-path', `inset(${Math.max(0, box.y - actual.y)}px ${Math.max(0, actual.x + actual.width - box.x - box.width)}px ${Math.max(0, actual.y + actual.height - box.y - box.height)}px ${Math.max(0, box.x - actual.x)}px round ${radiusNow}px)`)
         opacity(nextInk, motion.ink)
-        revealNeighbors(nextNeighbors, motion.siblings, box, actual)
+        revealNeighbors(nextNeighbors, motion.siblings, box, now)
         if (t < 1) frame = requestAnimationFrame(animate)
         else flight.cancel()
       }

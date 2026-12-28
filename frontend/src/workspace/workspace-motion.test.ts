@@ -12,7 +12,7 @@ describe('workspace motion timing', () => {
       expect(current.siblings).toBeGreaterThanOrEqual(previous.siblings)
       expect(current.light).toBeGreaterThanOrEqual(0)
       expect(current.light).toBeLessThanOrEqual(1)
-      if (current.ink > .1) expect(current.geometry).toBeGreaterThan(.94)
+      if (current.ink > 0) expect(current.geometry).toBe(1)
       previous = current
     }
     expect(previous.geometry).toBe(1)

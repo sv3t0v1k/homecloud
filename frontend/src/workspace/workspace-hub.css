@@ -45,13 +45,17 @@
 @media(max-width:900px){.workspace-glass-panel{max-block-size:none;min-block-size:0;overflow:visible;scrollbar-gutter:auto}.workspace-glass-grid{gap:10px}.workspace-glass-relief{width:76px;height:76px}.workspace-glass-core{width:58px;height:58px}.workspace-glass-copy strong{font-size:19px}}
 @media(max-width:600px){.workspace-hub-heading{margin-bottom:13px}.workspace-glass-grid{grid-template-columns:1fr;gap:11px}.workspace-glass-tile{min-height:112px;height:112px;padding:15px;justify-content:center;border-radius:20px}.workspace-glass-relief{width:65px;height:65px;top:50%;left:10px;right:auto;transform:translateY(-50%)}.workspace-glass-core{width:50px;height:50px;border-radius:17px}.workspace-glass-core svg{width:25px;height:25px}.workspace-glass-copy{padding-left:70px;padding-right:37px}.workspace-glass-copy strong{font-size:19px}.workspace-glass-copy small{font-size:11px}.workspace-glass-arrow{top:50%;bottom:auto;transform:translateY(-50%);right:13px}.workspace-glass-panel{border-radius:20px;padding:10px}.workspace-hub-back{margin-bottom:5px}}
 /* The transition has ONE glass border painted by the moving DOM surface.
-   Only real content is faded; no browser screenshots or scaled lettering.
-   The ordinary tile, its hover and the header remain untouched at rest. */
+   Only real content is faded; no snapshots or scaled lettering. Never clip
+   a live glass tile (Safari can retain the compositor mask after cleanup). */
 html[data-workspace-phase="mount"] :is(.workspace-hub,.workspace-panel-shell) { visibility:hidden; }
 html[data-workspace-phase="arrive"] :is(.workspace-hub,.workspace-panel-shell),
+html[data-workspace-phase="reveal"] :is(.workspace-hub,.workspace-panel-shell),
 html[data-workspace-phase="depart"] .workspace-panel-content { pointer-events:none; }
+.workspace-motion-stage {
+  position:fixed; overflow:hidden; z-index:1; pointer-events:none;
+}
 .workspace-motion-surface {
-  position:fixed; z-index:1; pointer-events:none; isolation:isolate; box-sizing:border-box;
+  position:absolute; pointer-events:none; isolation:isolate; box-sizing:border-box;
   overflow:hidden; padding:0; margin:0; min-width:0; min-height:0;
   background-repeat:no-repeat; transition:none!important; will-change:left,top,width,height,border-radius;
 }
@@ -61,12 +65,9 @@ html[data-workspace-phase="depart"] .workspace-panel-content { pointer-events:no
   background:linear-gradient(112deg,transparent 15%,rgb(209 247 142 / 9%) 35%,rgb(249 255 216 / 54%) 45%,rgb(224 251 154 / 24%) 51%,transparent 67%);
   background-size:240% 125%; background-position:105% 50%;
 }
-[data-workspace-motion-target] {
-  position:relative; z-index:2; background:none!important; border-color:transparent!important;
-  box-shadow:none!important; outline:none!important; backdrop-filter:none!important;
-  -webkit-backdrop-filter:none!important; transition:none!important;
-}
-[data-workspace-motion-target]::before,[data-workspace-motion-target]::after { visibility:hidden; }
+/* Hiding only the actual destination is deliberate. Do not remove or add
+   its backdrop-filter, transform, outline, background or clipping layer. */
+[data-workspace-motion-target] { visibility:hidden!important; }
 @media(prefers-reduced-transparency:reduce),(forced-colors:active) {
   .workspace-motion-light,.workspace-motion-optic { display:none; }
 }
