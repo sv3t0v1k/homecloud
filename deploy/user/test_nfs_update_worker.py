@@ -310,6 +310,73 @@ class NfsActivationEntryTests(unittest.TestCase):
         self.assertFalse(overlay.exists());runtime.assert_not_called()
 
 
+class CaptureActivationStateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
+        self.profile=self.root/'external-libraries-nfs-append.json';self.pending=self.root/'external-libraries-nfs-capture.pending.json'
+        self.active=self.root/'external-libraries-nfs-capture.json';self.overlay=self.root/'external-libraries.compose.json'
+        self.journal=self.root/'external-libraries-nfs-capture.activation.json'
+        self.local=self.root/'external-libraries.json'
+        self.profile.write_bytes(b'v3-profile');self.overlay.write_bytes(b'old overlay');self.local.write_bytes(b'local profile')
+        self.capability=(w.canonical({'format':'homecloud-nfs-capture-capability-v1','profileSha256':sha(self.profile.read_bytes()),'sourceIdentity':'nfs-append-v1:'+'b'*64,'allocation':'native-fallocate-statx-v1'})+'\n').encode('ascii');self.pending.write_bytes(self.capability)
+        inventory=b'inventory';self.inventory=inventory;self.manifest='d'*64
+        old_payload=b'old overlay';new_payload=b'new overlay';ssd={'mode':'on'}
+        prior={'format':'external-libraries-parity-v3','local_profile_sha256':sha(self.local.read_bytes()),'nfs_profile_sha256':None,
+               'nfs_append_profile_sha256':sha(self.profile.read_bytes()),'overlay_sha256':sha(old_payload)}
+        self.old={'payload':old_payload,'sha256':sha(old_payload),'authority_sha256':sha(w.canonical(prior).encode('ascii')),'ssd':ssd,'append_writer':{}}
+        next_authority={**prior,'format':'external-libraries-parity-v3-capture-v1','nfs_capture_capability_sha256':sha(self.pending.read_bytes()),'overlay_sha256':sha(new_payload)}
+        self.new={'payload':new_payload,'sha256':sha(new_payload),'authority_sha256':sha(w.canonical(next_authority).encode('ascii')),'ssd':ssd,'append_writer':{}}
+        self.proof={'format':w._APPEND_GENERATION_FORMAT,'phase':'retired','generationId':'11111111-1111-4111-8111-111111111111',
+                   'bootId':'22222222-2222-4222-8222-222222222222','containerId':'a'*64,'sourceIdentity':'nfs-append-v1:'+'b'*64,
+                   'authoritySha256':self.old['authority_sha256'],'startedAt':'2026-12-28T01:00:00Z','cgroup':'/docker/'+'a'*64}
+        self.stack=contextlib.ExitStack();self.addCleanup(self.stack.close)
+        self.stack.enter_context(mock.patch.object(w,'read_upload_config_bytes',side_effect=lambda path,*a,**k:Path(path).read_bytes()))
+    def publish(self,proof=None):
+        return w.publish_capture_activation(self.root,self.old,self.new,self.manifest,self.inventory,self.proof if proof is None else proof)
+    def test_exact_retired_prior_and_interrupted_publication(self):
+        writes=[]
+        def interrupted(path,data,**kw):
+            writes.append(path)
+            if path==self.overlay:raise OSError('fixture')
+            path.write_bytes(data)
+        with mock.patch.object(w,'write_private_file',side_effect=interrupted):
+            with self.assertRaises(OSError):self.publish()
+        self.assertEqual(writes,[self.journal,self.active,self.overlay])
+        self.assertEqual(self.profile.read_bytes(),b'v3-profile');self.assertEqual(self.overlay.read_bytes(),b'old overlay')
+        journal=self.journal.read_bytes();writes.clear()
+        def complete(path,data,**kw):writes.append(path);path.write_bytes(data)
+        with mock.patch.object(w,'write_private_file',side_effect=complete):
+            result=self.publish();self.assertEqual(writes,[self.overlay]);writes.clear()
+            self.assertEqual(self.publish(),result);self.assertEqual(writes,[])
+        self.assertEqual(journal,self.journal.read_bytes());self.assertEqual(self.overlay.read_bytes(),self.new['payload'])
+        self.assertEqual(self.active.read_bytes(),self.pending.read_bytes())
+        self.assertEqual(result['retired_generation_sha256'],sha(w.canonical(self.proof).encode('ascii')))
+    def test_changed_authority_and_unretired_proof_never_publishes(self):
+        for proof in (dict(self.proof,phase='active'),dict(self.proof,authoritySha256='0'*64),dict(self.proof,sourceIdentity='nfs-append-v1:'+'c'*64)):
+            with mock.patch.object(w,'write_private_file') as write:
+                with self.assertRaises(w.Refusal):self.publish(proof)
+                write.assert_not_called()
+        for path in (self.local,self.profile,self.pending,self.overlay):
+            initial=path.read_bytes();path.write_bytes(b'changed')
+            try:
+                with mock.patch.object(w,'write_private_file') as write:
+                    with self.assertRaises(w.Refusal):self.publish()
+                    write.assert_not_called()
+            finally:path.write_bytes(initial)
+    def test_partial_never_accepts_foreign_receipt_or_unjournaled_overlay(self):
+        self.active.write_bytes(self.capability);self.overlay.write_bytes(self.new['payload'])
+        with mock.patch.object(w,'write_private_file') as write:
+            with self.assertRaises(w.Refusal):self.publish()
+            write.assert_not_called()
+        self.active.unlink();self.overlay.write_bytes(self.old['payload'])
+        with mock.patch.object(w,'write_private_file',side_effect=lambda path,data,**kw:path.write_bytes(data) if path!=self.overlay else (_ for _ in ()).throw(OSError('fixture'))):
+            with self.assertRaises(OSError):self.publish()
+        self.active.write_bytes(b'foreign')
+        with mock.patch.object(w,'write_private_file') as write:
+            with self.assertRaises(w.Refusal):self.publish()
+            write.assert_not_called()
+
+
 class NfsRecoveryReceiptTests(unittest.TestCase):
     def setUp(self):
         self.identity={'channel':'test','manifest_sha256':'d'*64}

@@ -10891,6 +10891,99 @@ def publish_append_activation(root,binding,manifest,inventory,*,old_overlay=_NFS
     return receipt
 
 
+CAPTURE_ACTIVATION_FORMAT='homecloud-nfs-capture-activation-v1'
+
+def capture_activation_snapshot(root):
+    return {'local':_nfs_read_optional(root/EXTERNAL_PROFILE_NAME,16384),
+            'nfs':_nfs_read_optional(root/EXTERNAL_NFS_PROFILE_NAME,16384),
+            'append':read_upload_config_bytes(root/EXTERNAL_NFS_APPEND_PROFILE_NAME,0o600,16384),
+            'active':_nfs_read_optional(root/EXTERNAL_NFS_CAPTURE_PROFILE_NAME,4096),
+            'pending':read_upload_config_bytes(root/EXTERNAL_NFS_CAPTURE_PENDING_NAME,0o600,4096),
+            'overlay':read_upload_config_bytes(root/EXTERNAL_OVERLAY_NAME,0o600,32768)}
+
+def capture_activation_state(snapshot,old,new,manifest,inventory,retired,*,prior=None):
+    """Pure same-profile transition. Caller must independently prove retirement,
+    stopped project and the actual native capability, not just parse a receipt.
+    """
+    require(type(snapshot) is dict and set(snapshot)=={'local','nfs','append','active','pending','overlay'}
+            and all(type(snapshot[k]) is bytes for k in ('append','pending','overlay'))
+            and all(snapshot[k] is None or type(snapshot[k]) is bytes for k in ('local','nfs','active'))
+            and type(manifest) is str and HASH.fullmatch(manifest) and type(inventory) is bytes,
+            'NFS capture activation authority unavailable')
+    require(snapshot['active'] is None or snapshot['active']==snapshot['pending'],'approved NFS capture capability is immutable')
+    retired=validate_append_generation_receipt(retired)
+    try:capability=json.loads(snapshot['pending'],object_pairs_hook=unique_upload_json)
+    except (ValueError,TypeError,UnicodeError,RecursionError) as error:raise Refusal('invalid NFS capture capability') from error
+    require(type(capability) is dict and set(capability)=={'format','profileSha256','sourceIdentity','allocation'}
+            and capability=={'format':'homecloud-nfs-capture-capability-v1','profileSha256':_nfs_sha(snapshot['append']),
+                             'sourceIdentity':retired['sourceIdentity'],'allocation':'native-fallocate-statx-v1'}
+            and snapshot['pending']==(canonical(capability)+'\n').encode('ascii'),
+            'NFS capture capability is not the retired writer source')
+    require(all(type(b) is dict and 'append_writer' in b and type(b.get('payload')) is bytes
+                and _nfs_sha(b['payload'])==b.get('sha256') for b in (old,new))
+            and old.get('ssd')==new.get('ssd') and type(old.get('ssd')) is dict
+            and old['ssd'].get('mode')=='on' and old['sha256']!=new['sha256'],
+            'NFS capture requires distinct exact paired overlay and unchanged SSD contract')
+    authority={'format':'external-libraries-parity-v3','local_profile_sha256':_nfs_sha(snapshot['local']),
+               'nfs_profile_sha256':_nfs_sha(snapshot['nfs']),'nfs_append_profile_sha256':_nfs_sha(snapshot['append']),
+               'overlay_sha256':old['sha256']}
+    expected_old=_nfs_sha(canonical(authority).encode('ascii'))
+    authority.update(format='external-libraries-parity-v3-capture-v1',nfs_capture_capability_sha256=_nfs_sha(snapshot['pending']),
+                     overlay_sha256=new['sha256'])
+    expected_new=_nfs_sha(canonical(authority).encode('ascii'))
+    require(old.get('authority_sha256')==expected_old and new.get('authority_sha256')==expected_new
+            and retired['phase']=='retired' and retired['authoritySha256']==expected_old,
+            'NFS capture activation requires exact old retired authority')
+    receipt={'format':CAPTURE_ACTIVATION_FORMAT,'manifest_sha256':manifest,'inventory_sha256':_nfs_sha(inventory),
+             'ssd_contract_sha256':_nfs_sha(canonical(old['ssd']).encode('ascii')),
+             'local_profile_sha256':_nfs_sha(snapshot['local']),'nfs_profile_sha256':_nfs_sha(snapshot['nfs']),
+             'append_profile_sha256':_nfs_sha(snapshot['append']),'capability_sha256':_nfs_sha(snapshot['pending']),
+             'old_overlay_sha256':old['sha256'],'old_authority_sha256':expected_old,
+             'new_overlay_sha256':new['sha256'],'new_authority_sha256':expected_new,
+             'retired_generation_id':retired['generationId'],'retired_generation_sha256':_nfs_sha(canonical(retired).encode('ascii'))}
+    require(prior is None or prior==receipt,'NFS capture activation intent changed')
+    if snapshot['active'] is None:
+        require(snapshot['overlay']==old['payload'],'unqualified NFS capture previous overlay')
+        state='before'
+    else:
+        require(prior is not None,'unowned NFS capture publication')
+        if snapshot['overlay']==old['payload']:state='capability'
+        else:
+            require(snapshot['overlay']==new['payload'],'unqualified NFS capture overlay')
+            state='complete'
+    return receipt,state
+
+def publish_capture_activation(root,old,new,manifest,inventory,retired):
+    """Publish only exact root capability and overlay with durable replay.
+    Never change v3 approval, writer processes or remove the intent here.
+    """
+    journal=root/EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME
+    raw=_nfs_read_optional(journal,8192)
+    prior=json.loads(raw,object_pairs_hook=unique_upload_json) if raw is not None else None
+    if raw is not None:require(type(prior) is dict and raw==(canonical(prior)+'\n').encode('ascii'),'invalid NFS capture activation journal')
+    receipt,state=capture_activation_state(capture_activation_snapshot(root),old,new,manifest,inventory,retired,prior=prior)
+    expected=(canonical(receipt)+'\n').encode('ascii')
+    if prior is None:
+        require(not _nfs_profile_present(journal),'unexpected NFS capture activation journal')
+        write_private_file(journal,expected,gid=ROOT_GID)
+    def recheck():
+        require(read_upload_config_bytes(journal,0o600,8192)==expected,'NFS capture activation journal changed')
+        snap=capture_activation_snapshot(root)
+        checked,step=capture_activation_state(snap,old,new,manifest,inventory,retired,prior=receipt)
+        require(checked==receipt,'NFS capture activation scope changed')
+        return snap,step
+    snap,state=recheck()
+    if state=='before':
+        write_private_file(root/EXTERNAL_NFS_CAPTURE_PROFILE_NAME,snap['pending'],gid=ROOT_GID)
+        snap,state=recheck()
+        require(state in ('capability','complete'),'NFS capture capability publication incomplete')
+    if state=='capability':
+        write_private_file(root/EXTERNAL_OVERLAY_NAME,new['payload'],gid=ROOT_GID)
+        snap,state=recheck()
+    require(state=='complete','NFS capture activation incomplete')
+    return receipt
+
+
 def start_registered_append_writer(config,deps,installed,project,binding):
     require('append_writer' in binding,'no signed NFS append writer plan')
     directory=append_ledger_directory(create=True);journal=directory/'retirement.pending.json'
