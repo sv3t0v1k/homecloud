@@ -44,86 +44,31 @@
 .workspace-glass-panel .files-page { min-height:0; margin:0;padding:0; }.workspace-glass-panel .files-page-header { margin-top:0; }.workspace-glass-panel .page-heading h2 { font-size:clamp(24px,2.8vw,32px); }
 @media(max-width:900px){.workspace-glass-panel{max-block-size:none;min-block-size:0;overflow:visible;scrollbar-gutter:auto}.workspace-glass-grid{gap:10px}.workspace-glass-relief{width:76px;height:76px}.workspace-glass-core{width:58px;height:58px}.workspace-glass-copy strong{font-size:19px}}
 @media(max-width:600px){.workspace-hub-heading{margin-bottom:13px}.workspace-glass-grid{grid-template-columns:1fr;gap:11px}.workspace-glass-tile{min-height:112px;height:112px;padding:15px;justify-content:center;border-radius:20px}.workspace-glass-relief{width:65px;height:65px;top:50%;left:10px;right:auto;transform:translateY(-50%)}.workspace-glass-core{width:50px;height:50px;border-radius:17px}.workspace-glass-core svg{width:25px;height:25px}.workspace-glass-copy{padding-left:70px;padding-right:37px}.workspace-glass-copy strong{font-size:19px}.workspace-glass-copy small{font-size:11px}.workspace-glass-arrow{top:50%;bottom:auto;transform:translateY(-50%);right:13px}.workspace-glass-panel{border-radius:20px;padding:10px}.workspace-hub-back{margin-bottom:5px}}
-/* Each selected surface is captured as one real shared element. Other cards
-   fade separately; the root snapshot is not crossfaded (header stays stable). */
-html[data-workspace-morph] [data-workspace-tile="mine"]{view-transition-name:hc-hub-mine}
-html[data-workspace-morph] [data-workspace-tile="received"]{view-transition-name:hc-hub-received}
-html[data-workspace-morph] [data-workspace-tile="libraries"]{view-transition-name:hc-hub-libraries}
-html[data-workspace-morph="mine"] :is([data-workspace-tile="mine"],[data-workspace-panel="mine"]),html[data-workspace-morph="received"] :is([data-workspace-tile="received"],[data-workspace-panel="received"]),html[data-workspace-morph="libraries"] :is([data-workspace-tile="libraries"],[data-workspace-panel="libraries"]){view-transition-name:hc-hub-surface}
-html[data-workspace-morph]::view-transition-old(root){display:none}html[data-workspace-morph]::view-transition-new(root){animation:none}
-/* Keep the optical shell and the actual lettering in separate snapshot layers.
-   The shell can deform continuously without scaling text or icons. */
-html[data-workspace-morph="mine"] [data-workspace-tile="mine"] .workspace-glass-relief,html[data-workspace-morph="received"] [data-workspace-tile="received"] .workspace-glass-relief,html[data-workspace-morph="libraries"] [data-workspace-tile="libraries"] .workspace-glass-relief{view-transition-name:hc-hub-icon}
-html[data-workspace-morph="mine"] [data-workspace-tile="mine"] .workspace-glass-copy,html[data-workspace-morph="received"] [data-workspace-tile="received"] .workspace-glass-copy,html[data-workspace-morph="libraries"] [data-workspace-tile="libraries"] .workspace-glass-copy{view-transition-name:hc-hub-copy}
-html[data-workspace-morph="mine"] [data-workspace-tile="mine"] .workspace-glass-arrow,html[data-workspace-morph="received"] [data-workspace-tile="received"] .workspace-glass-arrow,html[data-workspace-morph="libraries"] [data-workspace-tile="libraries"] .workspace-glass-arrow{view-transition-name:hc-hub-arrow}
-html[data-workspace-morph] .workspace-panel-content{view-transition-name:hc-hub-content;min-width:0}
-html[data-workspace-morph] .workspace-hub-heading{view-transition-name:hc-hub-heading}
-html[data-workspace-morph] .workspace-hub-back{view-transition-name:hc-hub-back}
-html[data-workspace-morph]::view-transition-old(hc-hub-heading),html[data-workspace-morph]::view-transition-old(hc-hub-back){animation:hub-ink-out 155ms ease both}
-html[data-workspace-morph]::view-transition-new(hc-hub-back){animation:hub-ink-in 220ms 450ms ease both}
-html[data-workspace-morph]::view-transition-new(hc-hub-heading){animation:hub-ink-in 240ms 610ms ease both}
-
-/* A single synthetic glass surface bridges the two real snapshots.  Keeping
-   the old and new rectangular photographs superposed creates two borders;
-   the middle of the motion instead belongs to this one fluid, lit surface. */
-html[data-workspace-morph]::view-transition-group(hc-hub-surface){animation-duration:650ms;animation-timing-function:cubic-bezier(.27,.58,.13,1);animation-fill-mode:both;z-index:4}
-html[data-workspace-direction="close"]::view-transition-group(hc-hub-surface){animation-delay:170ms;animation-duration:610ms}
-html[data-workspace-morph]::view-transition-image-pair(hc-hub-surface){
-  box-sizing:border-box;overflow:hidden;border-radius:25px;isolation:isolate;
-  border:1.5px solid transparent;
-  background-image:linear-gradient(112deg,transparent 17%,rgb(209 247 142 / 5%) 31%,rgb(249 255 216 / 66%) 43%,rgb(224 251 154 / 30%) 47%,transparent 62%),radial-gradient(ellipse at 12% 0%,rgb(211 246 140 / 30%),transparent 65%),linear-gradient(145deg,rgb(53 71 32 / 78%),rgb(22 28 16 / 94%));
-  background-size:240% 125%,100% 100%,100% 100%;background-repeat:no-repeat;
-  background-position:105% 50%,center,center;
-  -webkit-backdrop-filter:blur(16px) saturate(155%);backdrop-filter:blur(16px) saturate(155%);
-  animation:hub-liquid-shell 760ms linear both;
+/* The transition has ONE glass border painted by the moving DOM surface.
+   Only real content is faded; no browser screenshots or scaled lettering.
+   The ordinary tile, its hover and the header remain untouched at rest. */
+html[data-workspace-phase="mount"] :is(.workspace-hub,.workspace-panel-shell) { visibility:hidden; }
+html[data-workspace-phase="arrive"] :is(.workspace-hub,.workspace-panel-shell),
+html[data-workspace-phase="depart"] .workspace-panel-content { pointer-events:none; }
+.workspace-motion-surface {
+  position:fixed; z-index:1; pointer-events:none; isolation:isolate; box-sizing:border-box;
+  overflow:hidden; padding:0; margin:0; min-width:0; min-height:0;
+  background-repeat:no-repeat; transition:none!important; will-change:left,top,width,height,border-radius;
 }
-@property --hub-close-optics { syntax: '<number>'; initial-value: 0; inherits: false; }
-html[data-workspace-direction="close"]::view-transition-image-pair(hc-hub-surface){
-  /* The destination card is translucent. Fade the synthetic glass itself,
-     not just the snapshot above it, before handing it back to the real DOM. */
-  background-image:linear-gradient(112deg,transparent 17%,rgb(209 247 142 / calc(.05 * var(--hub-close-optics))) 31%,rgb(249 255 216 / calc(.66 * var(--hub-close-optics))) 43%,rgb(224 251 154 / calc(.30 * var(--hub-close-optics))) 47%,transparent 62%),radial-gradient(ellipse at 12% 0%,rgb(211 246 140 / calc(.30 * var(--hub-close-optics))),transparent 65%),linear-gradient(145deg,rgb(53 71 32 / calc(.78 * var(--hub-close-optics))),rgb(22 28 16 / calc(.94 * var(--hub-close-optics))));
-  animation:hub-liquid-shell-close 920ms linear both;
+.workspace-motion-optic { position:absolute; pointer-events:none; border-radius:inherit; }
+.workspace-motion-light {
+  position:absolute; inset:0; pointer-events:none; border-radius:inherit; opacity:0;
+  background:linear-gradient(112deg,transparent 15%,rgb(209 247 142 / 9%) 35%,rgb(249 255 216 / 54%) 45%,rgb(224 251 154 / 24%) 51%,transparent 67%);
+  background-size:240% 125%; background-position:105% 50%;
 }
-html[data-workspace-morph]::view-transition-old(hc-hub-surface),html[data-workspace-morph]::view-transition-new(hc-hub-surface){width:100%;height:100%;object-fit:fill;mix-blend-mode:normal;}
-html[data-workspace-morph]::view-transition-old(hc-hub-surface){animation:hub-shell-source 760ms linear both}
-html[data-workspace-morph]::view-transition-new(hc-hub-surface){animation:hub-shell-target 760ms linear both}
-html[data-workspace-direction="close"]::view-transition-old(hc-hub-surface){animation:hub-shell-source-close 920ms linear both}
-html[data-workspace-direction="close"]::view-transition-new(hc-hub-surface){animation:hub-shell-target-close 920ms linear both}
-html[data-workspace-morph]::view-transition-group(hc-hub-icon),html[data-workspace-morph]::view-transition-group(hc-hub-copy),html[data-workspace-morph]::view-transition-group(hc-hub-arrow),html[data-workspace-morph]::view-transition-group(hc-hub-content){z-index:5;animation-duration:760ms}
-html[data-workspace-direction="close"]::view-transition-group(hc-hub-icon),html[data-workspace-direction="close"]::view-transition-group(hc-hub-copy),html[data-workspace-direction="close"]::view-transition-group(hc-hub-arrow),html[data-workspace-direction="close"]::view-transition-group(hc-hub-content){animation-duration:920ms}
-html[data-workspace-morph]::view-transition-old(hc-hub-icon),html[data-workspace-morph]::view-transition-old(hc-hub-copy),html[data-workspace-morph]::view-transition-old(hc-hub-arrow){animation:hub-ink-out 155ms ease both;mix-blend-mode:normal}
-html[data-workspace-morph]::view-transition-new(hc-hub-icon),html[data-workspace-morph]::view-transition-new(hc-hub-copy),html[data-workspace-morph]::view-transition-new(hc-hub-arrow){animation:hub-ink-in 220ms 700ms cubic-bezier(.2,.8,.2,1) both;mix-blend-mode:normal}
-html[data-workspace-morph]::view-transition-old(hc-hub-content){animation:hub-content-out 160ms ease both;mix-blend-mode:normal}
-/* Never expose rows outside the moving glass or snapshot an unfinished fetch.
-   Once the final shape is in place, the actual DOM fades in. */
-html[data-workspace-direction="open"] .workspace-panel-content{opacity:0}
-html[data-workspace-direction="open"]::view-transition-new(hc-hub-content){opacity:0;animation:none}
-html:not([data-workspace-morph]) [data-workspace-reveal="true"] .workspace-panel-content{animation:hub-content-in 260ms cubic-bezier(.2,.8,.2,1) both}
-html[data-workspace-morph]::view-transition-old(hc-hub-mine),html[data-workspace-morph]::view-transition-old(hc-hub-received),html[data-workspace-morph]::view-transition-old(hc-hub-libraries){animation:hub-disperse 430ms cubic-bezier(.3,.7,.2,1) both}
-html[data-workspace-morph]::view-transition-new(hc-hub-mine),html[data-workspace-morph]::view-transition-new(hc-hub-received),html[data-workspace-morph]::view-transition-new(hc-hub-libraries){animation:hub-collect 300ms 620ms both}
-@keyframes hub-liquid-shell{
-  0%{border-radius:25px;transform:scale(1);border-color:transparent;box-shadow:none;background-position:105% 50%,center,center;filter:brightness(.95)}
-  15%{border-radius:42px 28px 50px 24px;transform:scale(.97,1.035);border-color:#e4ffbd;box-shadow:inset 0 0 3px 1px #efffd3,inset 0 0 25px #c5ee6b65,0 0 34px #c5ee6b40;background-position:88% 50%,center,center;filter:brightness(1.13)}
-  42%{border-radius:58px 25px 42px 47px;transform:scale(1.018,.985);border-color:#f6ffda;box-shadow:inset 0 0 4px 1px #f4ffd8,inset 0 0 34px #dafa8b78,0 0 42px #c2ea6b46;background-position:42% 50%,center,center;filter:brightness(1.28)}
-  72%{border-radius:31px 46px 26px 35px;transform:scale(1.007,1.005);border-color:#d5f498;box-shadow:inset 0 0 2px 1px #e6ffc4,inset 0 0 16px #bde77342,0 0 18px #bde77327;background-position:0% 50%,center,center;filter:brightness(1.08)}
-  100%{border-radius:25px;transform:scale(1);border-color:transparent;box-shadow:none;background-position:-26% 50%,center,center;filter:brightness(1)}
+[data-workspace-motion-target] {
+  position:relative; z-index:2; background:none!important; border-color:transparent!important;
+  box-shadow:none!important; outline:none!important; backdrop-filter:none!important;
+  -webkit-backdrop-filter:none!important; transition:none!important;
 }
-@keyframes hub-liquid-shell-close{
-  0%,16%{--hub-close-optics:0;border-radius:25px;transform:scale(1);border-color:transparent;box-shadow:none;background-position:-26% 50%,center,center;filter:brightness(1);backdrop-filter:blur(0px) saturate(100%);-webkit-backdrop-filter:blur(0px) saturate(100%)}
-  34%{--hub-close-optics:1;border-radius:30px 45px 28px 39px;transform:scale(1.015,.985);border-color:#e4ffbd;box-shadow:inset 0 0 3px 1px #efffd3,inset 0 0 22px #c5ee6b65,0 0 28px #c5ee6b40;background-position:0% 50%,center,center;filter:brightness(1.13);backdrop-filter:blur(16px) saturate(155%);-webkit-backdrop-filter:blur(16px) saturate(155%)}
-  59%{--hub-close-optics:1;border-radius:47px 26px 53px 29px;transform:scale(.985,1.035);border-color:#f6ffda;box-shadow:inset 0 0 4px 1px #f4ffd8,inset 0 0 34px #dafa8b78,0 0 42px #c2ea6b46;background-position:42% 50%,center,center;filter:brightness(1.28);backdrop-filter:blur(16px) saturate(155%);-webkit-backdrop-filter:blur(16px) saturate(155%)}
-  83%{--hub-close-optics:.18;border-radius:29px 23px 31px 24px;transform:scale(1.003,.998);border-color:rgb(213 244 152 / 28%);box-shadow:inset 0 0 2px 1px rgb(230 255 196 / 21%),0 0 12px rgb(189 231 115 / 13%);background-position:88% 50%,center,center;filter:brightness(1.02);backdrop-filter:blur(3px) saturate(110%);-webkit-backdrop-filter:blur(3px) saturate(110%)}
-  100%{--hub-close-optics:0;border-radius:25px;transform:scale(1);border-color:transparent;box-shadow:none;background-position:105% 50%,center,center;filter:brightness(1);backdrop-filter:blur(0px) saturate(100%);-webkit-backdrop-filter:blur(0px) saturate(100%)}
+[data-workspace-motion-target]::before,[data-workspace-motion-target]::after { visibility:hidden; }
+@media(prefers-reduced-transparency:reduce),(forced-colors:active) {
+  .workspace-motion-light,.workspace-motion-optic { display:none; }
 }
-@keyframes hub-shell-source{0%,5%{opacity:1}22%,100%{opacity:0}}
-@keyframes hub-shell-target{0%,69%{opacity:0}100%{opacity:1}}
-@keyframes hub-shell-source-close{0%,16%{opacity:1}31%,100%{opacity:0}}
-@keyframes hub-shell-target-close{0%,76%{opacity:0}100%{opacity:1}}
-@keyframes hub-ink-out{0%{opacity:1;transform:none}100%{opacity:0;transform:translateY(-3px) scale(.98);filter:blur(2px)}}
-@keyframes hub-ink-in{0%{opacity:0;transform:translateY(4px) scale(.98);filter:blur(2px)}100%{opacity:1;transform:none;filter:none}}
-@keyframes hub-content-out{0%{opacity:1;transform:none}100%{opacity:0;transform:translateY(4px);filter:blur(1px)}}
-@keyframes hub-content-in{0%{opacity:0;transform:translateY(6px)}100%{opacity:1;transform:none}}
-@keyframes hub-disperse{0%{opacity:1;transform:scale(1)}100%{opacity:0;transform:translateY(12px) scale(.93);filter:blur(4px)}}
-@keyframes hub-collect{0%{opacity:0;transform:translateY(10px) scale(.95)}100%{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){.workspace-glass-tile,.workspace-glass-tile::before,.workspace-glass-tile::after,.workspace-glass-core,.workspace-glass-relief::before,.workspace-glass-relief::after,.workspace-glass-arrow{transition:none!important;transform:none!important}.workspace-glass-tile:hover{transform:none}}
 @media(prefers-reduced-transparency:reduce),(forced-colors:active){.workspace-glass-tile,.workspace-glass-panel{background:var(--surface-primary);backdrop-filter:none;-webkit-backdrop-filter:none}.workspace-glass-tile::before,.workspace-glass-tile::after{display:none}}
