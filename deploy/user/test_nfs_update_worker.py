@@ -83,6 +83,45 @@ class NfsSignedAuthorityTests(unittest.TestCase):
         with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{},append_qualification=True)
         self.legacy.assert_not_called();self.combined.assert_not_called()
 
+    def test_capture_is_separate_exact_root_authority_and_fences_old_modes(self):
+        append=self.root/w.EXTERNAL_NFS_APPEND_PROFILE_NAME
+        capture=self.root/'external-libraries-nfs-capture.json'
+        pending=self.root/'external-libraries-nfs-capture.pending.json'
+        journal=self.root/'external-libraries-nfs-capture.activation.json'
+        raw=b'v3-profile';proof=b'native-capability-proof'
+        plan={'services':{'backend':{'environment':{w.EXTERNAL_NFS_APPEND_ENV:'fixture'},'volumes':[]},'nfs-append-writer':{'fixture':True}}}
+        projected=json.loads(json.dumps(plan));projected['services']['backend']['environment']['HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES']='fixture'
+        projected['services']['nfs-append-writer']['capture']='fixture'
+        signed=mock.Mock(return_value=plan);projection=mock.Mock(return_value=projected)
+        self.preflight.update(EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL=w.EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,qualify_external_append_sources=signed,
+                              EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL='external-nfs-resumable-capture-v1',project_qualified_capture_envelope=projection)
+        append.write_bytes(raw);old_payload=self.publish(plan)
+        original=w.qualified_external_compose(self.config,{})
+        pending.write_bytes(proof)
+        self.assertEqual(original,w.qualified_external_compose(self.config,{}));projection.assert_not_called()
+        prospect=w.qualified_external_compose(self.config,{},capture_enrollment=True)
+        self.assertEqual(self.overlay.read_bytes(),old_payload);projection.assert_called_once_with(plan,raw,proof)
+        self.assertNotEqual(prospect['authority_sha256'],original['authority_sha256'])
+        journal.write_bytes(b'activation intent')
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{})
+        self.assertEqual(prospect,w.qualified_external_compose(self.config,{},capture_enrollment=True))
+        capture.write_bytes(proof);payload=self.publish(projected)
+        journal.unlink()
+        expected={'format':'external-libraries-parity-v3-capture-v1','local_profile_sha256':None,'nfs_profile_sha256':None,
+                  'nfs_append_profile_sha256':sha(raw),'nfs_capture_capability_sha256':sha(proof),'overlay_sha256':sha(payload)}
+        actual=w.qualified_external_compose(self.config,{})
+        self.assertEqual(actual,prospect)
+        self.assertEqual(actual['authority_sha256'],sha(w.canonical(expected).encode('ascii')))
+        for option in ({'enrollment':True},{'nfs_enrollment':True},{'append_enrollment':True},{'append_qualification':False}):
+            with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{},**option)
+        del self.preflight['project_qualified_capture_envelope']
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{})
+        self.preflight['project_qualified_capture_envelope']=projection
+        self.overlay.write_bytes(old_payload)
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{})
+        append.unlink()
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{})
+
     def test_prospective_enrollment_uses_pending_and_pending_journal_fences_other_modes(self):
         self.pending.write_bytes(NFS_RAW);self.journal.write_bytes(b'activation')
         with self.assertRaisesRegex(w.Refusal,'NFS activation'):w.qualified_external_compose(self.config,{})

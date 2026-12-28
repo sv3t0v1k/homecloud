@@ -2419,6 +2419,7 @@ def observe_nfs_append_source(pending_profile,key):
     return result
 
 
+EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL = 'external-nfs-resumable-capture-v1'
 _EXT_CAPTURE_PROFILE=Path('/etc/homecloud/external-libraries-nfs-append.json')
 
 def observe_nfs_capture_capability(append_profile,key):

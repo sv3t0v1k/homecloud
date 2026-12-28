@@ -865,19 +865,22 @@ def release_operation_locks(descriptors):
         os.close(shared)
 
 
-def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_activation=False, site_edge_receipt=None, checkpoint_capture=None, nas_state=None):
+def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_activation=False, allow_capture_activation=False, site_edge_receipt=None, checkpoint_capture=None, nas_state=None):
     """Reject unfinished maintenance while holding both locks.
 
     Specialized recovery may bypass only its own exact intent; never both.
     All existing operations use the default and remain fenced.
     """
-    require(sum((bool(allow_nfs_activation),bool(allow_append_activation),site_edge_receipt is not None,checkpoint_capture is not None))<=1,
+    require(sum((bool(allow_nfs_activation),bool(allow_append_activation),bool(allow_capture_activation),site_edge_receipt is not None,checkpoint_capture is not None))<=1,
             'maintenance recovery cannot bypass two operation intents')
     require(allow_nfs_activation or not _nfs_profile_present(
         CONFIG_PATH.parent / EXTERNAL_NFS_ACTIVATION_NAME),
         'unfinished NFS activation requires exact signed replay')
     require(allow_append_activation or not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
             'unfinished NFS append activation requires the signed v3 coordinator')
+    require(allow_capture_activation or not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME),
+            'unfinished NFS capture activation requires exact signed coordinator replay')
+
     if nas_state is None:
         require(not _nfs_profile_present(nas_pending_state()),'unfinished NAS operation requires reconciliation')
     else:
@@ -1851,6 +1854,11 @@ EXTERNAL_NFS_APPEND_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
 # Without that profile ordinary local/v2 plans never acquire a writer role.
 NFS_APPEND_RUNTIME_ENABLED = True
 EXTERNAL_NFS_APPEND_ACTIVATION_NAME = 'external-libraries-nfs-append.activation.json'
+EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL = 'external-nfs-resumable-capture-v1'
+EXTERNAL_NFS_CAPTURE_PROFILE_NAME = 'external-libraries-nfs-capture.json'
+EXTERNAL_NFS_CAPTURE_PENDING_NAME = 'external-libraries-nfs-capture.pending.json'
+EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME = 'external-libraries-nfs-capture.activation.json'
+
 
 
 def _nfs_profile_present(path):
@@ -1862,16 +1870,30 @@ def _nfs_profile_present(path):
         return False
 
 
-def qualified_external_compose(config, verified_lock=None, *, enrollment=False, nfs_enrollment=False, append_qualification=None, append_enrollment=False):
+def qualified_external_compose(config, verified_lock=None, *, enrollment=False, nfs_enrollment=False, append_qualification=None, append_enrollment=False, capture_enrollment=False):
     """Use only the exact root-managed fragment produced by signed preflight."""
     root = CONFIG_PATH.parent
     if append_qualification is None:append_qualification=NFS_APPEND_RUNTIME_ENABLED
-    require(all(type(flag) is bool for flag in (enrollment,nfs_enrollment,append_qualification,append_enrollment))
+    require(all(type(flag) is bool for flag in (enrollment,nfs_enrollment,append_qualification,append_enrollment,capture_enrollment))
             and (not append_enrollment or append_qualification)
-            and sum((enrollment,nfs_enrollment,append_enrollment)) <= 1,
+            and (not capture_enrollment or append_qualification)
+            and sum((enrollment,nfs_enrollment,append_enrollment,capture_enrollment)) <= 1,
             'ambiguous external enrollment')
     append_profile = root / (EXTERNAL_NFS_APPEND_PENDING_NAME if append_enrollment else EXTERNAL_NFS_APPEND_PROFILE_NAME)
     append_present = _nfs_profile_present(append_profile)
+    capture_active = root / EXTERNAL_NFS_CAPTURE_PROFILE_NAME
+    capture_journal = root / EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME
+    capture_profile = root / (EXTERNAL_NFS_CAPTURE_PENDING_NAME if capture_enrollment else EXTERNAL_NFS_CAPTURE_PROFILE_NAME)
+    capture_present = _nfs_profile_present(capture_profile)
+    require(capture_enrollment or not _nfs_profile_present(capture_journal),
+            'unfinished NFS capture activation requires exact signed replay')
+    require(not capture_enrollment or capture_present, 'NFS capture pending capability missing')
+    require(not (_nfs_profile_present(capture_active) or capture_present) or
+            (append_present and append_qualification and not (enrollment or nfs_enrollment or append_enrollment)),
+            'NFS capture requires exact existing append authority')
+    require(not capture_enrollment or not _nfs_profile_present(capture_active) or _nfs_profile_present(capture_journal),
+            'active NFS capture requires exact activation replay')
+
     require(append_qualification or (not append_present and not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME)),
             'NFS append requires complete signed writer and reference-only drain qualification')
     require(append_enrollment or not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
@@ -1900,6 +1922,8 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
             verify_deployment_parents(nfs_profile)
         if append_present:
             verify_deployment_parents(append_profile)
+        if capture_present:
+            verify_deployment_parents(capture_profile)
         verify_deployment_directory(root, evidence=True)
         if verified_lock is None:
             verified_lock, _ = verify_local_deployment(config, Deps(), load_public_key())
@@ -1934,16 +1958,28 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
         approval = read_upload_config_bytes(profile, 0o600, 16384) if has_local else None
         nfs_approval = read_upload_config_bytes(nfs_profile, 0o600, 16384) if has_nfs else None
         append_approval=read_upload_config_bytes(append_profile,0o600,16384) if append_present else None
+        capture_approval=read_upload_config_bytes(capture_profile,0o600,4096) if capture_present else None
+        if capture_enrollment and _nfs_profile_present(capture_active):
+            require(read_upload_config_bytes(capture_active,0o600,4096)==capture_approval,
+                    'active NFS capture capability is immutable')
+
         planned = (qualify(profile,nfs_profile,append_profile,protected_paths=protected,enrollment=append_enrollment)
                    if append_present else qualify(profile, nfs_profile, protected_paths=protected, enrollment=nfs_enrollment)
                    if has_nfs else qualify(profile, protected_paths=protected))
+        if capture_present:
+            require(preflight.get('EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL')==EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL,
+                    'signed generation lacks NFS capture capability support')
+            project_capture=preflight.get('project_qualified_capture_envelope')
+            require(callable(project_capture),'signed generation lacks NFS capture qualification')
+            planned=project_capture(planned,append_approval,capture_approval)
+
         require(type(planned) is dict and set(planned) == {'services'}
                 and type(planned['services']) is dict and set(planned['services']) == ({'backend','nfs-append-writer'} if append_present else {'backend'})
                 and type(planned['services']['backend']) is dict,
                 'invalid signed external library plan')
         wanted = (canonical(planned) + '\n').encode('ascii')
         require(len(wanted) <= 32768, 'external library overlay too large')
-        if not enrollment and not nfs_enrollment and not append_enrollment:
+        if not enrollment and not nfs_enrollment and not append_enrollment and not capture_enrollment:
             require(read_upload_config_bytes(overlay, 0o600, 32768) == wanted,
                     'external library overlay does not match the current approved mount')
         require(read_upload_lifecycle_inventory()[2] == raw
@@ -1951,7 +1987,10 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
                      else not os.path.lexists(profile))
                 and (read_upload_config_bytes(nfs_profile, 0o600, 16384) == nfs_approval if has_nfs
                      else not _nfs_profile_present(nfs_profile))
-                and (read_upload_config_bytes(append_profile,0o600,16384)==append_approval if append_present else not _nfs_profile_present(append_profile)),
+                and (read_upload_config_bytes(append_profile,0o600,16384)==append_approval if append_present else not _nfs_profile_present(append_profile))
+                and (read_upload_config_bytes(capture_profile,0o600,4096)==capture_approval if capture_present else not _nfs_profile_present(capture_profile))
+                and (not capture_enrollment or not _nfs_profile_present(capture_active)
+                     or read_upload_config_bytes(capture_active,0o600,4096)==capture_approval),
                 'protected disks or approval changed during external library qualification')
         overlay_sha256 = hashlib.sha256(wanted).hexdigest()
         if append_present:
@@ -1960,6 +1999,9 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
                        'nfs_profile_sha256':hashlib.sha256(nfs_approval).hexdigest() if has_nfs else None,
                        'nfs_append_profile_sha256':hashlib.sha256(append_approval).hexdigest(),
                        'overlay_sha256':overlay_sha256}
+            if capture_present:
+                authority.update(format='external-libraries-parity-v3-capture-v1',
+                                 nfs_capture_capability_sha256=hashlib.sha256(capture_approval).hexdigest())
         elif has_nfs:
             authority = {'format': 'external-libraries-parity-v2',
                          'local_profile_sha256': hashlib.sha256(approval).hexdigest() if has_local else None,
