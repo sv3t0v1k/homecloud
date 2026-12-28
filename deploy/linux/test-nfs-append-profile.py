@@ -83,6 +83,33 @@ class AppendProfileTests(unittest.TestCase):
         self.assertEqual(writer['entrypoint'],['/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-entry.js'])
         self.assertEqual(writer['command'],[])
         self.assertEqual(writer['image'],'${RELEASE_BACKEND_IMAGE}')
+    def test_capture_projection_preserves_ordinary_plan_and_exact_pair(self):
+        import copy, hashlib
+        plan,_=self.call_plan();base=copy.deepcopy(plan);raw=encoded()
+        proof={'format':'homecloud-nfs-capture-capability-v1','profileSha256':hashlib.sha256(raw).hexdigest(),
+               'sourceIdentity':p._ext_append_identity(SOURCE),'allocation':'native-fallocate-statx-v1'}
+        receipt=(json.dumps(proof,sort_keys=True,separators=(',',':'))+'\n').encode()
+        projected=p.project_qualified_capture_envelope(plan,raw,receipt)
+        self.assertEqual(plan,base)
+        reader='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES';writer='HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES'
+        self.assertEqual(projected['services']['backend']['environment'][reader],projected['services']['nfs-append-writer']['environment'][writer])
+        descriptor={'protocol':'append-resumable-v1','sourceIdentity':proof['sourceIdentity'],
+                    **{k:SOURCE[k] for k in ('rootHandleSha256','markerHandleSha256','markerSha256','stagingHandleSha256','uploadHandleSha256')}}
+        self.assertEqual(projected['services']['backend']['environment'].pop(reader),json.dumps([descriptor],sort_keys=True,separators=(',',':')))
+        projected['services']['nfs-append-writer']['environment'].pop(writer)
+        self.assertEqual(projected,base)
+        for wrong in (dict(proof,allocation='sparse'),dict(proof,sourceIdentity='foreign'),dict(proof,profileSha256='0'*64),dict(proof,extra=True)):
+            with self.assertRaises(ValueError):p.project_qualified_capture_envelope(plan,raw,(json.dumps(wrong,sort_keys=True,separators=(',',':'))+'\n').encode())
+        for wrong in (receipt[:-1],receipt+b' ',b'{"format":"unexpected","format":"homecloud-nfs-capture-capability-v1"}'):
+            with self.assertRaises(ValueError):p.project_qualified_capture_envelope(plan,raw,wrong)
+        for modified in (encoded(dict(SOURCE,uploadDirectory='other')),raw+b' '):
+            with self.assertRaises(ValueError):p.project_qualified_capture_envelope(plan,modified,receipt)
+        for service,key in (('backend','HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'),('nfs-append-writer','HOMECLOUD_NFS_APPEND_WRITER_SOURCES')):
+            altered=copy.deepcopy(plan);altered['services'][service]['environment'][key]='[]'
+            with self.assertRaises(ValueError):p.project_qualified_capture_envelope(altered,raw,receipt)
+        altered=copy.deepcopy(plan);altered['services']['backend']['environment'][reader]='[]'
+        with self.assertRaises(ValueError):p.project_qualified_capture_envelope(altered,raw,receipt)
+
     def test_enrollment_requires_both_and_probe_physical_pair(self):
         for table in (ROOT+RUN,ROOT+RUN+WRITER,ROOT+RUN+READER):
             with self.assertRaises(ValueError):self.call_plan(enrollment=True,mountinfo=table)
