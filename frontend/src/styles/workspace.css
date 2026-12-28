@@ -984,9 +984,9 @@ and (min-width: 741px) {
 
   .ux-v2 .topbar .account-area
   > .liquid-topbar-button:not(:disabled):is(
-    :hover, :focus-visible
+    :hover, :focus-visible, [aria-expanded="true"]
   ) {
-    inline-size: var(--topbar-expanded-width);
+    inline-size: var(--topbar-expanded-width, 130px);
     padding-inline: 12px;
     gap: 8px;
 
@@ -1008,9 +1008,9 @@ and (min-width: 741px) {
 
   .ux-v2 .topbar
   .liquid-topbar-button:not(:disabled):is(
-    :hover, :focus-visible
+    :hover, :focus-visible, [aria-expanded="true"]
   ) > .liquid-topbar-label {
-    max-inline-size: var(--topbar-label-width);
+    max-inline-size: var(--topbar-label-width, 76px);
     opacity: 1;
   }
 

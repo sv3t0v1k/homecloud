@@ -65,7 +65,9 @@ export function CollectionDialog({ kind, onClose, viewer, children, headerAction
     }
     const animation = overlay.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 450, easing: 'cubic-bezier(.4, 0, .3, 1)', fill: 'both' })
     closingAnimation.current = animation
-    const finish = () => { if (closingAnimation.current === animation) { closingAnimation.current = null; animation.cancel(); onClose() } }
+    // Keep the final opacity until React actually hides/unmounts the surface.
+    // Cancelling the filled effect before that commit flashes one opaque frame.
+    const finish = () => { if (closingAnimation.current === animation) onClose() }
     void animation.finished.then(finish, finish)
   }
   useEffect(() => () => {
