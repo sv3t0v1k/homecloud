@@ -398,6 +398,10 @@ export class ExternalLibrariesController {
     response.setHeader("Cache-Control", "private, no-store");
     return runAppendHttp(() => {
       const { action, operation, revision } = selected;
+      // Until the separate capture API is registered, fail closed. Never
+      // fall through an opted-in capture discriminator to the v3 journal.
+      if (action === "capture-chunk" || action === "capture-advance" || action === "capture-cancel")
+        throw new NotFoundException();
       if (action === "stage")
         return nfsAppend.stage(req.user, id, folder, operation, revision, req);
       if (action === "cancel")

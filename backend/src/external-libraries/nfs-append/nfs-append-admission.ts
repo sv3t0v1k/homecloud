@@ -28,6 +28,7 @@ export function createNfsAppendAdmission(
   profile: NfsAppendSource,
   actor: UserInfo,
   libraryId: string,
+  protocol: "append-v3" | "append-resumable-v1" = "append-v3",
 ): {
   reserve: AppendAuthorizeReserve;
   stage: AppendAuthorizeStage;
@@ -46,6 +47,7 @@ export function createNfsAppendAdmission(
     profile,
     profile.uploadHandleSha256,
   );
+  const capture = protocol === "append-resumable-v1";
   const maxBytes = BigInt(externalUploadMaxBytes);
   const quota = 10n * 1024n ** 3n; // same per-owner external deposit budget
   async function checkTarget(
@@ -56,7 +58,7 @@ export function createNfsAppendAdmission(
     if (
       r.ownerId !== ownerId ||
       r.sourceIdentity !== profile.identity ||
-      BigInt(r.size) > maxBytes
+      (capture ? BigInt(r.size) <= 0n : BigInt(r.size) > maxBytes)
     )
       throw new NotFoundException();
     // Reserve serialized per real owner for quota correctness, not a global
@@ -100,6 +102,23 @@ export function createNfsAppendAdmission(
     reserve: async (manager, r) => {
       await requireSsdUpdateAdmission(manager);
       await checkTarget(manager, r, true);
+      // Capture admission has no per-user byte quota or arbitrary 1GiB
+      // request limit. The native ALLOCATE step reserves the physical NAS
+      // capacity; held and uncertain reservations still consume an active slot.
+      if (capture) {
+        const [active] = await manager.query<{ n: number }[]>(
+          `SELECT count(*)::int AS n FROM ${TABLE}
+          WHERE source_identity=$1 AND owner_id=$2::integer AND operation_id<>$3::uuid
+          AND protocol='append-resumable-v1' AND phase NOT IN ('done','cancelled')`,
+          [profile.identity, ownerId, r.operationId],
+        );
+        if (!active || active.n >= 4)
+          throw new HttpException(
+            "Too many active NAS captures",
+            HttpStatus.TOO_MANY_REQUESTS,
+          );
+        return true;
+      }
       // Held/unfinished operations count regardless of age. Terminal completed
       // operations and conflict-discard tombstones (fully staged bytes) count
       // over 24h. Never count an exact empty cancellation or reservation twice.
@@ -122,6 +141,7 @@ export function createNfsAppendAdmission(
       return true;
     },
     stage: async (manager, o) => {
+      if (capture) await requireSsdUpdateAdmission(manager);
       await checkTarget(manager, o.reservation);
       return true;
     },
@@ -134,9 +154,12 @@ export function createNfsAppendAdmission(
       await assertNfsActor(manager, actor);
       return true;
     },
-    publish: async (manager, o) => ({
-      authorizationId: randomUUID(),
-      accessRevision: await checkTarget(manager, o.reservation),
-    }),
+    publish: async (manager, o) => {
+      if (capture) await requireSsdUpdateAdmission(manager);
+      return {
+        authorizationId: randomUUID(),
+        accessRevision: await checkTarget(manager, o.reservation),
+      };
+    },
   };
 }
