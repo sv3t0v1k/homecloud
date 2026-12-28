@@ -10914,14 +10914,14 @@ def capture_cutover_root(root):
 
 def validate_capture_cutover(value):
     keys={'format','phase','operationId','manifestSha256','inventorySha256','project','oldOverlaySha256',
-          'oldAuthoritySha256','oldGeneration','roleIds','inhibitorIdentity'}
+          'oldAuthoritySha256','oldGeneration','roleIds','inhibitorIdentity','runtimeSha256','ssdContractSha256'}
     phase=value.get('phase') if type(value) is dict else None
     require(phase in ('drained','stopped','published','starting','committing'),'invalid NFS capture cutover phase')
     if phase in ('published','starting','committing'):keys.add('publication')
     if phase=='committing':keys.update(('newGeneration','newRoleIds'))
     require(type(value) is dict and set(value)==keys and value['format']==CAPTURE_CUTOVER_FORMAT
             and all(type(value[k]) is str and HASH.fullmatch(value[k])
-                for k in ('operationId','manifestSha256','inventorySha256','oldOverlaySha256','oldAuthoritySha256'))
+                for k in ('operationId','manifestSha256','inventorySha256','oldOverlaySha256','oldAuthoritySha256','runtimeSha256','ssdContractSha256'))
             and type(value['project']) is str and re.fullmatch(r'[a-z0-9][a-z0-9_-]*',value['project']),
             'invalid NFS capture drain intent')
     g=validate_append_generation_receipt(value['oldGeneration'])
@@ -10942,6 +10942,7 @@ def validate_capture_cutover(value):
                 and all(_nfs_valid_sha(receipt[k]) for k in receipt_keys-{'format','local_profile_sha256','nfs_profile_sha256','retired_generation_id'})
                 and all(receipt[k] is None or _nfs_valid_sha(receipt[k]) for k in ('local_profile_sha256','nfs_profile_sha256'))
                 and receipt['manifest_sha256']==value['manifestSha256'] and receipt['inventory_sha256']==value['inventorySha256']
+                and receipt['ssd_contract_sha256']==value['ssdContractSha256']
                 and receipt['old_overlay_sha256']==value['oldOverlaySha256'] and receipt['old_authority_sha256']==value['oldAuthoritySha256']
                 and receipt['new_overlay_sha256']!=value['oldOverlaySha256'] and receipt['new_authority_sha256']!=value['oldAuthoritySha256']
                 and receipt['retired_generation_id']==g['generationId']
@@ -10997,7 +10998,7 @@ def finish_capture_inhibitor_publication(root,state):
             'NFS capture drain fence not durable')
     nas_verify_fence_file(marker,body,identity,operation=operation)
 
-def begin_capture_cutover(root,old,manifest,inventory,project,active,role_ids,confirm_handoff):
+def begin_capture_cutover(root,old,manifest,inventory,project,active,role_ids,confirm_handoff,*,runtime_sha256):
     """Publish a durable admission fence only while the caller owns live drain.
     No project mutation is performed by this function.
     """
@@ -11006,12 +11007,14 @@ def begin_capture_cutover(root,old,manifest,inventory,project,active,role_ids,co
     require(read_capture_cutover(root) is None and not _nfs_profile_present(root/'maintenance.inhibit'),
             'NFS capture cutover fence already exists')
     require(external_binding_has_append(old) and type(old['payload']) is bytes and _nfs_sha(old['payload'])==old['sha256']
-            and type(inventory) is bytes,'NFS capture old overlay missing')
+            and type(inventory) is bytes and type(old.get('ssd')) is dict and old['ssd'].get('mode')=='on',
+            'NFS capture old overlay missing')
     active=validate_append_generation_receipt(active);operation=secrets.token_hex(32)
     state={'format':CAPTURE_CUTOVER_FORMAT,'phase':'drained','operationId':operation,
            'manifestSha256':manifest,'inventorySha256':_nfs_sha(inventory),'project':project,
            'oldOverlaySha256':old['sha256'],'oldAuthoritySha256':old['authority_sha256'],
-           'oldGeneration':active,'roleIds':role_ids,'inhibitorIdentity':[1,1]}
+           'oldGeneration':active,'roleIds':role_ids,'inhibitorIdentity':[1,1],
+           'runtimeSha256':runtime_sha256,'ssdContractSha256':_nfs_sha(canonical(old['ssd']).encode('ascii'))}
     validate_capture_cutover(state) # validate entire intent before creating anything
     confirm_handoff();confirm_handoff()
     stage=capture_inhibitor_stage(root,operation);body=b'homecloud-maintenance-v1\n'
@@ -11150,7 +11153,8 @@ def capture_mark_committing(root,state,generation,role_ids,confirm_ready):
 def capture_verify_ready_runtime(config,deps,installed,project,proof,state):
     root=CONFIG_PATH.parent/'maintenance';capture_verify_fence(root,state)
     require(state['phase']=='committing' and installed['manifest_sha256']==state['manifestSha256']
-            and proof['manifest_sha256']==state['manifestSha256'] and project==state['project']==proof['project'],
+            and proof['manifest_sha256']==state['manifestSha256'] and proof['runtime_sha256']==state['runtimeSha256']
+            and project==state['project']==proof['project'],
             'NFS capture ready generation differs from committing intent')
     journal,_=capture_verify_publication(root,state)
     require(not _nfs_profile_present(journal),'NFS capture inner journal remains at readiness')
@@ -11175,6 +11179,127 @@ def capture_retire_cutover(root,state,confirm_ready_edge):
     confirm_ready_edge();capture_verify_fence(root,state);capture_verify_publication(root,state)
     (root/CAPTURE_CUTOVER_NAME).unlink();fsync_dir(root)
     require(read_capture_cutover(root) is None,'NFS capture cutover intent retirement incomplete')
+
+
+def capture_project_role_states(config,deps,command,project,roles):
+    """Select only exact single Compose service IDs and enumerate the entire
+    project, including stopped and one-off containers, before any mutation.
+    """
+    docker=command[:command.index('compose')]
+    require(type(project) is str and re.fullmatch(r'[a-z0-9][a-z0-9_-]*',project),'invalid NFS capture project')
+    result={}
+    for role in sorted(roles):
+        cid=check_output(config,deps,command+['ps','--all','-q',role],timeout=10)
+        if not cid:continue
+        require(_nfs_valid_sha(cid) and cid not in [v[0] for v in result.values()],'ambiguous NFS capture project role')
+        fields=check_output(config,deps,docker+['container','inspect','--format','{{.Id}}\n{{json .Config.Labels}}\n{{json .State}}',cid],timeout=10).splitlines()
+        require(len(fields)==3 and fields[0]==cid,'NFS capture container identity changed')
+        labels=json.loads(fields[1]);state=json.loads(fields[2]);status=state.get('Status')
+        require(type(labels) is dict and all(labels.get('com.docker.compose.'+key)==expected for key,expected in
+                  (('project',project),('service',role),('oneoff','False'),('project.working_dir',config['compose_project_dir'])))
+                and status in ('running','exited','created') and type(state.get('Pid')) is int
+                and all(state.get(key) is False for key in ('Paused','Restarting','Dead'))
+                and ((state.get('Running') is True and state['Pid']>0) if status=='running' else
+                     (state.get('Running') is False and state['Pid']==0)),
+                'NFS capture container role or process state changed')
+        result[role]=(cid,status)
+    project_ids=check_output(config,deps,docker+['ps','--all','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+project],timeout=10).splitlines()
+    require(len(project_ids)==len(result) and set(project_ids)=={x[0] for x in result.values()}
+            and all(check_output(config,deps,command+['ps','--all','-q',role],timeout=10)==(result[role][0] if role in result else '')
+                    for role in sorted(roles)),'NFS capture project contains an unowned or changed container')
+    return result
+
+
+def capture_old_role_states(config,deps,command,state):
+    validate_capture_cutover(state);roles=state['roleIds']
+    observed=capture_project_role_states(config,deps,command,state['project'],set(roles)|{_APPEND_ROLE})
+    require(all(role in observed and observed[role][0]==cid and observed[role][1] in ('running','exited')
+                for role,cid in roles.items())
+            and (_APPEND_ROLE not in observed or (observed[_APPEND_ROLE][0]==state['oldGeneration']['containerId']
+                and observed[_APPEND_ROLE][1] in ('running','exited'))),
+            'NFS capture old role identity changed')
+    return observed
+
+
+def capture_verify_retired_writer(state,observed):
+    expected=dict(state['oldGeneration'],phase='retired');ledger=append_ledger_directory()
+    require(_APPEND_ROLE not in observed and append_ledger_read(ledger,'active.json') is None
+            and append_ledger_read(ledger,'retired-'+expected['generationId']+'.json')==expected
+            and not _nfs_profile_present(ledger/'retirement.pending.json')
+            and not _nfs_profile_present(_APPEND_IPC/'generation.json') and not _nfs_profile_present(_APPEND_IPC/'writer.sock'),
+            'NFS capture exact old writer retirement not proved')
+    return expected
+
+
+def capture_stop_old_apps(config,deps,descriptors,installed,root,state,binding,confirm_authority,confirm_handoff):
+    """Stop only the exact old generation and application IDs. The live SQL
+    drain must still be held for retirement and initial app stop. A replay
+    with backend already stopped may complete the exact remaining stops only
+    after proved retirement and the durable marker; never re-admit writes.
+    """
+    require(state.get('phase')=='drained' and callable(confirm_authority)
+            and (confirm_handoff is None or callable(confirm_handoff)),'NFS capture old stop lacks exact drain')
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+    docker=command[:command.index('compose')]
+    def observe():
+        confirm_authority();capture_verify_fence(root,state)
+        return capture_old_role_states(config,deps,command,state)
+    confirm_authority();capture_verify_fence(root,state);finish_capture_inhibitor_publication(root,state)
+    observed=observe();ledger=append_ledger_directory();retired=dict(state['oldGeneration'],phase='retired')
+    completed=(append_ledger_read(ledger,'retired-'+retired['generationId']+'.json')==retired
+               and not _nfs_profile_present(ledger/'retirement.pending.json'))
+    if confirm_handoff is None:
+        require(observed['backend'][1]=='exited' and completed,'NFS capture live drain is required while an old writer may run')
+        capture_verify_retired_writer(state,observed)
+    else:
+        require(observed['backend'][1]==observed['db'][1]=='running','NFS capture live drain target stopped')
+        confirm_handoff()
+    require(close_active_site_edge(config,deps,lock_fds=descriptors),'NFS capture requires closed signed public edge')
+    if not completed:
+        active=append_ledger_read(ledger,'active.json')
+        require(confirm_handoff is not None and (active==state['oldGeneration'] or
+                (active is None and _nfs_profile_present(ledger/'retirement.pending.json')
+                 and append_ledger_read(ledger,'retired-'+retired['generationId']+'.json')==retired)),
+                'NFS capture old writer retirement authority changed')
+        if _nfs_profile_present(ledger/'retirement.pending.json'):
+            pending=json.loads(read_upload_config_bytes(ledger/'retirement.pending.json',0o600,8192),object_pairs_hook=unique_upload_json)
+            require(type(pending) is dict and pending.get('receipt')==state['oldGeneration'],
+                    'NFS capture foreign writer retirement intent')
+        else:
+            require(_APPEND_ROLE in observed,'NFS capture old writer disappeared without retirement intent')
+        def closed():
+            observe();confirm_handoff()
+        require(retire_qualified_append_generation(config,deps,installed,state['project'],binding,closed)==retired,
+                'NFS capture writer retirement differs from earlier drain')
+    observed=observe();capture_verify_retired_writer(state,observed)
+    if confirm_handoff is not None:confirm_handoff()
+    still_running=[cid for role,(cid,status) in observed.items() if role!='db' and status=='running']
+    if still_running:
+        require(observe()==observed,'NFS capture old application changed before stop')
+        check_output(config,deps,docker+['stop','--time','30',*still_running],timeout=150)
+    observed=observe();capture_verify_retired_writer(state,observed)
+    require(all(status=='exited' for role,(_,status) in observed.items() if role!='db'),
+            'NFS capture old application stop incomplete')
+
+
+def capture_finish_old_stop(config,deps,root,state,binding,confirm_authority):
+    """Called only after releasing the live PostgreSQL drain session."""
+    require(state.get('phase')=='drained' and callable(confirm_authority),'invalid NFS capture database-stop handoff')
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd']);docker=command[:command.index('compose')]
+    def observe():
+        confirm_authority();capture_verify_fence(root,state)
+        result=capture_old_role_states(config,deps,command,state);capture_verify_retired_writer(state,result)
+        require(all(status=='exited' for role,(_,status) in result.items() if role!='db'),
+                'NFS capture old application still running')
+        return result
+    observed=observe()
+    if observed['db'][1]=='running':
+        require(observe()==observed,'NFS capture database changed before stop')
+        check_output(config,deps,docker+['stop','--time','30',observed['db'][0]],timeout=60)
+    def stopped():
+        require(all(status=='exited' for _,status in observe().values()),'NFS capture old project stop incomplete')
+    stopped()
+    return capture_mark_stopped(root,state,dict(state['oldGeneration'],phase='retired'),stopped)
 
 
 def capture_activation_snapshot(root):

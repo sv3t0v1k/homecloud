@@ -448,7 +448,7 @@ class CaptureActivationStateTests(unittest.TestCase):
         confirm=mock.Mock();marker=root/'maintenance.inhibit';pending=root/'nfs-capture.pending.json'
         with mock.patch.object(w.os,'link',side_effect=OSError('synthetic crash before marker link')):
             with self.assertRaises(OSError):
-                w.begin_capture_cutover(root,self.old,self.manifest,self.inventory,'fixture',active,roles,confirm)
+                w.begin_capture_cutover(root,self.old,self.manifest,self.inventory,'fixture',active,roles,confirm,runtime_sha256='9'*64)
         self.assertTrue(pending.exists());self.assertFalse(marker.exists())
         state=w.read_capture_cutover(root)
         self.assertEqual(state['phase'],'drained');self.assertEqual(state['oldGeneration'],active)
@@ -457,7 +457,7 @@ class CaptureActivationStateTests(unittest.TestCase):
         self.assertTrue(marker.exists());self.assertEqual(marker.read_bytes(),b'homecloud-maintenance-v1\n')
         self.assertEqual(w.os.getxattr(marker,'user.homecloud.update-operation'),state['operationId'].encode())
         w.finish_capture_inhibitor_publication(root,state)
-        with self.assertRaises(w.Refusal):w.begin_capture_cutover(root,self.old,self.manifest,self.inventory,'fixture',active,roles,confirm)
+        with self.assertRaises(w.Refusal):w.begin_capture_cutover(root,self.old,self.manifest,self.inventory,'fixture',active,roles,confirm,runtime_sha256='9'*64)
         marker.unlink();marker.write_bytes(b'foreign');marker.chmod(0o600)
         with self.assertRaises(w.Refusal):w.finish_capture_inhibitor_publication(root,state)
         self.assertEqual(marker.read_bytes(),b'foreign');self.assertEqual(w.read_capture_cutover(root),state)
@@ -466,7 +466,7 @@ class CaptureActivationStateTests(unittest.TestCase):
     def begin_cutover_fixture(self):
         root=self.root/'maintenance';root.mkdir(mode=0o711);root.chmod(0o711)
         roles={name:digit*64 for name,digit in (('db','1'),('backend','2'),('frontend','3'),('ingress','4'))}
-        state=w.begin_capture_cutover(root,self.old,self.manifest,self.inventory,'fixture',dict(self.proof,phase='active'),roles,lambda:None)
+        state=w.begin_capture_cutover(root,self.old,self.manifest,self.inventory,'fixture',dict(self.proof,phase='active'),roles,lambda:None,runtime_sha256='9'*64)
         return root,state
 
     def test_cutover_durable_stopped_publish_start_and_commit_recovery(self):
@@ -556,7 +556,7 @@ class CaptureActivationStateTests(unittest.TestCase):
             roles=dict(state['roleIds'],backend='5'*64)
             state=w.capture_mark_committing(root,state,new,roles,lambda:None)
             w.require_site_edge_host_idle((1,2),capture_state=state)
-            proof={'manifest_sha256':self.manifest,'project':'fixture','containers':{r:{'container_id':cid} for r,cid in roles.items()},'upload':self.new['ssd']}
+            proof={'manifest_sha256':self.manifest,'runtime_sha256':'9'*64,'project':'fixture','containers':{r:{'container_id':cid} for r,cid in roles.items()},'upload':self.new['ssd']}
             stack.enter_context(mock.patch.object(w,'qualified_external_compose',return_value=self.new))
             stack.enter_context(mock.patch.object(w,'append_ledger_directory',return_value=self.root/'ledger'))
             ledger=stack.enter_context(mock.patch.object(w,'append_ledger_read',return_value=new))
@@ -570,6 +570,73 @@ class CaptureActivationStateTests(unittest.TestCase):
             ledger.return_value=None
             with self.assertRaises(w.Refusal):w.capture_verify_ready_runtime({},object(),installed,'fixture',proof,state)
             with self.assertRaises(w.Refusal):w.require_site_edge_host_idle((1,2),capture_state=state,nas_state={})
+
+    def test_capture_old_stack_never_stops_a_foreign_container(self):
+        root,state=self.begin_cutover_fixture()
+        all_ids=dict(state['roleIds'],**{w._APPEND_ROLE:state['oldGeneration']['containerId']})
+        states={role:'running' for role in all_ids}
+        def output(_config,_deps,args,**kw):
+            if args[:2]==['docker','compose']:
+                return all_ids.get(args[-1],'')
+            if args[:2]==['docker','ps']:
+                return '\n'.join(all_ids.values())
+            if args[:3]==['docker','container','inspect']:
+                cid=args[-1];role=next(key for key,val in all_ids.items() if val==cid);status=states[role]
+                return '\n'.join([cid,json.dumps({'com.docker.compose.project':'fixture','com.docker.compose.service':role,
+                  'com.docker.compose.oneoff':'False','com.docker.compose.project.working_dir':'/opt/homecloud'}),
+                  json.dumps({'Status':status,'Running':status=='running','Pid':5 if status=='running' else 0,
+                              'Paused':False,'Restarting':False,'Dead':False})])
+            raise AssertionError(args)
+        cfg={'compose_project_dir':'/opt/homecloud'}
+        with mock.patch.object(w,'check_output',side_effect=output):
+            observed=w.capture_old_role_states(cfg,object(),['docker','compose'],state)
+            self.assertEqual(observed['backend'],('2'*64,'running'))
+            all_ids['backend']='f'*64
+            with self.assertRaises(w.Refusal):w.capture_old_role_states(cfg,object(),['docker','compose'],state)
+            all_ids['backend']='2'*64
+            all_ids['foreign']='f'*64
+            with self.assertRaises(w.Refusal):w.capture_old_role_states(cfg,object(),['docker','compose'],state)
+            del all_ids['foreign'];del all_ids[w._APPEND_ROLE]
+            self.assertNotIn(w._APPEND_ROLE,w.capture_old_role_states(cfg,object(),['docker','compose'],state))
+
+    def test_capture_old_stop_holds_drain_until_app_stop_then_db_stop(self):
+        root,state=self.begin_cutover_fixture()
+        states={role:(cid,'running') for role,cid in state['roleIds'].items()}
+        states[w._APPEND_ROLE]=(state['oldGeneration']['containerId'],'running')
+        cfg={};dep=object();installed={'manifest_sha256':self.manifest};handoff=mock.Mock();auth=mock.Mock()
+        retired=False;order=[]
+        def retire(*a,**kw):
+            nonlocal retired
+            a[-1]();assert not retired;retired=True;states.pop(w._APPEND_ROLE);order.append('retire')
+            return self.proof
+        def verify_retired(*a,**kw):
+            if not retired:raise w.Refusal('not retired')
+            self.assertNotIn(w._APPEND_ROLE,states);return self.proof
+        def output(_c,_d,args,**kw):
+            self.assertEqual(args[:4],['docker','stop','--time','30'])
+            for cid in args[4:]:
+                role=next(r for r,v in states.items() if v[0]==cid)
+                states[role]=(cid,'exited');order.append(role)
+            return ''
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(w,'capture_old_role_states',side_effect=lambda *a,**kw:dict(states)))
+            stack.enter_context(mock.patch.object(w,'capture_verify_retired_writer',side_effect=verify_retired))
+            stack.enter_context(mock.patch.object(w,'retire_qualified_append_generation',side_effect=retire))
+            stack.enter_context(mock.patch.object(w,'append_ledger_directory',return_value=self.root/'ledger'))
+            stack.enter_context(mock.patch.object(w,'append_ledger_read',side_effect=lambda _d,name:self.proof if name.startswith('retired') and retired else state['oldGeneration'] if name=='active.json' and not retired else None))
+            stack.enter_context(mock.patch.object(w,'close_active_site_edge',return_value=True))
+            stack.enter_context(mock.patch.object(w,'check_output',side_effect=output))
+            stack.enter_context(mock.patch.object(w,'qualified_compose_command',return_value=['docker','compose']))
+            with self.assertRaises(w.Refusal):w.capture_stop_old_apps(cfg,dep,(1,2),installed,root,state,self.old,auth,None)
+            self.assertEqual(order,[])
+            w.capture_stop_old_apps(cfg,dep,(1,2),installed,root,state,self.old,auth,handoff)
+            self.assertEqual(order[0],'retire')
+            self.assertEqual(states['db'][1],'running');self.assertEqual(handoff.call_count>=2,True)
+            w.capture_stop_old_apps(cfg,dep,(1,2),installed,root,state,self.old,auth,None)
+            self.assertEqual(states['db'][1],'running')
+            state=w.capture_finish_old_stop(cfg,dep,root,state,self.old,auth)
+            self.assertEqual(order[-1],'db');self.assertEqual(state['phase'],'stopped')
+            self.assertTrue(all(v[1]=='exited' for v in states.values()))
 
     def test_partial_never_accepts_foreign_receipt_or_unjournaled_overlay(self):
         self.active.write_bytes(self.capability);self.overlay.write_bytes(self.new['payload'])
