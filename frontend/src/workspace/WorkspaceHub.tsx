@@ -55,6 +55,16 @@ function morphWorkspace(section: HubSection, destination: 'panel' | 'tile', navi
       document.removeEventListener('keydown', interrupt, true)
       if (stamp !== sequence) return
       running = null
+      // Reveal live content, rather than a stale loading-state snapshot, only
+      // after the glass has reached its actual destination bounds.
+      if (destination === 'panel') {
+        const panel = document.querySelector<HTMLElement>(selector)
+        if (panel) {
+          panel.dataset.workspaceReveal = 'true'
+          const clear = () => { delete panel.dataset.workspaceReveal }
+          window.setTimeout(clear, 350)
+        }
+      }
       delete root.dataset.workspaceMorph
       delete root.dataset.workspaceDirection
       commit()

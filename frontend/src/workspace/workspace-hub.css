@@ -57,30 +57,66 @@ html[data-workspace-morph="mine"] [data-workspace-tile="mine"] .workspace-glass-
 html[data-workspace-morph="mine"] [data-workspace-tile="mine"] .workspace-glass-copy,html[data-workspace-morph="received"] [data-workspace-tile="received"] .workspace-glass-copy,html[data-workspace-morph="libraries"] [data-workspace-tile="libraries"] .workspace-glass-copy{view-transition-name:hc-hub-copy}
 html[data-workspace-morph="mine"] [data-workspace-tile="mine"] .workspace-glass-arrow,html[data-workspace-morph="received"] [data-workspace-tile="received"] .workspace-glass-arrow,html[data-workspace-morph="libraries"] [data-workspace-tile="libraries"] .workspace-glass-arrow{view-transition-name:hc-hub-arrow}
 html[data-workspace-morph] .workspace-panel-content{view-transition-name:hc-hub-content;min-width:0}
-html[data-workspace-morph]::view-transition-group(hc-hub-surface){animation-duration:820ms;animation-timing-function:cubic-bezier(.33,.04,.16,1);z-index:4}
-html[data-workspace-morph]::view-transition-image-pair(hc-hub-surface){overflow:hidden;border-radius:25px;isolation:isolate;animation:hub-fluid-contour 820ms cubic-bezier(.3,.04,.24,1) both}
-html[data-workspace-direction="close"]::view-transition-image-pair(hc-hub-surface){animation-direction:reverse}
-html[data-workspace-morph]::view-transition-old(hc-hub-surface){animation:hub-glass-old 820ms ease both;mix-blend-mode:normal;object-fit:fill}
-html[data-workspace-morph]::view-transition-new(hc-hub-surface){animation:hub-glass-new 820ms ease both;mix-blend-mode:normal;object-fit:fill}
-html[data-workspace-morph]::view-transition-group(hc-hub-icon),html[data-workspace-morph]::view-transition-group(hc-hub-copy),html[data-workspace-morph]::view-transition-group(hc-hub-arrow),html[data-workspace-morph]::view-transition-group(hc-hub-content){z-index:5;animation-duration:820ms}
-html[data-workspace-morph]::view-transition-old(hc-hub-icon),html[data-workspace-morph]::view-transition-old(hc-hub-copy),html[data-workspace-morph]::view-transition-old(hc-hub-arrow){animation:hub-ink-out 250ms ease both;mix-blend-mode:normal}
-html[data-workspace-morph]::view-transition-new(hc-hub-icon),html[data-workspace-morph]::view-transition-new(hc-hub-copy),html[data-workspace-morph]::view-transition-new(hc-hub-arrow){animation:hub-ink-in 340ms 440ms cubic-bezier(.2,.8,.2,1) both;mix-blend-mode:normal}
-html[data-workspace-morph]::view-transition-old(hc-hub-content){animation:hub-content-out 250ms ease both;mix-blend-mode:normal}
-html[data-workspace-morph]::view-transition-new(hc-hub-content){animation:hub-content-in 400ms 400ms cubic-bezier(.2,.8,.2,1) both;mix-blend-mode:normal}
-html[data-workspace-morph]::view-transition-old(hc-hub-mine),html[data-workspace-morph]::view-transition-old(hc-hub-received),html[data-workspace-morph]::view-transition-old(hc-hub-libraries){animation:hub-disperse 430ms cubic-bezier(.3,.7,.2,1) both}
-html[data-workspace-morph]::view-transition-new(hc-hub-mine),html[data-workspace-morph]::view-transition-new(hc-hub-received),html[data-workspace-morph]::view-transition-new(hc-hub-libraries){animation:hub-collect 500ms 260ms both}
-@keyframes hub-fluid-contour{
-  0%,100%{border-radius:25px;transform:scale(1);filter:brightness(1);box-shadow:0 10px 24px #0003}
-  13%{border-radius:38px 24px 44px 25px;transform:scale(.975,1.055);filter:brightness(1.13);box-shadow:0 10px 32px #0005,0 0 25px #c5df6f22}
-  39%{border-radius:50px 35px 36px 46px;transform:scale(1.018,.975);filter:brightness(1.16);box-shadow:0 12px 35px #0005,0 0 20px #c5df6f26}
-  72%{border-radius:26px 35px 25px 34px;transform:scale(1.008,1.012);filter:brightness(1.035);box-shadow:0 12px 26px #0004}
+html[data-workspace-morph] .workspace-hub-heading{view-transition-name:hc-hub-heading}
+html[data-workspace-morph] .workspace-hub-back{view-transition-name:hc-hub-back}
+html[data-workspace-morph]::view-transition-old(hc-hub-heading),html[data-workspace-morph]::view-transition-old(hc-hub-back){animation:hub-ink-out 155ms ease both}
+html[data-workspace-morph]::view-transition-new(hc-hub-back){animation:hub-ink-in 220ms 450ms ease both}
+html[data-workspace-morph]::view-transition-new(hc-hub-heading){animation:hub-ink-in 240ms 610ms ease both}
+
+/* A single synthetic glass surface bridges the two real snapshots.  Keeping
+   the old and new rectangular photographs superposed creates two borders;
+   the middle of the motion instead belongs to this one fluid, lit surface. */
+html[data-workspace-morph]::view-transition-group(hc-hub-surface){animation-duration:650ms;animation-timing-function:cubic-bezier(.27,.58,.13,1);animation-fill-mode:both;z-index:4}
+html[data-workspace-direction="close"]::view-transition-group(hc-hub-surface){animation-delay:170ms;animation-duration:610ms}
+html[data-workspace-morph]::view-transition-image-pair(hc-hub-surface){
+  box-sizing:border-box;overflow:hidden;border-radius:25px;isolation:isolate;
+  border:1.5px solid transparent;
+  background-image:linear-gradient(112deg,transparent 17%,rgb(209 247 142 / 5%) 31%,rgb(249 255 216 / 66%) 43%,rgb(224 251 154 / 30%) 47%,transparent 62%),radial-gradient(ellipse at 12% 0%,rgb(211 246 140 / 30%),transparent 65%),linear-gradient(145deg,rgb(53 71 32 / 78%),rgb(22 28 16 / 94%));
+  background-size:240% 125%,100% 100%,100% 100%;background-repeat:no-repeat;
+  background-position:105% 50%,center,center;
+  -webkit-backdrop-filter:blur(16px) saturate(155%);backdrop-filter:blur(16px) saturate(155%);
+  animation:hub-liquid-shell 760ms linear both;
 }
-@keyframes hub-glass-old{0%,22%{opacity:1}78%,100%{opacity:0}}
-@keyframes hub-glass-new{0%,15%{opacity:0}65%,100%{opacity:1}}
-@keyframes hub-ink-out{0%{opacity:1;transform:none}100%{opacity:0;transform:translateY(-5px) scale(.96);filter:blur(2px)}}
-@keyframes hub-ink-in{0%{opacity:0;transform:translateY(7px) scale(.97);filter:blur(2px)}100%{opacity:1;transform:none;filter:none}}
-@keyframes hub-content-out{0%{opacity:1;transform:none}100%{opacity:0;transform:translateY(7px);filter:blur(2px)}}
-@keyframes hub-content-in{0%{opacity:0;transform:translateY(12px);filter:blur(2px)}100%{opacity:1;transform:none;filter:none}}
+html[data-workspace-direction="close"]::view-transition-image-pair(hc-hub-surface){animation:hub-liquid-shell-close 920ms linear both}
+html[data-workspace-morph]::view-transition-old(hc-hub-surface),html[data-workspace-morph]::view-transition-new(hc-hub-surface){width:100%;height:100%;object-fit:fill;mix-blend-mode:normal;}
+html[data-workspace-morph]::view-transition-old(hc-hub-surface){animation:hub-shell-source 760ms linear both}
+html[data-workspace-morph]::view-transition-new(hc-hub-surface){animation:hub-shell-target 760ms linear both}
+html[data-workspace-direction="close"]::view-transition-old(hc-hub-surface){animation:hub-shell-source-close 920ms linear both}
+html[data-workspace-direction="close"]::view-transition-new(hc-hub-surface){animation:hub-shell-target-close 920ms linear both}
+html[data-workspace-morph]::view-transition-group(hc-hub-icon),html[data-workspace-morph]::view-transition-group(hc-hub-copy),html[data-workspace-morph]::view-transition-group(hc-hub-arrow),html[data-workspace-morph]::view-transition-group(hc-hub-content){z-index:5;animation-duration:760ms}
+html[data-workspace-direction="close"]::view-transition-group(hc-hub-icon),html[data-workspace-direction="close"]::view-transition-group(hc-hub-copy),html[data-workspace-direction="close"]::view-transition-group(hc-hub-arrow),html[data-workspace-direction="close"]::view-transition-group(hc-hub-content){animation-duration:920ms}
+html[data-workspace-morph]::view-transition-old(hc-hub-icon),html[data-workspace-morph]::view-transition-old(hc-hub-copy),html[data-workspace-morph]::view-transition-old(hc-hub-arrow){animation:hub-ink-out 155ms ease both;mix-blend-mode:normal}
+html[data-workspace-morph]::view-transition-new(hc-hub-icon),html[data-workspace-morph]::view-transition-new(hc-hub-copy),html[data-workspace-morph]::view-transition-new(hc-hub-arrow){animation:hub-ink-in 140ms 780ms cubic-bezier(.2,.8,.2,1) both;mix-blend-mode:normal}
+html[data-workspace-morph]::view-transition-old(hc-hub-content){animation:hub-content-out 160ms ease both;mix-blend-mode:normal}
+/* Never expose rows outside the moving glass or snapshot an unfinished fetch.
+   Once the final shape is in place, the actual DOM fades in. */
+html[data-workspace-direction="open"] .workspace-panel-content{opacity:0}
+html[data-workspace-direction="open"]::view-transition-new(hc-hub-content){opacity:0;animation:none}
+html:not([data-workspace-morph]) [data-workspace-reveal="true"] .workspace-panel-content{animation:hub-content-in 260ms cubic-bezier(.2,.8,.2,1) both}
+html[data-workspace-morph]::view-transition-old(hc-hub-mine),html[data-workspace-morph]::view-transition-old(hc-hub-received),html[data-workspace-morph]::view-transition-old(hc-hub-libraries){animation:hub-disperse 430ms cubic-bezier(.3,.7,.2,1) both}
+html[data-workspace-morph]::view-transition-new(hc-hub-mine),html[data-workspace-morph]::view-transition-new(hc-hub-received),html[data-workspace-morph]::view-transition-new(hc-hub-libraries){animation:hub-collect 360ms 460ms both}
+@keyframes hub-liquid-shell{
+  0%{border-radius:25px;transform:scale(1);border-color:transparent;box-shadow:none;background-position:105% 50%,center,center;filter:brightness(.95)}
+  15%{border-radius:42px 28px 50px 24px;transform:scale(.97,1.035);border-color:#e4ffbd;box-shadow:inset 0 0 3px 1px #efffd3,inset 0 0 25px #c5ee6b65,0 0 34px #c5ee6b40;background-position:88% 50%,center,center;filter:brightness(1.13)}
+  42%{border-radius:58px 25px 42px 47px;transform:scale(1.018,.985);border-color:#f6ffda;box-shadow:inset 0 0 4px 1px #f4ffd8,inset 0 0 34px #dafa8b78,0 0 42px #c2ea6b46;background-position:42% 50%,center,center;filter:brightness(1.28)}
+  72%{border-radius:31px 46px 26px 35px;transform:scale(1.007,1.005);border-color:#d5f498;box-shadow:inset 0 0 2px 1px #e6ffc4,inset 0 0 16px #bde77342,0 0 18px #bde77327;background-position:0% 50%,center,center;filter:brightness(1.08)}
+  100%{border-radius:25px;transform:scale(1);border-color:transparent;box-shadow:none;background-position:-26% 50%,center,center;filter:brightness(1)}
+}
+@keyframes hub-liquid-shell-close{
+  0%,16%{border-radius:25px;transform:scale(1);border-color:transparent;box-shadow:none;background-position:-26% 50%,center,center;filter:brightness(1)}
+  34%{border-radius:30px 45px 28px 39px;transform:scale(1.015,.985);border-color:#e4ffbd;box-shadow:inset 0 0 3px 1px #efffd3,inset 0 0 22px #c5ee6b65,0 0 28px #c5ee6b40;background-position:0% 50%,center,center;filter:brightness(1.13)}
+  59%{border-radius:47px 26px 53px 29px;transform:scale(.985,1.035);border-color:#f6ffda;box-shadow:inset 0 0 4px 1px #f4ffd8,inset 0 0 34px #dafa8b78,0 0 42px #c2ea6b46;background-position:42% 50%,center,center;filter:brightness(1.28)}
+  83%{border-radius:35px 22px 39px 24px;transform:scale(1.008,.995);border-color:#d5f498;box-shadow:inset 0 0 2px 1px #e6ffc4,inset 0 0 16px #bde77342,0 0 18px #bde77327;background-position:88% 50%,center,center;filter:brightness(1.08)}
+  100%{border-radius:25px;transform:scale(1);border-color:transparent;box-shadow:none;background-position:105% 50%,center,center;filter:brightness(1)}
+}
+@keyframes hub-shell-source{0%,5%{opacity:1}22%,100%{opacity:0}}
+@keyframes hub-shell-target{0%,69%{opacity:0}100%{opacity:1}}
+@keyframes hub-shell-source-close{0%,16%{opacity:1}31%,100%{opacity:0}}
+@keyframes hub-shell-target-close{0%,76%{opacity:0}100%{opacity:1}}
+@keyframes hub-ink-out{0%{opacity:1;transform:none}100%{opacity:0;transform:translateY(-3px) scale(.98);filter:blur(2px)}}
+@keyframes hub-ink-in{0%{opacity:0;transform:translateY(4px) scale(.98);filter:blur(2px)}100%{opacity:1;transform:none;filter:none}}
+@keyframes hub-content-out{0%{opacity:1;transform:none}100%{opacity:0;transform:translateY(4px);filter:blur(1px)}}
+@keyframes hub-content-in{0%{opacity:0;transform:translateY(6px)}100%{opacity:1;transform:none}}
 @keyframes hub-disperse{0%{opacity:1;transform:scale(1)}100%{opacity:0;transform:translateY(12px) scale(.93);filter:blur(4px)}}
 @keyframes hub-collect{0%{opacity:0;transform:translateY(10px) scale(.95)}100%{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){.workspace-glass-tile,.workspace-glass-tile::before,.workspace-glass-tile::after,.workspace-glass-core,.workspace-glass-relief::before,.workspace-glass-relief::after,.workspace-glass-arrow{transition:none!important;transform:none!important}.workspace-glass-tile:hover{transform:none}}
