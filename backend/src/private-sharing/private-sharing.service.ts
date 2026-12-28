@@ -4,6 +4,7 @@ import { DataSource, EntityManager } from "typeorm";
 import { UserInfo } from "../auth/jwt.strategy";
 import { hasActiveAuthFamily } from "../auth/auth-family";
 import { assertVisibleAncestors } from "../files/file-visibility";
+import { officeKind, OFFICE_INPUT_LIMIT } from "../previews/isolated-preview/office-contract";
 import { normalizeUserEmail } from "../users/user-email";
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -19,12 +20,22 @@ type Grant={id:string;ownerUserId:number;recipientUserId:number;targetFileId:num
 type LockedUser={id:number;isActive:boolean;sessionVersion:string;legacyAccessRevoked:boolean;email:string};
 const SAFE_MIMES=new Set(["image/jpeg","image/png","image/webp","image/gif","application/pdf","video/mp4","video/webm","video/ogg","audio/mp4","audio/webm","audio/ogg","audio/mpeg","audio/wav","audio/flac"]);
 export const isPrivatePreviewMime=(mime:unknown)=>typeof mime==="string"&&SAFE_MIMES.has(mime);
+export function privatePreviewKind(file:Pick<FileRow,"name"|"mimeType"|"size">):"native"|"text"|"office"|null {
+  const office=officeKind(file.name);
+  if(office)return Number(file.size)>0&&Number(file.size)<=OFFICE_INPUT_LIMIT?"office":null;
+  if(isPrivatePreviewMime(file.mimeType))return "native";
+  const mime=file.mimeType?.split(";",1)[0].trim().toLowerCase()??"";
+  // Text is delivered only as inert UTF-8 text/plain, never rendered HTML.
+  if(mime==="text/html"||mime==="application/xhtml+xml"||mime==="image/svg+xml")return null;
+  if(mime.startsWith("text/")||["application/json","application/javascript","application/xml"].includes(mime))return "text";
+  return null;
+}
 
 function pageInput(raw:Record<string,unknown>,kind:"grant"|"children"|"outgoing") {
   const keys=["cursor","query","limit",...(kind==="children"?["folderId"]:kind==="outgoing"?["fileId"]:[])];
   if(Object.keys(raw).some(key=>!keys.includes(key)))throw new BadRequestException("Invalid private share query");
   const limit=raw.limit??"25",query=raw.query??"";
-  if(typeof limit!=="string"||!/^([1-9]|[1-4][0-9]|50)$/.test(limit)||typeof query!=="string"||query.length>200||/[\u0000-\u001f]/.test(query))throw new BadRequestException("Invalid private share query");
+  if(typeof limit!=="string"||!/^([1-9]|[1-4][0-9]|50)$/.test(limit)||typeof query!=="string"||query.length>200||[...query].some(ch=>ch.charCodeAt(0)<32))throw new BadRequestException("Invalid private share query");
   const cursor=raw.cursor===undefined?null:kind==="children"?privateFileId(raw.cursor):privateGrantId(raw.cursor);
   return {limit:Number(limit),query:query.trim(),cursor,fileId:kind==="outgoing"&&raw.fileId!==undefined?privateFileId(raw.fileId):null,folderId:kind==="children"?privateFileId(raw.folderId):null};
 }
@@ -84,7 +95,7 @@ export class PrivateSharingService {
     const [row]:Grant[]=await manager.query(grantSelect+' WHERE g.id=$1',[id]);if(!row)throw unavailable();return row;
   }
   private row(grant:Grant,file:FileRow,outgoing=false){
-    return {id:grant.id,ownerName:grant.ownerName,fileId:file.id,folderId:file.folderId,name:file.name,isFolder:file.isFolder,mimeType:file.mimeType,size:file.size,updatedAt:file.updatedAt,createdAt:grant.createdAt,revokedAt:grant.revokedAt,canPreview:!file.isFolder&&isPrivatePreviewMime(file.mimeType),...(outgoing?{recipientName:grant.recipientName,recipientEmail:grant.recipientEmail}:{})};
+    return {id:grant.id,ownerName:grant.ownerName,fileId:file.id,folderId:file.folderId,name:file.name,isFolder:file.isFolder,mimeType:file.mimeType,size:file.size,updatedAt:file.updatedAt,createdAt:grant.createdAt,revokedAt:grant.revokedAt,canPreview:!file.isFolder&&privatePreviewKind(file)!==null,...(outgoing?{recipientName:grant.recipientName,recipientEmail:grant.recipientEmail}:{})};
   }
   async create(user:UserInfo,raw:Record<string,unknown>){
     if(!raw||Object.keys(raw).some(key=>!["fileId","recipientEmail"].includes(key))||typeof raw.fileId!=="number"||typeof raw.recipientEmail!=="string"||raw.recipientEmail.length>512)throw new BadRequestException("Invalid private share request");
