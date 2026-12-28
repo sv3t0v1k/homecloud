@@ -2147,11 +2147,14 @@ def append_ipc_snapshot():
         return {'generation':value,'directory':[info.st_dev,info.st_ino],'file':[before.st_dev,before.st_ino],'socket':[socket.st_dev,socket.st_ino]}
     finally:os.close(fd)
 
-def inspect_qualified_append_writer(config,deps,installed,project,binding,*,allow_stopped=False):
+def inspect_qualified_append_writer(config,deps,installed,project,binding,*,allow_stopped=False,allow_created=False):
     """Use only signed exact Compose application image and actual capless writer.
     No export observation or network call to the NAS occurs here.
     """
-    require(type(binding) is dict and 'append_writer' in binding,'NFS append writer not approved')
+    require(type(binding) is dict and 'append_writer' in binding and type(allow_created) is bool
+            and (not allow_created or (not allow_stopped and
+                'HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES' in binding['append_writer'].get('environment',{}))),
+            'NFS append writer not approved')
     command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
     docker=command[:command.index('compose')]
     rendered=json.loads(check_output(config,deps,command+['config','--format','json'],timeout=15))
@@ -2194,6 +2197,11 @@ def inspect_qualified_append_writer(config,deps,installed,project,binding,*,allo
             'untrusted writer environment')
     verify_recovery_mounts(config,deps,docker,role,cid,rendered_service,read_runtime_values(config))
     require(state.get('Paused') is False and state.get('Restarting') is False and state.get('Dead') is False,'invalid NFS append writer state')
+    if allow_created and state.get('Status')=='created':
+        require(state.get('Running') is False and state.get('Pid')==0 and item.get('RestartCount')==0
+                and re.fullmatch(r'0001-01-01T00:00:00(?:\.0+)?Z',state.get('StartedAt','')),
+                'NFS capture writer is not a never-started signed candidate')
+        return {'containerId':cid,'startedAt':state['StartedAt'],'created':True}
     if allow_stopped and state.get('Status')=='exited' and state.get('Running') is False and state.get('Pid')==0:
         return {'containerId':cid,'startedAt':state['StartedAt'],'stopped':True}
     require(state.get('Running') is True and state.get('Status')=='running' and state.get('Health',{}).get('Status')=='healthy','writer not locally ready')
@@ -11165,6 +11173,9 @@ def capture_verify_ready_runtime(config,deps,installed,project,proof,state):
             and {role:value['container_id'] for role,value in proof['containers'].items()}==state['newRoleIds'],
             'NFS capture signed application projection or role identity differs')
     ledger=append_ledger_directory();registered=append_ledger_read(ledger,'active.json')
+    old=dict(state['oldGeneration'],phase='retired')
+    require(append_ledger_read(ledger,'retired-'+old['generationId']+'.json')==old,
+            'NFS capture old retired receipt changed at readiness')
     observed=inspect_qualified_append_writer(config,deps,installed,project,binding)
     require(registered==observed['receipt']==state['newGeneration'] and observed['stopped'] is False
             and not _nfs_profile_present(ledger/'retirement.pending.json'),
@@ -11177,6 +11188,7 @@ def capture_retire_cutover(root,state,confirm_ready_edge):
     capture_verify_fence(root,state);journal,_=capture_verify_publication(root,state)
     require(not _nfs_profile_present(journal),'NFS capture inner journal remains')
     confirm_ready_edge();capture_verify_fence(root,state);capture_verify_publication(root,state)
+    require(not _nfs_profile_present(journal),'NFS capture inner journal reappeared')
     (root/CAPTURE_CUTOVER_NAME).unlink();fsync_dir(root)
     require(read_capture_cutover(root) is None,'NFS capture cutover intent retirement incomplete')
 
@@ -11188,8 +11200,12 @@ def capture_project_role_states(config,deps,command,project,roles):
     docker=command[:command.index('compose')]
     require(type(project) is str and re.fullmatch(r'[a-z0-9][a-z0-9_-]*',project),'invalid NFS capture project')
     result={}
+    def by_role(role):
+        return check_output(config,deps,docker+['ps','--all','--quiet','--no-trunc',
+                     '--filter','label=com.docker.compose.project='+project,
+                     '--filter','label=com.docker.compose.service='+role],timeout=10)
     for role in sorted(roles):
-        cid=check_output(config,deps,command+['ps','--all','-q',role],timeout=10)
+        cid=by_role(role)
         if not cid:continue
         require(_nfs_valid_sha(cid) and cid not in [v[0] for v in result.values()],'ambiguous NFS capture project role')
         fields=check_output(config,deps,docker+['container','inspect','--format','{{.Id}}\n{{json .Config.Labels}}\n{{json .State}}',cid],timeout=10).splitlines()
@@ -11205,8 +11221,7 @@ def capture_project_role_states(config,deps,command,project,roles):
         result[role]=(cid,status)
     project_ids=check_output(config,deps,docker+['ps','--all','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+project],timeout=10).splitlines()
     require(len(project_ids)==len(result) and set(project_ids)=={x[0] for x in result.values()}
-            and all(check_output(config,deps,command+['ps','--all','-q',role],timeout=10)==(result[role][0] if role in result else '')
-                    for role in sorted(roles)),'NFS capture project contains an unowned or changed container')
+            and all(by_role(role)==(result[role][0] if role in result else '') for role in sorted(roles)),'NFS capture project contains an unowned or changed container')
     return result
 
 
@@ -11300,6 +11315,270 @@ def capture_finish_old_stop(config,deps,root,state,binding,confirm_authority):
         require(all(status=='exited' for _,status in observe().values()),'NFS capture old project stop incomplete')
     stopped()
     return capture_mark_stopped(root,state,dict(state['oldGeneration'],phase='retired'),stopped)
+
+
+def capture_qualify_start_selection(config,deps,installed,command,root,state,binding):
+    require(state.get('phase')=='starting','NFS capture application startup lacks its exact phase')
+    capture_verify_fence(root,state);journal,_=capture_verify_publication(root,state)
+    require(not _nfs_profile_present(journal) and not _nfs_profile_present(root/'maintenance.inhibit')
+            and binding['authority_sha256']==state['publication']['new_authority_sha256']
+            and binding['sha256']==state['publication']['new_overlay_sha256'],
+            'NFS capture committed startup authority differs')
+    project=state['project'];roles=state['roleIds']
+    observed=capture_project_role_states(config,deps,command,project,set(roles)|{_APPEND_ROLE})
+    for role,(cid,status) in observed.items():
+        if role==_APPEND_ROLE:continue # separately qualified process/IPC/ledger
+        if cid==roles[role] and status=='exited':continue # exact prior stopped container
+        require(status in ('running','created') and (role!='backend' or cid!=roles[role]),
+                'NFS capture startup encountered a failed or old active backend')
+        options={'roles':(role,),'expected_receipt':binding['ssd']}
+        if cid==roles[role] and status=='running':
+            try:proof=qualify_upload_runtime(config,deps,installed,project,**options)
+            except Refusal:proof=qualify_upload_runtime(config,deps,installed,project,capture_startup=True,**options)
+        else:
+            proof=qualify_upload_runtime(config,deps,installed,project,capture_startup=True,**options)
+        require(proof['manifest_sha256']==state['manifestSha256'] and proof['runtime_sha256']==state['runtimeSha256']
+                and proof['project']==project and proof['upload']==binding['ssd']
+                and set(proof['containers'])=={role} and proof['containers'][role]['container_id']==cid,
+                'NFS capture startup role is not the exact signed candidate')
+    require(capture_project_role_states(config,deps,command,project,set(roles)|{_APPEND_ROLE})==observed,
+            'NFS capture startup roles changed during qualification')
+    return observed
+
+
+def capture_start_writer(config,deps,installed,project,binding,confirm_authority):
+    """Resume only the signed new writer. A pre-start crash may leave a
+    never-started exact Compose container; no transport/ledger may coexist.
+    """
+    require(callable(confirm_authority),'NFS capture writer startup lacks authority')
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd']);docker=command[:command.index('compose')]
+    def selected():return check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+    confirm_authority();cid=selected()
+    if cid:
+        require(_nfs_valid_sha(cid),'ambiguous NFS capture writer startup role')
+        observed=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_created=True)
+        if observed.get('created') is True:
+            ledger=append_ledger_directory()
+            def empty():
+                require(append_ledger_read(ledger,'active.json') is None and not _nfs_profile_present(ledger/'retirement.pending.json')
+                        and not _nfs_profile_present(_APPEND_IPC/'generation.json') and not _nfs_profile_present(_APPEND_IPC/'writer.sock'),
+                        'NFS capture prepared writer transport or ledger is already owned')
+            empty();confirm_authority()
+            require(selected()==cid==observed['containerId'] and inspect_qualified_append_writer(config,deps,installed,project,binding,allow_created=True)==observed,
+                    'NFS capture prepared writer changed before start')
+            empty();check_output(config,deps,docker+['start',cid],timeout=20)
+            deadline=time.monotonic()+60
+            while True:
+                require(selected()==cid,'NFS capture starting writer changed')
+                health=check_output(config,deps,docker+['container','inspect','--format','{{.State.Health.Status}}',cid],timeout=10)
+                if health=='healthy':break
+                require(health=='starting' and time.monotonic()<deadline,'NFS capture prepared writer did not become ready')
+                time.sleep(1)
+    confirm_authority()
+    result=start_registered_append_writer(config,deps,installed,project,binding)
+    confirm_authority()
+    return result
+
+
+def capture_verify_host_authority(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state):
+    verify_ssd_rollback_locks(descriptors)
+    require(read_capture_cutover(root)==state,'NFS capture root intent changed')
+    assert_no_foreign_operation(**({'capture_state':state} if state is not None else {}))
+    require(not journal_exists() and not any(os.path.lexists(path) for path in
+            (checkpoint_intent(),BASE_DIR/'status'/'archiving.json',BASE_DIR/'inbox'/'request.json')),
+            'NFS capture requires idle signed updater')
+    status_path=BASE_DIR/'status'/'current.json'
+    if os.path.lexists(status_path):
+        status=read_json_root(status_path,0o640,GID,4096,(1,2))
+        require(status.get('format')==STATUS_FORMAT and (status.get('status')=='STOP'
+                or (status.get('status'),status.get('phase'))==('INSTALLED','COMPLETE')),
+                'NFS capture update is not terminal')
+    key=load_public_key()
+    require(read_installed_lock()==(installed,payload) and verify_local_deployment(config,deps,key)==(installed,payload)
+            and verify_recovery_runtime(config,key,signed_updates=True)==(project,runtime_hash)
+            and read_upload_lifecycle_inventory()[2]==inventory and read_upload_lifecycle_contract(config,installed)==ssd
+            and ssd['mode']=='on','NFS capture signed source, inventory or runtime changed')
+    if state is not None:
+        require(state['manifestSha256']==installed['manifest_sha256'] and state['inventorySha256']==_nfs_sha(inventory)
+                and state['project']==project and state['runtimeSha256']==runtime_hash
+                and state['ssdContractSha256']==_nfs_sha(canonical(ssd).encode('ascii')),
+                'NFS capture journal belongs to another signed runtime')
+
+
+def capture_start_application(config,deps,descriptors,installed,root,state,binding,confirm_authority):
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+    project=state['project'];receipt=state['publication']
+    require(state.get('phase')=='starting' and callable(confirm_authority)
+            and binding['authority_sha256']==receipt['new_authority_sha256'] and binding['sha256']==receipt['new_overlay_sha256'],
+            'NFS capture startup lacks exact signed binding')
+    confirm_authority();capture_complete_start_handoff(root,state)
+    ledger=append_ledger_directory();old=dict(state['oldGeneration'],phase='retired')
+    require(append_ledger_read(ledger,'retired-'+old['generationId']+'.json')==old
+            and not _nfs_profile_present(ledger/'retirement.pending.json'),'NFS capture old generation retirement disappeared')
+    require(close_active_site_edge(config,deps,lock_fds=descriptors),'NFS capture public edge did not close')
+    capture_qualify_start_selection(config,deps,installed,command,root,state,binding)
+    generation=capture_start_writer(config,deps,installed,project,binding,confirm_authority)
+    require(generation['phase']=='active' and generation['generationId']!=old['generationId']
+            and generation['containerId']!=old['containerId'] and generation['sourceIdentity']==old['sourceIdentity']
+            and generation['authoritySha256']==binding['authority_sha256'],'NFS capture new writer is not the committed source')
+    observed=capture_qualify_start_selection(config,deps,installed,command,root,state,binding)
+    require(observed.get(_APPEND_ROLE)==(generation['containerId'],'running'),
+            'NFS capture registered writer changed before application start')
+    confirm_authority()
+    require(capture_qualify_start_selection(config,deps,installed,command,root,state,binding)==observed,
+            'NFS capture app selection changed before start')
+    # No force-recreate: previously healthy signed roles remain untouched.
+    check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--wait','--wait-timeout','180',*sorted(state['roleIds'])],timeout=240)
+    confirm_authority()
+    proof=qualify_upload_runtime(config,deps,installed,project,expected_receipt=binding['ssd'])
+    verify_database_migrations(config,deps,installed)
+    require(append_ledger_read(ledger,'active.json')==generation
+            and inspect_qualified_append_writer(config,deps,installed,project,binding)['receipt']==generation
+            and qualify_upload_runtime(config,deps,installed,project,expected_receipt=binding['ssd'])==proof,
+            'NFS capture startup readiness changed')
+    confirm_authority()
+    return generation,proof
+
+
+def drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state):
+    """Explicit same-generation cutover and replay, while owning both locks.
+    No publication can occur before the prior exact writer is retired and
+    the old application is stopped. Each subsequent transition is durable.
+    """
+    def host():
+        capture_verify_host_authority(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state)
+    host()
+    if state is None:
+        require(not _nfs_profile_present(root.parent/EXTERNAL_NFS_CAPTURE_PROFILE_NAME)
+                and not _nfs_profile_present(root.parent/EXTERNAL_NFS_CAPTURE_PENDING_NAME),
+                'NFS capture capability is already active or has an unowned pending proof')
+        old=qualified_external_compose(config,installed)
+        require(external_binding_has_append(old) and old['ssd']==ssd,'NFS capture requires exact existing v3 binding')
+        proof=qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
+        require(proof['manifest_sha256']==installed['manifest_sha256'] and proof['runtime_sha256']==runtime_hash
+                and proof['project']==project and proof['upload']==ssd,'NFS capture old signed runtime differs')
+        verify_database_migrations(config,deps,installed)
+        observed=inspect_qualified_append_writer(config,deps,installed,project,old);active=observed['receipt']
+        ledger=append_ledger_directory()
+        require(append_ledger_read(ledger,'active.json')==active and not _nfs_profile_present(ledger/'retirement.pending.json'),
+                'NFS capture requires the exact registered active old writer')
+        roles={role:value['container_id'] for role,value in proof['containers'].items()}
+        command=qualified_compose_command(config,old,upload_receipt=ssd)
+        require(capture_project_role_states(config,deps,command,project,set(roles)|{_APPEND_ROLE})==
+                {r:(cid,'running') for r,cid in dict(roles,**{_APPEND_ROLE:active['containerId']}).items()},
+                'NFS capture exact old project roles differ')
+        factory,confirm_runtime=bind_ssd_drain_session(config,deps,installed,project,ssd)
+        with ssd_update_drain(factory,confirm_runtime,timeout=120) as handoff:
+            def confirm():
+                host();handoff()
+                require(qualified_external_compose(config,installed)==old and qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)==proof
+                        and inspect_qualified_append_writer(config,deps,installed,project,old)==observed
+                        and append_ledger_read(ledger,'active.json')==active,'NFS capture old generation changed under drain')
+            state=begin_capture_cutover(root,old,installed['manifest_sha256'],inventory,project,active,roles,confirm,runtime_sha256=runtime_hash)
+            capture_stop_old_apps(config,deps,descriptors,installed,root,state,old,host,handoff)
+        state=capture_finish_old_stop(config,deps,root,state,old,host)
+    elif state['phase']=='drained':
+        old=qualified_external_compose(config,installed)
+        require(external_binding_has_append(old) and old['sha256']==state['oldOverlaySha256']
+                and old['authority_sha256']==state['oldAuthoritySha256'],'NFS capture old replay binding changed')
+        command=qualified_compose_command(config,old,upload_receipt=ssd)
+        observed=capture_old_role_states(config,deps,command,state)
+        if observed['backend'][1]=='running':
+            require(observed['db'][1]=='running','NFS capture old database stopped before its backend')
+            factory,confirm_runtime=bind_ssd_drain_session(config,deps,installed,project,ssd)
+            with ssd_update_drain(factory,confirm_runtime,timeout=120) as handoff:
+                capture_stop_old_apps(config,deps,descriptors,installed,root,state,old,host,handoff)
+        else:
+            capture_stop_old_apps(config,deps,descriptors,installed,root,state,old,host,None)
+        state=capture_finish_old_stop(config,deps,root,state,old,host)
+
+    def old_stopped():
+        host()
+        base=base_compose_command(config,upload_receipt=ssd)
+        edge=qualified_active_site_edge(config,deps=deps)
+        require(edge is not None,'NFS capture requires the signed site edge')
+        selection=capture_old_role_states(config,deps,base+['-f',edge['path']],state)
+        capture_verify_retired_writer(state,selection)
+        require(all(status=='exited' for _,status in selection.values()),'NFS capture old project restarted')
+
+    if state['phase']=='stopped':
+        old_stopped()
+        binding,receipt=publish_stopped_capture_binding(config,deps,descriptors,installed,payload,project,
+                                                          state['oldGeneration']['generationId'],old_stopped)
+        require(binding['authority_sha256']==receipt['new_authority_sha256'] and binding['sha256']==receipt['new_overlay_sha256'],
+                'NFS capture publication binding differs')
+        state=capture_mark_published(root,state,receipt,old_stopped)
+    if state['phase']=='published':
+        old_stopped();capture_finish_publication(root,state)
+        binding=qualified_external_compose(config,installed)
+        require(external_binding_has_append(binding) and binding['authority_sha256']==state['publication']['new_authority_sha256']
+                and binding['sha256']==state['publication']['new_overlay_sha256'] and binding['ssd']==ssd,
+                'NFS capture committed startup plan differs')
+        state=capture_begin_start(root,state,old_stopped)
+    if state['phase']=='starting':
+        host();binding=qualified_external_compose(config,installed)
+        generation,proof=capture_start_application(config,deps,descriptors,installed,root,state,binding,host)
+        roles={role:value['container_id'] for role,value in proof['containers'].items()}
+        def ready():
+            host()
+            require(qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)==proof
+                    and append_ledger_read(append_ledger_directory(),'active.json')==generation
+                    and inspect_qualified_append_writer(config,deps,installed,project,binding)['receipt']==generation,
+                    'NFS capture final qualified runtime changed')
+        state=capture_mark_committing(root,state,generation,roles,ready)
+    require(state['phase']=='committing','NFS capture has not reached committing')
+    host()
+    # A previous crash may have left READY open; close and requalify before
+    # retiring the admission fence, preserving any independent manual pause.
+    require(close_active_site_edge(config,deps,lock_fds=descriptors),'NFS capture cannot re-prove the signed public edge')
+    def edge_ready():
+        host()
+        proof=qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
+        capture_verify_ready_runtime(config,deps,installed,project,proof,state)
+        require(open_active_site_edge(config,deps,descriptors,capture_state=state),'NFS capture signed public edge not ready')
+    capture_retire_cutover(root,state,edge_ready)
+
+
+def activate_external_nfs_capture_libraries(deps,*,channel=None):
+    """Explicit root-only operator action, with exact durable replay. The
+    initial signed update itself does not activate the new NAS capability.
+    """
+    require(NFS_APPEND_RUNTIME_ENABLED and os.geteuid()==0 and sys.platform=='linux'
+            and globals().get('__homecloud_ssd_launcher_protocol__')==SSD_LAUNCHER_PROTOCOL,
+            'NFS capture activation requires the permanent signed Linux launcher')
+    config=load_config();channel=configured_channel(config) if channel is None else channel
+    check_ssd_setup(config,channel);descriptors=acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors);key=load_public_key();installed,payload=read_installed_lock()
+        require(verify_local_deployment(config,deps,key)==(installed,payload)
+                and 'AddNfsResumableCapture1792834500000' in installed.get('schema_migrations',[]),
+                'NFS capture requires the exact installed signed capture migration')
+        require_bound_runtime_launcher(config,installed);verify_ssd_update_source_protocol(config,installed)
+        preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+        require(preflight.get('EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL')==EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL
+                and all(callable(preflight.get(name)) for name in ('observe_nfs_capture_capability','project_qualified_capture_envelope')),
+                'signed capture capability proof is missing')
+        require_external_checkpoint_helper(load_signed_module(config,installed,'update-backup.py'),append=True)
+        require_append_tmpfiles()
+        project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+        ssd=read_upload_lifecycle_contract(config,installed);inventory=read_upload_lifecycle_inventory()[2]
+        root=CONFIG_PATH.parent/'maintenance';state=read_capture_cutover(root)
+        capture_verify_host_authority(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state)
+        require(qualified_active_site_edge(config,deps=deps) is not None,'NFS capture activation requires the signed site edge')
+        if state is None and _nfs_profile_present(root.parent/EXTERNAL_NFS_CAPTURE_PROFILE_NAME):
+            binding=qualified_external_compose(config,installed)
+            require(external_binding_has_append(binding) and 'HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES' in binding['append_writer'].get('environment',{}),
+                    'active capture capability lacks signed runtime proof')
+            proof=qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
+            observed=inspect_qualified_append_writer(config,deps,installed,project,binding)
+            require(append_ledger_read(append_ledger_directory(),'active.json')==observed['receipt']
+                    and proof['manifest_sha256']==installed['manifest_sha256'] and proof['runtime_sha256']==runtime_hash,
+                    'active capture capability is not ready')
+            verify_database_migrations(config,deps,installed)
+            print('NFS_CAPTURE_ALREADY_ACTIVE');return
+        drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state)
+        print('NFS_CAPTURE_ACTIVATED')
+    finally:release_operation_locks(descriptors)
 
 
 def capture_activation_snapshot(root):
@@ -15823,7 +16102,7 @@ def verify_recovery_services(config, deps, installed, project, roles=None):
 
 def qualify_upload_runtime(config, deps, installed, project, *,
                            roles=None, expected_receipt=None, prepared_backend=False,
-                           forward_database=None, forward_service=None):
+                           forward_database=None, forward_service=None, capture_startup=False):
     """Read-only runtime evidence; caller must hold a verified installed lock.
 
     This is not a recovery or update admission and does not probe kernel binds.
@@ -15844,6 +16123,11 @@ def qualify_upload_runtime(config, deps, installed, project, *,
         and roles[0] in (*SSD_APP_ROLES, 'ingress')
         and type(expected_receipt) is dict and expected_receipt.get('mode') == 'on'),
         'invalid SSD forward service inspection bound SSD ON receipt')
+    require(type(capture_startup) is bool and (not capture_startup or (
+        not prepared_backend and forward_database is None and forward_service is None
+        and type(roles) in (tuple,list) and len(roles)==1 and roles[0] in ('db',*SSD_APP_ROLES,'ingress')
+        and type(expected_receipt) is dict and expected_receipt.get('mode')=='on')),
+        'invalid capture startup runtime inspection scope')
     root = Path(config['compose_project_dir'])
     require(root.is_absolute() and str(root) == config['compose_project_dir']
             and root.resolve(strict=True) == root and root.is_dir(),
@@ -15865,7 +16149,8 @@ def qualify_upload_runtime(config, deps, installed, project, *,
         config, deps, installed, project, roles, upload_receipt=receipt,
         **({"prepared_backend": True} if prepared_backend else {}),
         **({"forward_database": forward_database} if forward_database else {}),
-        **({"forward_service": forward_service} if forward_service else {}))
+        **({"forward_service": forward_service} if forward_service else {}),
+        **({"capture_startup":True} if capture_startup else {}))
     require(read_upload_lifecycle_contract(config, installed) == receipt
             and read_deployment_file(env_path(config), 0o600) == raw,
             'upload runtime authority changed during inspection')
@@ -15949,9 +16234,10 @@ def verify_ssd_forward_db_state(config, deps, docker, container, *, allow_prepar
 
 
 def verify_ssd_forward_service_state(config, deps, docker, container, role, *,
-                                     allow_prepared_restart=False):
+                                     allow_prepared_restart=False,capture_restart=None):
     """Accept only never-started or uninterrupted running candidates."""
-    require(role in ('db', *SSD_APP_ROLES, 'ingress'), 'invalid SSD process role')
+    require(role in ('db', *SSD_APP_ROLES, 'ingress') and (capture_restart is None or (
+            not allow_prepared_restart and capture_restart in ('no','unless-stopped'))), 'invalid SSD process role')
     template = '\n'.join('{{json .' + field + '}}' for field in (
         'Id', 'Config.Entrypoint', 'Config.Cmd', 'HostConfig.RestartPolicy',
         'HostConfig.Privileged', 'RestartCount', 'State',
@@ -15991,9 +16277,11 @@ def verify_ssd_forward_service_state(config, deps, docker, container, role, *,
                 'SSD forward database is not a never-started candidate')
         if allow_prepared_restart and restart['Name'] == 'unless-stopped':
             return 'created-armed'
-        require(restart['Name'] == 'no', 'SSD forward database restart policy is enabled')
+        require(restart['Name'] == (capture_restart if capture_restart is not None else 'no'),
+                'SSD forward database restart policy differs')
         return 'created'
-    require(restart['Name'] == 'no', 'SSD forward database restart policy is enabled')
+    require(restart['Name'] == (capture_restart if capture_restart is not None else 'no'),
+            'SSD forward database restart policy differs')
     health = state.get('Health', {})
     require(state.get('Status') == 'running' and state.get('Running') is True
             and state['Pid'] > 0 and bool(started) and not never_started
@@ -16015,7 +16303,7 @@ def site_edge_expected_compose_labels(files,edge,role):
 
 def _inspect_recovery_services(config, deps, installed, project, roles,
                                *, upload_receipt=None, prepared_backend=False,
-                               forward_database=None, forward_service=None):
+                               forward_database=None, forward_service=None,capture_startup=False):
     # A qualified receipt binds inspection to the effective Compose list.
     # Operational callers currently admit OFF only; ON remains proof-only.
     require(type(prepared_backend) is bool and (not prepared_backend or (
@@ -16032,6 +16320,11 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
         and roles[0] in (*SSD_APP_ROLES, 'ingress')
         and type(upload_receipt) is dict and upload_receipt.get('mode') == 'on'),
         'invalid SSD forward service inspection scope')
+    require(type(capture_startup) is bool and (not capture_startup or (
+            not prepared_backend and forward_database is None and forward_service is None
+            and type(roles) in (tuple,list) and len(roles)==1 and roles[0] in ('db',*SSD_APP_ROLES,'ingress')
+            and type(upload_receipt) is dict and upload_receipt.get('mode')=='on')),
+            'invalid capture startup recovery role')
     if roles is None and upload_receipt is None:
         roles = runtime_roles(config, deps)
     assert_runtime_identity(config, installed)
@@ -16042,6 +16335,10 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
     files = [base[i + 1] for i in range(compose_index + 1, len(base) - 1) if base[i] == '-f']
     external = qualified_external_compose(config, installed)
     active_edge=qualified_active_site_edge(config,deps=deps,verified_lock=installed)
+    if capture_startup:
+        require(external_binding_has_append(external) and 'HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES' in external['append_writer'].get('environment',{}),
+                'capture startup inspection requires the signed capture envelope')
+
 
     def readonly(*args):
         return check_output(config, deps, base + list(args))
@@ -16173,7 +16470,7 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
                 '{{.Config.Image}}\n'
                 '{{.Image}}\n'
                 '{{.State.Status}} '
-                + ('' if prepared_backend or forward_database or forward_service else '{{.State.Health.Status}} ')
+                + ('' if prepared_backend or forward_database or forward_service or capture_startup else '{{.State.Health.Status}} ')
                 + '{{.State.Restarting}} {{.State.Paused}}',
                 container,
             ],
@@ -16242,6 +16539,8 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
         elif forward_service:
             state = verify_ssd_forward_service_state(config, deps, docker, container, role,
                                                      allow_prepared_restart=forward_service == 'prepare')
+        elif capture_startup:
+            state=verify_ssd_forward_service_state(config,deps,docker,container,role,capture_restart=service.get('restart','no'))
         elif prepared_backend:
             require(fields[4] == 'created false false',
                     'prepared SSD backend is not created')
@@ -16279,11 +16578,11 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
         if upload_receipt is not None:
             verify_upload_container_env(
                 config, deps, docker, role, container, service,
-                **({'prepared_backend': True} if prepared_backend or (forward_service and role == 'backend') else {}),
+                **({'prepared_backend': True} if prepared_backend or ((forward_service or capture_startup) and role == 'backend') else {}),
             )
             evidence[role] = {'container_id': container, 'image_id': fields[3],
                               'config_hash': config_hash[1]}
-            if forward_database or forward_service:
+            if forward_database or forward_service or capture_startup:
                 evidence[role]['forward_state'] = state
 
     if upload_receipt is not None:
@@ -18639,6 +18938,7 @@ def main(argv=None, deps=None):
                                         'activate-external-libraries', 'activate-external-libraries-test',
                                         'activate-external-nfs-libraries', 'activate-external-nfs-libraries-test',
                                         'activate-external-nfs-append-libraries', 'activate-external-nfs-append-libraries-test',
+                                        'activate-external-nfs-capture-libraries', 'activate-external-nfs-capture-libraries-test',
                                         'retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer','refresh-nas-policy','recover-nas-enrollment',
                                         'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore',
                                         'recovery-replace'))
@@ -18720,6 +19020,9 @@ def main(argv=None, deps=None):
     if args.mode in ('retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer'):
         require(args.generation is None,'unexpected writer retirement selector')
         return recover_stopped_nfs_append_writer(deps,restart=args.mode.startswith('recover-'))
+    if args.mode in ('activate-external-nfs-capture-libraries','activate-external-nfs-capture-libraries-test'):
+        require(args.generation is None,'unexpected NFS capture enrollment selector')
+        return activate_external_nfs_capture_libraries(deps,**({'channel':'test'} if args.mode.endswith('-test') else {}))
     if args.mode in ('activate-external-nfs-append-libraries','activate-external-nfs-append-libraries-test'):
         require(args.generation is None,'unexpected NFS append enrollment selector')
         return activate_external_nfs_append_libraries(deps,**({'channel':'test'} if args.mode.endswith('-test') else {}))

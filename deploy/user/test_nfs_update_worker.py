@@ -559,7 +559,7 @@ class CaptureActivationStateTests(unittest.TestCase):
             proof={'manifest_sha256':self.manifest,'runtime_sha256':'9'*64,'project':'fixture','containers':{r:{'container_id':cid} for r,cid in roles.items()},'upload':self.new['ssd']}
             stack.enter_context(mock.patch.object(w,'qualified_external_compose',return_value=self.new))
             stack.enter_context(mock.patch.object(w,'append_ledger_directory',return_value=self.root/'ledger'))
-            ledger=stack.enter_context(mock.patch.object(w,'append_ledger_read',return_value=new))
+            ledger=stack.enter_context(mock.patch.object(w,'append_ledger_read',side_effect=lambda _d,name:new if name=='active.json' else self.proof))
             inspect=stack.enter_context(mock.patch.object(w,'inspect_qualified_append_writer',return_value={'receipt':new,'stopped':False}))
             installed={'manifest_sha256':self.manifest}
             w.capture_verify_ready_runtime({},object(),installed,'fixture',proof,state)
@@ -567,7 +567,7 @@ class CaptureActivationStateTests(unittest.TestCase):
             with self.assertRaises(w.Refusal):w.capture_verify_ready_runtime({},object(),installed,'fixture',wrong,state)
             inspect.return_value={'receipt':dict(new,generationId='44444444-4444-4444-8444-444444444444'),'stopped':False}
             with self.assertRaises(w.Refusal):w.capture_verify_ready_runtime({},object(),installed,'fixture',proof,state)
-            ledger.return_value=None
+            ledger.side_effect=None;ledger.return_value=None
             with self.assertRaises(w.Refusal):w.capture_verify_ready_runtime({},object(),installed,'fixture',proof,state)
             with self.assertRaises(w.Refusal):w.require_site_edge_host_idle((1,2),capture_state=state,nas_state={})
 
@@ -579,6 +579,8 @@ class CaptureActivationStateTests(unittest.TestCase):
             if args[:2]==['docker','compose']:
                 return all_ids.get(args[-1],'')
             if args[:2]==['docker','ps']:
+                if args[-1].startswith('label=com.docker.compose.service='):
+                    return all_ids.get(args[-1].split('=',2)[-1],'')
                 return '\n'.join(all_ids.values())
             if args[:3]==['docker','container','inspect']:
                 cid=args[-1];role=next(key for key,val in all_ids.items() if val==cid);status=states[role]
@@ -637,6 +639,121 @@ class CaptureActivationStateTests(unittest.TestCase):
             state=w.capture_finish_old_stop(cfg,dep,root,state,self.old,auth)
             self.assertEqual(order[-1],'db');self.assertEqual(state['phase'],'stopped')
             self.assertTrue(all(v[1]=='exited' for v in states.values()))
+
+    def test_capture_startup_never_recreates_unqualified_new_role(self):
+        root,state=self.begin_cutover_fixture()
+        state=w.capture_mark_stopped(root,state,self.proof,lambda:None)
+        state=w.capture_mark_published(root,state,self.publish(),lambda:None)
+        w.capture_finish_publication(root,state);state=w.capture_begin_start(root,state,lambda:None)
+        observed={role:(cid,'exited') for role,cid in state['roleIds'].items()}
+        observed['backend']=('f'*64,'created')
+        cfg={};dep=object();installed={'manifest_sha256':self.manifest};command=['docker','compose']
+        def qualify(*a,**kw):
+            role=kw['roles'][0]
+            self.assertTrue(kw.get('capture_startup'))
+            return {'manifest_sha256':self.manifest,'runtime_sha256':'9'*64,'project':'fixture',
+                    'upload':self.new['ssd'],'containers':{role:{'container_id':observed[role][0],'forward_state':'created'}}}
+        with mock.patch.object(w,'capture_project_role_states',side_effect=lambda *a,**kw:dict(observed)),mock.patch.object(w,'qualify_upload_runtime',side_effect=qualify) as check:
+            w.capture_qualify_start_selection(cfg,dep,installed,command,root,state,self.new)
+            self.assertEqual(check.call_count,1)
+            check.side_effect=w.Refusal('foreign new backend')
+            with self.assertRaises(w.Refusal):w.capture_qualify_start_selection(cfg,dep,installed,command,root,state,self.new)
+            observed['backend']=(state['roleIds']['backend'],'running')
+            with self.assertRaises(w.Refusal):w.capture_qualify_start_selection(cfg,dep,installed,command,root,state,self.new)
+            observed['backend']=('f'*64,'exited')
+            with self.assertRaises(w.Refusal):w.capture_qualify_start_selection(cfg,dep,installed,command,root,state,self.new)
+
+    def test_capture_created_writer_is_started_only_with_exact_absent_transport(self):
+        root,state=self.begin_cutover_fixture()
+        state=w.capture_mark_stopped(root,state,self.proof,lambda:None)
+        state=w.capture_mark_published(root,state,self.publish(),lambda:None)
+        w.capture_finish_publication(root,state);state=w.capture_begin_start(root,state,lambda:None)
+        cfg={};dep=object();installed={'manifest_sha256':self.manifest}
+        cid='e'*64;created={'containerId':cid,'startedAt':'0001-01-01T00:00:00Z','created':True}
+        new=dict(self.proof,phase='active',generationId='33333333-3333-4333-8333-333333333333',
+                 containerId=cid,cgroup='/docker/'+cid,authoritySha256=self.new['authority_sha256'])
+        auth=mock.Mock();ipc=self.root/'ipc';ipc.mkdir()
+        ledger=self.root/'ledger';ledger.mkdir()
+        def output(_c,_d,args,**kw):
+            if args[:2]==['docker','compose']:return cid
+            if args[:2]==['docker','start']:return cid
+            if args[:3]==['docker','container','inspect']:return 'healthy'
+            raise AssertionError(args)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(w,'_APPEND_IPC',ipc))
+            stack.enter_context(mock.patch.object(w,'append_ledger_directory',return_value=ledger))
+            stack.enter_context(mock.patch.object(w,'append_ledger_read',return_value=None))
+            stack.enter_context(mock.patch.object(w,'qualified_compose_command',return_value=['docker','compose']))
+            stack.enter_context(mock.patch.object(w,'inspect_qualified_append_writer',return_value=created))
+            stack.enter_context(mock.patch.object(w,'start_registered_append_writer',return_value=new))
+            calls=stack.enter_context(mock.patch.object(w,'check_output',side_effect=output))
+            (ipc/'writer.sock').write_bytes(b'foreign')
+            with self.assertRaises(w.Refusal):w.capture_start_writer(cfg,dep,installed,'fixture',self.new,auth)
+            self.assertFalse(any(c.args[2][:2]==['docker','start'] for c in calls.call_args_list))
+            (ipc/'writer.sock').unlink()
+            self.assertEqual(w.capture_start_writer(cfg,dep,installed,'fixture',self.new,auth),new)
+            self.assertTrue(any(c.args[2]==['docker','start',cid] for c in calls.call_args_list))
+    def test_capture_drive_stopped_replays_to_ready_before_retiring_outer_intent(self):
+        root,state=self.begin_cutover_fixture()
+        state=w.capture_mark_stopped(root,state,self.proof,lambda:None)
+        receipt=self.publish()
+        new=dict(self.proof,phase='active',generationId='33333333-3333-4333-8333-333333333333',
+                 containerId='e'*64,cgroup='/docker/'+'e'*64,authoritySha256=self.new['authority_sha256'])
+        roles=dict(state['roleIds'],backend='5'*64)
+        proof={'manifest_sha256':self.manifest,'runtime_sha256':'9'*64,'project':'fixture',
+               'upload':self.new['ssd'],'containers':{r:{'container_id':cid} for r,cid in roles.items()}}
+        old_observed={r:(cid,'exited') for r,cid in state['roleIds'].items()}
+        installed={'manifest_sha256':self.manifest};signed=b'signed'
+        order=[]
+        def start(*args,**kwargs):
+            self.assertEqual(w.read_capture_cutover(root)['phase'],'starting')
+            self.assertFalse((root/'maintenance.inhibit').exists())
+            order.append('start');return new,proof
+        def open_gate(*args,**kwargs):
+            state=kwargs['capture_state'];self.assertEqual(w.read_capture_cutover(root),state)
+            self.assertEqual(state['phase'],'committing');order.append('public');return True
+        with contextlib.ExitStack() as stack:
+            for name,value in [('capture_verify_host_authority',mock.Mock()),('qualified_external_compose',mock.Mock(return_value=self.new)),
+               ('base_compose_command',mock.Mock(return_value=['docker','compose'])),('qualified_active_site_edge',mock.Mock(return_value={'path':'edge'})),
+               ('capture_old_role_states',mock.Mock(return_value=old_observed)),('capture_verify_retired_writer',mock.Mock(return_value=self.proof)),
+               ('publish_stopped_capture_binding',mock.Mock(return_value=(self.new,receipt))),
+               ('capture_start_application',mock.Mock(side_effect=start)),('capture_verify_ready_runtime',mock.Mock()),
+               ('qualify_upload_runtime',mock.Mock(return_value=proof)),('close_active_site_edge',mock.Mock(return_value=True)),
+               ('verify_database_migrations',mock.Mock()),('inspect_qualified_append_writer',mock.Mock(return_value={'receipt':new,'stopped':False})),
+               ('append_ledger_directory',mock.Mock(return_value=self.root/'ledger')),('append_ledger_read',mock.Mock(return_value=new)),
+               ('open_active_site_edge',mock.Mock(side_effect=open_gate))]:
+                stack.enter_context(mock.patch.object(w,name,value))
+            w.drive_capture_cutover({},object(),(1,2),installed,signed,'fixture',self.new['ssd'],self.inventory,'9'*64,root,state)
+        self.assertEqual(order,['start','public']);self.assertIsNone(w.read_capture_cutover(root));self.assertFalse(self.journal.exists())
+
+    def test_capture_cli_dispatch_is_explicit_and_never_uses_user_selectors(self):
+        deps=object()
+        with mock.patch.object(w,'activate_external_nfs_capture_libraries') as activate:
+            w.main(['activate-external-nfs-capture-libraries-test'],deps)
+            activate.assert_called_once_with(deps,channel='test')
+            activate.reset_mock()
+            w.main(['activate-external-nfs-capture-libraries'],deps)
+            activate.assert_called_once_with(deps)
+            activate.reset_mock()
+            with self.assertRaises(w.Refusal):w.main(['activate-external-nfs-capture-libraries-test','some-container'],deps)
+            activate.assert_not_called()
+        with mock.patch.object(w.os,'geteuid',return_value=1001),mock.patch.object(w,'acquire_operation_locks') as locks:
+            with self.assertRaises(w.Refusal):w.activate_external_nfs_capture_libraries(deps)
+            locks.assert_not_called()
+    def test_capture_startup_restart_policy_does_not_weaken_legacy_forward_gate(self):
+        cid='a'*64;restart={'Name':'unless-stopped','MaximumRetryCount':0}
+        state={'Paused':False,'Restarting':False,'Dead':False,'StartedAt':'0001-01-01T00:00:00Z',
+               'Pid':0,'ExitCode':0,'Error':'','Status':'created','Running':False}
+        def output(*args,**kwargs):
+            return '\n'.join(json.dumps(x) for x in (cid,['sh','/run/homecloud/startup-gate.sh','db'],['postgres'],restart,False,0,state))
+        with mock.patch.object(w,'check_output',side_effect=output):
+            with self.assertRaises(w.Refusal):w.verify_ssd_forward_service_state({},object(),['docker'],cid,'db')
+            self.assertEqual(w.verify_ssd_forward_service_state({},object(),['docker'],cid,'db',capture_restart='unless-stopped'),'created')
+            state.update(Status='running',Running=True,Pid=17,StartedAt='2026-12-28T00:00:00Z',Health={'Status':'starting'})
+            self.assertEqual(w.verify_ssd_forward_service_state({},object(),['docker'],cid,'db',capture_restart='unless-stopped'),'starting')
+            with self.assertRaises(w.Refusal):w.verify_ssd_forward_service_state({},object(),['docker'],cid,'db',capture_restart='no')
+            state.update(Health={'Status':'unhealthy'})
+            with self.assertRaises(w.Refusal):w.verify_ssd_forward_service_state({},object(),['docker'],cid,'db',capture_restart='unless-stopped')
 
     def test_partial_never_accepts_foreign_receipt_or_unjournaled_overlay(self):
         self.active.write_bytes(self.capability);self.overlay.write_bytes(self.new['payload'])
