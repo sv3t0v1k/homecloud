@@ -8,6 +8,7 @@ import { UsersModule } from "./users/users.module";
 import { ViewerModule } from "./viewer/viewer.module";
 import { FilesModule } from "./files/files.module";
 import { UploadsModule } from "./uploads/uploads.module";
+import { PrivateSharingModule } from "./private-sharing/private-sharing.module";
 import { SharingModule } from "./sharing/sharing.module";
 import { PreviewsModule } from "./previews/previews.module";
 import { StorageModule } from "./storage/storage.module";
@@ -55,6 +56,7 @@ import { HealthController } from "./common/health.controller";
     ViewerModule,
     UploadsModule,
     SharingModule,
+    PrivateSharingModule,
     PreviewsModule,
     StorageModule,
     UpdatesModule,
