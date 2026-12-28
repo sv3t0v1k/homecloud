@@ -98,6 +98,28 @@ it("distinguishes confirmed bytes, reservation, uncertain creation and actual ve
     allocated.stageHandleSha256,
   );
 });
+it("reports the exact pending last-part replay without exposing its digest or regressing confirmed bytes", () => {
+  const size = r.size;
+  const start = String(Number(size) - 8 * 1024 ** 2);
+  const last = { offset: start, bytes: 8 * 1024 ** 2, sha256: "e".repeat(64) };
+  const capture = parseCaptureJournal(p, r, {
+    ...empty,
+    stageHandleSha256: "6".repeat(64),
+    allocated: true,
+    cursor: { size, offset: size, last },
+    pendingPart: last,
+  });
+  const result = captureView(row({ capture, holdReason: "uncertain" }));
+  expect(result).toMatchObject({
+    state: "uploading",
+    confirmedBytes: size,
+    retryOffset: start,
+  });
+  expect(JSON.stringify(result)).not.toContain(last.sha256);
+  expect(captureAction(row({ capture }))).toBeNull();
+  expect(captureView(row({ capture: { ...capture, pendingPart: null } })))
+    .not.toHaveProperty("retryOffset");
+});
 it("streams at most declared bounded part bytes and rejects disconnected body", async () => {
   const mk = (b: Buffer, complete: boolean) =>
     Object.assign(Readable.from([b]), {

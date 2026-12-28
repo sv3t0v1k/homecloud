@@ -106,6 +106,14 @@ export function captureView(o: AppendOperation, indexed?: boolean) {
     confirmedBytes: c.cursor.offset,
     active: a !== undefined,
     state,
+    // A replay of the last already-confirmed part can remain pending after
+    // an ACK is lost. Keep the durable cursor monotonic; expose only its
+    // exact retry offset, never the digest or the private stage identity.
+    ...(state === "uploading" &&
+    c.pendingPart &&
+    c.pendingPart.offset !== c.cursor.offset
+      ? { retryOffset: c.pendingPart.offset }
+      : {}),
     ...(state === "done" && indexed !== undefined ? { indexed } : {}),
   };
 }

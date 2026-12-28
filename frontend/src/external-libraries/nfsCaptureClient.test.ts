@@ -49,6 +49,31 @@ it('active or held result cannot auto-dispatch; progress from stale or wrong ser
  await expect(c.continue(initial,fakeFile,vi.fn())).rejects.toThrow()
  expect(apiRequest).toHaveBeenCalledTimes(2)
 })
+it('replays only the exact pending last part while keeping all confirmed bytes, even at 100%',async()=>{
+ const pending={...receipt(String(size),'uploading','9'),retryOffset:String(offset)}
+ expect(parseNfsCaptureReceipt(pending,id)).toEqual(pending)
+ for(const retryOffset of ['0','1',String(size),String(offset-1)])expect(()=>parseNfsCaptureReceipt({...pending,retryOffset},id)).toThrow()
+ expect(()=>parseNfsCaptureReceipt(receipt(String(size),'uploading','9'),id)).toThrow()
+ expect(()=>parseNfsCaptureReceipt({...pending,state:'verifying'},id)).toThrow()
+ const states=[pending,receipt(String(size),'verifying','10'),receipt(String(size),'prepared','12'),receipt(String(size),'done','14')]
+ vi.mocked(apiRequest).mockImplementation(async()=>states.shift() as never)
+ const c=createNfsCaptureClient(base+'/nfs-append/capture',new AbortController().signal)
+ const r=await c.reserve(id,fakeFile)
+ const progress=vi.fn()
+ expect((await c.continue(r,fakeFile,progress)).state).toBe('done')
+ expect(fakeFile.slice).toHaveBeenCalledWith(offset,size)
+ const part=vi.mocked(apiRequest).mock.calls[1][0]
+ expect(part.headers?.['X-HomeCloud-NFS-Append-Offset']).toBe(String(offset))
+ expect(progress.mock.calls.every(([x])=>x.confirmedBytes===String(size))).toBe(true)
+})
+it('does not blindly repeat an unchanged pending replay after an uncertain receipt',async()=>{
+ const prior={...receipt(String(size),'uploading','9'),retryOffset:String(offset)}
+ vi.mocked(apiRequest).mockResolvedValueOnce(prior as never).mockResolvedValueOnce({...prior,revision:'10'} as never)
+ const c=createNfsCaptureClient(base+'/nfs-append/capture',new AbortController().signal)
+ const r=await c.reserve(id,fakeFile)
+ expect((await c.continue(r,fakeFile,vi.fn())).retryOffset).toBe(String(offset))
+ expect(apiRequest).toHaveBeenCalledTimes(2)
+})
 it('fences account change and malformed target; metadata has no legacy transport headers, and no part exceeds 8MiB',async()=>{
  expect(NFS_CAPTURE_PART_BYTES).toBe(8*1024**2)
  const c=createNfsCaptureClient(base+'/nfs-append/capture',new AbortController().signal)
