@@ -427,7 +427,10 @@ class CaptureActivationStateTests(unittest.TestCase):
                 mock.patch.object(w,'load_public_key',return_value=b'key'),
                 mock.patch.object(w,'read_upload_lifecycle_inventory',return_value=(self.root,{},inventory)),
                 mock.patch.object(w,'read_upload_lifecycle_contract',return_value=old['ssd']),
-                mock.patch.object(w,'load_signed_module',side_effect=lambda *a,**kw:preflight if a[2]=='preflight.py' else {}),
+                mock.patch.object(w,'load_signed_module',side_effect=lambda *a,**kw:preflight if a[2]=='preflight.py' else
+                    {'NFS_CAPTURE_REFERENCE_RECOVERY_PROTOCOL':'nfs-capture-reference-only-v1','ConfigError':ValueError,
+                     'ordinary_ssd_append_reference_inventory':lambda b:{'reference':{'nfs_authority_sha256':b['authority_sha256'],
+                       'nfs_append_sources':[{'source_key':'nas','source_identity':retired['sourceIdentity'],'contents':'reference-only'}]}}} if a[2]=='recovery_config.py' else {}),
                 mock.patch.object(w,'qualified_external_compose',side_effect=lambda *a,**kw:new if kw.get('capture_enrollment') else old),
                 mock.patch.object(w,'qualified_active_site_edge',return_value=None),
                 mock.patch.object(w,'base_compose_command',return_value=['docker','compose']),
@@ -741,6 +744,14 @@ class CaptureActivationStateTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(w,name,value))
             w.drive_capture_cutover({},object(),(1,2),installed,signed,'fixture',self.new['ssd'],self.inventory,'9'*64,root,state)
         self.assertEqual(order,['start','public']);self.assertIsNone(w.read_capture_cutover(root));self.assertFalse(self.journal.exists())
+
+    def test_capture_recovery_contract_refuses_before_activation_without_signed_capability(self):
+        for helper in ({}, {'NFS_CAPTURE_REFERENCE_RECOVERY_PROTOCOL':'wrong','ordinary_ssd_append_reference_inventory':lambda _:None},
+                       {'NFS_CAPTURE_REFERENCE_RECOVERY_PROTOCOL':'nfs-capture-reference-only-v1'}):
+            with self.subTest(helper=helper),self.assertRaises(w.Refusal):
+                w.require_capture_recovery_helper(helper)
+        w.require_capture_recovery_helper({'NFS_CAPTURE_REFERENCE_RECOVERY_PROTOCOL':'nfs-capture-reference-only-v1',
+                                           'ordinary_ssd_append_reference_inventory':lambda _:None,'ConfigError':ValueError})
 
     def test_capture_cli_dispatch_is_explicit_and_never_uses_user_selectors(self):
         deps=object()

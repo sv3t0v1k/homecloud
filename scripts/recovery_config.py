@@ -658,6 +658,9 @@ def load_signed_recovery_preflight(storage, root, manifest):
 _APPEND_ENV='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
 _APPEND_WRITER_ENV='HOMECLOUD_NFS_APPEND_WRITER_SOURCES'
 _APPEND_UPLOAD_ENABLE='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED'
+NFS_CAPTURE_REFERENCE_RECOVERY_PROTOCOL='nfs-capture-reference-only-v1'
+_APPEND_CAPTURE_READER_ENV='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES'
+_APPEND_CAPTURE_WRITER_ENV='HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES'
 ORDINARY_APPEND_GENERATION='HOMECLOUD_ORDINARY_APPEND_GENERATION'
 _APPEND_PROFILE_FIELDS=("version","kind","key","server","exportPath","filesystemRoot",
     "minor","security","rootHandleSha256","markerHandleSha256","markerSha256",
@@ -665,7 +668,7 @@ _APPEND_PROFILE_FIELDS=("version","kind","key","server","exportPath","filesystem
 
 
 def _ordinary_reject_unwired_append(external):
-    if external is not None and ('append_writer' in external or _APPEND_ENV in external['backend']['environment'] or _APPEND_UPLOAD_ENABLE in external['backend']['environment']):
+    if external is not None and ('append_writer' in external or any(k in external['backend']['environment'] for k in (_APPEND_ENV,_APPEND_UPLOAD_ENABLE,_APPEND_CAPTURE_READER_ENV,_APPEND_CAPTURE_WRITER_ENV))):
         raise ConfigError('ordinary recovery requires signed drained NFS append reference-only coordinator')
 
 
@@ -703,7 +706,7 @@ def ordinary_ssd_append_reference_inventory(external):
     try:
         backend=external['backend'];env=backend['environment']
         if _APPEND_ENV not in env:
-            if 'append_writer' in external or _APPEND_UPLOAD_ENABLE in env:raise ValueError()
+            if 'append_writer' in external or any(k in env for k in (_APPEND_UPLOAD_ENABLE,_APPEND_CAPTURE_READER_ENV,_APPEND_CAPTURE_WRITER_ENV)):raise ValueError()
             return None
         if env.get(_APPEND_UPLOAD_ENABLE) != '1':raise ValueError()
         raw=env[_APPEND_ENV]
@@ -724,6 +727,22 @@ def ordinary_ssd_append_reference_inventory(external):
             'healthcheck':{'test':['CMD','/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-health.js'],'interval':'5s','timeout':'3s','retries':5},
             'environment':{_APPEND_WRITER_ENV:raw},
             'volumes':[bind(rw,'/external-libraries-rw/'+key,False),bind(ipc,target,False)]}
+        # The capture capability is part of the already signed combined
+        # authority. Accept ONLY the exact canonical paired projection of the
+        # existing append source. Never let an unpaired/changed descriptor or
+        # another environment variable broaden the reference-only fence.
+        if _APPEND_CAPTURE_WRITER_ENV in env:raise ValueError()
+        writer_env=external['append_writer']['environment']
+        if type(writer_env) is not dict:raise ValueError()
+        has_capture=_APPEND_CAPTURE_READER_ENV in env
+        if has_capture != (_APPEND_CAPTURE_WRITER_ENV in writer_env):raise ValueError()
+        if has_capture:
+            descriptor={'protocol':'append-resumable-v1','sourceIdentity':identity,
+                        **{field:profile[field] for field in ('rootHandleSha256','markerHandleSha256',
+                           'stagingHandleSha256','uploadHandleSha256','markerSha256')}}
+            capture=json.dumps([descriptor],sort_keys=True,separators=(',',':'),ensure_ascii=True)
+            if env[_APPEND_CAPTURE_READER_ENV]!=capture or writer_env[_APPEND_CAPTURE_WRITER_ENV]!=capture:raise ValueError()
+            expected_writer['environment'][_APPEND_CAPTURE_WRITER_ENV]=capture
         if external['append_writer']!=expected_writer:raise ValueError()
         expected_reader=[bind(ro,'/external-libraries-append/'+key,True),bind(ipc,target,True)]
         mounts=backend['volumes']
@@ -736,7 +755,7 @@ def ordinary_ssd_append_reference_inventory(external):
                     or any(overlaps(m['source'],path) for path in (rw,ro,ipc))
                     or any(overlaps(m['target'],path) for path in ('/external-libraries-rw','/external-libraries-append',target))):raise ValueError()
             old.append(m)
-        legacy={'authority_sha256':authority,'backend':{'environment':{k:v for k,v in env.items() if k not in (_APPEND_ENV,_APPEND_UPLOAD_ENABLE)},'volumes':old}}
+        legacy={'authority_sha256':authority,'backend':{'environment':{k:v for k,v in env.items() if k not in (_APPEND_ENV,_APPEND_UPLOAD_ENABLE,_APPEND_CAPTURE_READER_ENV)},'volumes':old}}
         nfs=ordinary_ssd_nfs_references(legacy)
         local=json.loads(env['HOMECLOUD_EXTERNAL_LIBRARY_SOURCES'])
         if type(local) is not list:raise ValueError()

@@ -11544,6 +11544,13 @@ def drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,
     capture_retire_cutover(root,state,edge_ready)
 
 
+def require_capture_recovery_helper(helper):
+    require(type(helper) is dict and helper.get('NFS_CAPTURE_REFERENCE_RECOVERY_PROTOCOL')=='nfs-capture-reference-only-v1'
+            and callable(helper.get('ordinary_ssd_append_reference_inventory'))
+            and isinstance(helper.get('ConfigError'),type) and issubclass(helper['ConfigError'],Exception),
+            'signed recovery helper cannot checkpoint NFS capture projection')
+
+
 def activate_external_nfs_capture_libraries(deps,*,channel=None):
     """Explicit root-only operator action, with exact durable replay. The
     initial signed update itself does not activate the new NAS capability.
@@ -11564,6 +11571,7 @@ def activate_external_nfs_capture_libraries(deps,*,channel=None):
                 and all(callable(preflight.get(name)) for name in ('observe_nfs_capture_capability','project_qualified_capture_envelope')),
                 'signed capture capability proof is missing')
         require_external_checkpoint_helper(load_signed_module(config,installed,'update-backup.py'),append=True)
+        require_capture_recovery_helper(load_signed_module(config,installed,'recovery_config.py',directory='scripts'))
         require_append_tmpfiles()
         project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
         ssd=read_upload_lifecycle_contract(config,installed);inventory=read_upload_lifecycle_inventory()[2]
@@ -11770,6 +11778,15 @@ def publish_stopped_capture_binding(config,deps,descriptors,installed,payload,pr
     require(read_upload_config_bytes(pending,0o600,4096)==wanted,'NFS capture pending capability differs')
     binding=qualified_external_compose(config,installed,capture_enrollment=True)
     require(external_binding_has_append(binding) and binding['ssd']==ssd,'NFS capture projected authority unavailable')
+    helper=load_signed_module(config,installed,'recovery_config.py',directory='scripts')
+    require_capture_recovery_helper(helper)
+    try:
+        reference=helper['ordinary_ssd_append_reference_inventory'](binding)['reference']
+    except (helper['ConfigError'],TypeError,KeyError) as error:
+        raise Refusal('NFS capture signed recovery projection refused before publication') from error
+    require(reference.get('nfs_authority_sha256')==binding['authority_sha256']
+            and reference.get('nfs_append_sources')==[{'source_key':source_key,'source_identity':retired['sourceIdentity'],'contents':'reference-only'}],
+            'NFS capture signed recovery scope differs')
     old=reconstruct_capture_previous_binding(capture_activation_snapshot(root),binding)
     if first:require(old==previous,'NFS capture old signed projection changed')
     stopped()
