@@ -19,6 +19,8 @@ import {
   captureBudgetMs,
 } from "./nfs-append-capture-wire";
 import { checkedRequest } from "./nfs-append-writer-wire";
+import { writerCaptureConfiguration } from "./nfs-append-writer-entry";
+import { captureEnrollmentForSource } from "./nfs-append-capture-wire";
 const raw = {
   version: 3,
   kind: "nfs4-appendonly",
@@ -91,6 +93,48 @@ it("enrollment is opt-in and binds the exact separately qualified source, not a 
   expect(() =>
     enrolledCaptureSources(JSON.stringify([enrollment]), new Map()),
   ).toThrow();
+});
+it("runtime entrypoint selects a trusted fixed capture child only for an explicitly enrolled source", () => {
+  const sources = new Map([[profile.identity, { raw, source: profile }]]);
+  expect(writerCaptureConfiguration(sources, undefined)).toBeUndefined();
+  const configured = writerCaptureConfiguration(
+    sources,
+    JSON.stringify([enrollment]),
+  );
+  expect(configured?.sources.get(profile.identity)).toEqual(enrollment);
+  expect(configured?.program.file).toBe(process.execPath);
+  expect(configured?.program.args).toEqual([
+    expect.stringMatching(/nfs-append-capture-child-entry\.js$/),
+  ]);
+  expect(() =>
+    writerCaptureConfiguration(
+      sources,
+      JSON.stringify([{ ...enrollment, markerSha256: "0".repeat(64) }]),
+    ),
+  ).toThrow();
+  expect(() =>
+    writerCaptureConfiguration(
+      sources,
+      JSON.stringify([enrollment, enrollment]),
+    ),
+  ).toThrow();
+  expect(captureEnrollmentForSource(profile, undefined)).toBeNull();
+  expect(captureEnrollmentForSource(profile, "not-json")).toBeNull();
+  expect(
+    captureEnrollmentForSource(
+      profile,
+      JSON.stringify([enrollment, enrollment]),
+    ),
+  ).toBeNull();
+  expect(
+    captureEnrollmentForSource(
+      profile,
+      JSON.stringify([{ ...enrollment, sourceIdentity: "foreign" }]),
+    ),
+  ).toBeNull();
+  expect(
+    captureEnrollmentForSource(profile, JSON.stringify([enrollment])),
+  ).toEqual(enrollment);
 });
 it("checked capture chunk binds the exact immutable claim, source and pending part, and cannot use legacy wire", () => {
   const result = checkedCaptureRequest(

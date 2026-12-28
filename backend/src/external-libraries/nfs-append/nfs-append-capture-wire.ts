@@ -82,6 +82,21 @@ export function enrolledCaptureSources(
   }
   return out;
 }
+// Reader and navigation must agree exactly on the same host-projected
+// descriptor. The current host authority admits a single paired source.
+export function captureEnrollmentForSource(
+  p: NfsAppendSource,
+  env: string | undefined,
+): CaptureEnrollment | null {
+  try {
+    if (env === undefined || Buffer.byteLength(env) > 64 * 1024) return null;
+    const rows: unknown = JSON.parse(env);
+    if (!Array.isArray(rows) || rows.length !== 1) return null;
+    return parseCaptureEnrollment(p, rows[0]);
+  } catch {
+    return null;
+  }
+}
 export interface CheckedCaptureRequest {
   readonly claim: AppendWorkerClaim;
   readonly reservation: AppendReservation;

@@ -792,6 +792,48 @@ postgres(
             .expect(200)
         ).body.canAppend,
       ).toBeUndefined();
+      const captureEnv =
+        "HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES";
+      const previousCapture = process.env[captureEnv];
+      const descriptor = {
+        protocol: "append-resumable-v1",
+        sourceIdentity: appendFixtureSource.identity,
+        rootHandleSha256: appendFixtureSource.rootHandleSha256,
+        markerHandleSha256: appendFixtureSource.markerHandleSha256,
+        markerSha256: appendFixtureSource.markerSha256,
+        stagingHandleSha256: appendFixtureSource.stagingHandleSha256,
+        uploadHandleSha256: appendFixtureSource.uploadHandleSha256,
+      };
+      const navigate = (parent: string) =>
+        call("get", library() + "/entries")
+          .query({ parent })
+          .expect(200);
+      try {
+        delete process.env[captureEnv];
+        expect(
+          (await navigate(appendFolder)).body.canResumeAppend,
+        ).toBeUndefined();
+        process.env[captureEnv] = JSON.stringify([
+          { ...descriptor, rootHandleSha256: "0".repeat(64) },
+        ]);
+        expect(
+          (await navigate(appendFolder)).body.canResumeAppend,
+        ).toBeUndefined();
+        process.env[captureEnv] = JSON.stringify([descriptor]);
+        expect((await navigate(appendFolder)).body).toMatchObject({
+          canAppend: true,
+          canResumeAppend: true,
+        });
+        expect((await navigate(rootKey)).body.canResumeAppend).toBeUndefined();
+        await uploadPolicy(appendFolder, targetIdentity, [], null).expect(200);
+        expect(
+          (await navigate(appendFolder)).body.canResumeAppend,
+        ).toBeUndefined();
+        await uploadPolicy(appendFolder, targetIdentity, [1], null).expect(200);
+      } finally {
+        if (previousCapture === undefined) delete process.env[captureEnv];
+        else process.env[captureEnv] = previousCapture;
+      }
       const denied = new ExternalLibrariesService(
         db,
         new ConfigService({

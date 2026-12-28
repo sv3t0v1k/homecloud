@@ -22,7 +22,7 @@ import {
   assertActiveNfsAppendGeneration,
 } from "./nfs-append-generation-registry";
 import { openCaptureWriterChannel } from "./nfs-append-writer-client";
-import { parseCaptureEnrollment } from "./nfs-append-capture-wire";
+import { captureEnrollmentForSource } from "./nfs-append-capture-wire";
 import { NfsAppendCaptureService } from "./nfs-append-capture-service";
 import {
   captureReservationInput,
@@ -144,18 +144,11 @@ export class NfsAppendUploadService {
     );
     // This value is supplied by the signed root host projection only. An
     // absent opt-in (including all old installations) cannot enable capture.
-    const raw =
-      process.env.HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES;
-    if (raw === undefined || Buffer.byteLength(raw) > 64 * 1024)
-      throw new NotFoundException();
-    let enrollment;
-    try {
-      const rows: unknown = JSON.parse(raw);
-      if (!Array.isArray(rows) || rows.length !== 1) throw Error();
-      enrollment = parseCaptureEnrollment(p, rows[0]);
-    } catch {
-      throw new NotFoundException();
-    }
+    const enrollment = captureEnrollmentForSource(
+      p,
+      process.env.HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES,
+    );
+    if (!enrollment) throw new NotFoundException();
     const a = createNfsAppendAdmission(p, actor, id, "append-resumable-v1");
     const repo = new AppendOperationRepository(
       this.db,
