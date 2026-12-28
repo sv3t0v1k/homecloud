@@ -1,3 +1,10 @@
+import { executeCaptureChild } from "./nfs-append-capture-child-entry";
+import {
+  captureClaimDigest,
+  parseCaptureJournal,
+  type CaptureAction,
+} from "./nfs-append-capture-journal";
+import { encodeFrame } from "./nfs-append-writer-wire";
 import { createHash } from "node:crypto";
 import { parseNfsAppendProfile } from "./nfs-append-profile";
 import {
@@ -693,4 +700,85 @@ describe("capture worker transitions; no publication until full SHA verification
     expect(f.fds.size).toBe(0);
     expect(f.target.entries.size).toBe(0);
   });
+});
+
+it("capture subprocess frame confirms durable bytes only after exact body and EOF", () => {
+  const f = fixture();
+  const { root, readRoot, identity, ...raw } = profile;
+  expect(root).toBeTruthy();
+  expect(readRoot).toBeTruthy();
+  const enrollment = {
+    protocol: "append-resumable-v1",
+    sourceIdentity: identity,
+    rootHandleSha256: profile.rootHandleSha256,
+    markerHandleSha256: profile.markerHandleSha256,
+    markerSha256: profile.markerSha256,
+    stagingHandleSha256: profile.stagingHandleSha256,
+    uploadHandleSha256: profile.uploadHandleSha256,
+  };
+  let capture = parseCaptureJournal(profile, reservation, {
+    stageHandleSha256: null,
+    allocated: false,
+    cursor: { size: reservation.size, offset: "0", last: null },
+    pendingPart: null,
+    cancelRequested: false,
+  });
+  const invoke = (action: CaptureAction, body = Buffer.alloc(0)) => {
+    const claim = {
+      claimId: "bab362c8-1959-448e-8b75-1c742c3647b2",
+      operationId: reservation.operationId,
+      ownerId: reservation.ownerId,
+      sourceIdentity: identity,
+      generationId: "bab362c8-1959-448e-8b75-1c742c3647b3",
+      revision: "1",
+      action,
+      intentDigest: captureClaimDigest(reservation, capture, action),
+    };
+    const frame = Buffer.concat([
+      encodeFrame({
+        v: 2,
+        profile: raw,
+        enrollment,
+        claim,
+        payload: { reservation, capture },
+      }),
+      body,
+    ]);
+    let at = 0;
+    return executeCaptureChild(f.io, (buffer, offset, n) => {
+      const count = Math.min(n, frame.length - at);
+      frame.copy(buffer, offset, at, at + count);
+      at += count;
+      return count;
+    }).result;
+  };
+  expect(() => invoke("capture-create", Buffer.from("extra"))).toThrow();
+  expect(f.stage.entries.size).toBe(0);
+  expect(invoke("capture-create")).toEqual({
+    state: "created",
+    stageHandleSha256: "6".repeat(64),
+  });
+  capture = { ...capture, stageHandleSha256: "6".repeat(64) };
+  expect(invoke("capture-allocate")).toEqual({ state: "allocated" });
+  const part = { offset: "0", bytes: data.length, sha256: hash(data) };
+  capture = { ...capture, allocated: true, pendingPart: part };
+  expect(() => invoke("capture-chunk", data.subarray(1))).toThrow();
+  expect(() =>
+    invoke("capture-chunk", Buffer.concat([data, Buffer.from("extra")])),
+  ).toThrow();
+  expect(() => invoke("capture-chunk", Buffer.alloc(data.length))).toThrow();
+  expect(f.events).not.toContain("capture-write");
+  const cursor = {
+    size: reservation.size,
+    offset: reservation.size,
+    last: part,
+  };
+  expect(invoke("capture-chunk", data)).toEqual({ state: "written", cursor });
+  capture = { ...capture, pendingPart: null, cursor };
+  expect(invoke("capture-verify")).toEqual({
+    state: "prepared",
+    prepared: { reservation, stageHandleSha256: "6".repeat(64) },
+  });
+  expect(f.target.entries.size).toBe(0);
+  expect(f.fds.size).toBe(0);
 });

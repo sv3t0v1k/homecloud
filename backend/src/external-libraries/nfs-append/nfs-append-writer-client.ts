@@ -1,3 +1,9 @@
+import {
+  checkedCaptureRequest,
+  parseCaptureAdmission,
+  parseCaptureEnrollment,
+  type CaptureEnrollment,
+} from "./nfs-append-capture-wire";
 import type { Socket } from "node:net";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
@@ -118,7 +124,25 @@ export async function openWriterChannel(
   p: NfsAppendSource,
   input: WriterAdmission,
 ): Promise<OpenWriterChannel> {
-  const a = parseAdmission(input);
+  return openWriterChannelInternal(p, input);
+}
+export async function openCaptureWriterChannel(
+  p: NfsAppendSource,
+  enrollment: CaptureEnrollment,
+  input: WriterAdmission,
+): Promise<OpenWriterChannel> {
+  return openWriterChannelInternal(
+    p,
+    input,
+    parseCaptureEnrollment(p, enrollment),
+  );
+}
+async function openWriterChannelInternal(
+  p: NfsAppendSource,
+  input: WriterAdmission,
+  enrollment?: CaptureEnrollment,
+): Promise<OpenWriterChannel> {
+  const a = enrollment ? parseCaptureAdmission(input) : parseAdmission(input);
   check(a.sourceIdentity === p.identity);
   const socket = await connectWriterEndpoint(),
     rd = new FrameReader(socket);
@@ -138,7 +162,14 @@ export async function openWriterChannel(
     idle: ReturnType<typeof setTimeout> | undefined;
   socket.on("close", cancel);
   try {
-    await writeOne(socket, encodeFrame({ v: 1, type: "open", admission: a }));
+    await writeOne(
+      socket,
+      encodeFrame({
+        v: 1,
+        type: enrollment ? "open-capture" : "open",
+        admission: a,
+      }),
+    );
     const h = exact(await answer(rd), [
       "v",
       "type",
@@ -165,11 +196,23 @@ export async function openWriterChannel(
         check(!used);
         used = true;
         try {
-          const q = checkedRequest(p, c, payload);
+          const capture = enrollment
+            ? checkedCaptureRequest(p, enrollment, c, payload)
+            : null;
+          const q = capture
+            ? {
+                claim: capture.claim,
+                bytes: capture.bytes,
+                payload: {
+                  reservation: capture.reservation,
+                  capture: capture.capture,
+                },
+              }
+            : checkedRequest(p, c, payload);
           bindAdmission(a, q.claim);
           check(
             q.claim.generationId === generationId &&
-              (a.action === "stage"
+              (a.action === "stage" || a.action === "capture-chunk"
                 ? inputBody instanceof Readable
                 : inputBody === undefined),
           );

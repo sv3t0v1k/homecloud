@@ -1,3 +1,9 @@
+import {
+  checkedCaptureRequest,
+  parseCaptureAdmission,
+  type CaptureEnrollment,
+} from "./nfs-append-capture-wire";
+import { isCaptureAction } from "./nfs-append-capture-journal";
 import { createServer, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
 import {
@@ -35,6 +41,10 @@ export function createWriterServer(
     handshakeMs: HANDSHAKE_MS,
     idleMs: WRITER_IDLE_MS,
     totalMs: WRITER_TOTAL_MS,
+  },
+  capture?: {
+    sources: ReadonlyMap<string, CaptureEnrollment>;
+    program: Readonly<Pick<AppendChildSpec, "file" | "args">>;
   },
 ) {
   const supervisor = new NfsAppendChildSupervisor(),
@@ -93,7 +103,11 @@ export function createWriterServer(
         const h = exact(first, ["v", "type", "channelId", "claim"]);
         check(h.v === 1 && uuid(h.channelId));
         const c = parseAppendWorkerClaim(h.claim);
-        check(sources.has(c.sourceIdentity));
+        check(
+          sources.has(c.sourceIdentity) &&
+            (!isCaptureAction(c.action) ||
+              capture?.sources.has(c.sourceIdentity)),
+        );
         await rd.eof();
         if (c.generationId !== supervisor.generationId)
           throw new AppendWriterError("stale");
@@ -107,10 +121,17 @@ export function createWriterServer(
         return;
       }
       const h = exact(first, ["v", "type", "admission"]);
-      check(h.v === 1 && h.type === "open");
-      const a = parseAdmission(h.admission),
+      check(h.v === 1 && (h.type === "open" || h.type === "open-capture"));
+      const isCapture = h.type === "open-capture";
+      const a = isCapture
+          ? parseCaptureAdmission(h.admission)
+          : parseAdmission(h.admission),
         profile = sources.get(a.sourceIdentity);
       check(profile);
+      const enrolled = isCapture
+        ? capture?.sources.get(a.sourceIdentity)
+        : undefined;
+      if (isCapture) check(enrolled && capture);
       release = reserve(a.sourceIdentity, a.operationId);
       const channelId = randomUUID();
       await writeOne(
@@ -134,11 +155,25 @@ export function createWriterServer(
           dispatch.type === "dispatch" &&
           dispatch.channelId === channelId,
       );
-      const req = checkedRequest(
-        profile.source,
-        dispatch.claim,
-        dispatch.payload,
-      );
+      const captureReq = isCapture
+        ? checkedCaptureRequest(
+            profile.source,
+            enrolled,
+            dispatch.claim,
+            dispatch.payload,
+          )
+        : null;
+      const req = captureReq
+        ? {
+            claim: captureReq.claim,
+            bytes: captureReq.bytes,
+            payload: {
+              reservation: captureReq.reservation,
+              capture: captureReq.capture,
+            },
+          }
+        : checkedRequest(profile.source, dispatch.claim, dispatch.payload);
+      const child = isCapture ? capture!.program : program;
       bindAdmission(a, req.claim);
       if (req.claim.generationId !== supervisor.generationId)
         throw new AppendWriterError("stale");
@@ -148,11 +183,12 @@ export function createWriterServer(
       const result = await supervisor.run(
         req.claim,
         {
-          file: program.file,
-          args: program.args,
+          file: child.file,
+          args: child.args,
           input: encodeFrame({
-            v: 1,
+            v: isCapture ? 2 : 1,
             profile: profile.raw,
+            ...(isCapture ? { enrollment: enrolled } : {}),
             claim: req.claim,
             payload: req.payload,
           }),
