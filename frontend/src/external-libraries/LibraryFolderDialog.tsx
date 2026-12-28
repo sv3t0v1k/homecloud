@@ -5,8 +5,9 @@ import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { LibraryLinks } from './LibraryLinks'
 import { LibraryUpload } from './LibraryUpload'
 import { NfsAppendUpload } from './NfsAppendUpload'
+import { NfsCaptureUpload } from './NfsCaptureUpload'
 
-type FolderAccess = { canPublish: boolean; canUpload: boolean; canAppend?: boolean; readOnly?:boolean }
+type FolderAccess = { canPublish: boolean; canUpload: boolean; canAppend?: boolean; canResumeAppend?: boolean; readOnly?:boolean }
 type Access = { status: 'loading' } | { status: 'denied' } | { status: 'ready'; value: FolderAccess }
 
 export function LibraryFolderDialog({ libraryId, folder, kind, onClose, onUploaded }: {
@@ -54,7 +55,7 @@ export function LibraryFolderDialog({ libraryId, folder, kind, onClose, onUpload
           <button type="button" className="text-link" onClick={() => { setAccess({ status: 'loading' }); setAttempt(value => value + 1) }}>Повторить</button>
         </div> : null}
         {access.status === 'ready' && kind === 'share' ? <LibraryLinks endpoint={`${folderPath}/links`} canUpload={access.value.canUpload === true} onBusyChange={mutationChanged} /> : null}
-        {access.status === 'ready' && kind === 'append' ? <NfsAppendUpload path={`${folderPath}/nfs-append`} onUploaded={onUploaded} onBusyChange={mutationChanged} /> : null}
+        {access.status === 'ready' && kind === 'append' ? (access.value.canResumeAppend === true ? <NfsCaptureUpload path={`${folderPath}/nfs-append/capture`} onUploaded={onUploaded} onBusyChange={mutationChanged} /> : <NfsAppendUpload path={`${folderPath}/nfs-append`} onUploaded={onUploaded} onBusyChange={mutationChanged} />) : null}
         {access.status === 'ready' && kind === 'upload' ? <LibraryUpload path={`${folderPath}/upload`} onUploaded={onUploaded} onBusyChange={mutationChanged} /> : null}
       </div>
     </div>
