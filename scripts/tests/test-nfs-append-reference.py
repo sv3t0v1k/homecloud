@@ -57,6 +57,28 @@ class AppendRecoveryTests(unittest.TestCase):
         # Metadata-only evidence cannot be substituted for an actual drained proof.
         with self.assertRaises(config.ConfigError):config.ordinary_ssd_append_reference_plan(binding(),None)
 
+    def test_capture_pair_remains_reference_only_and_requires_exact_descriptor(self):
+        reader_key='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES'
+        writer_key='HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES'
+        descriptor={'protocol':'append-resumable-v1','sourceIdentity':SOURCE_ID,
+                    **{k:SOURCE[k] for k in ('rootHandleSha256','markerHandleSha256','stagingHandleSha256','uploadHandleSha256','markerSha256')}}
+        raw=json.dumps([descriptor],sort_keys=True,separators=(',',':'),ensure_ascii=True)
+        b=binding();b['backend']['environment'][reader_key]=raw;b['append_writer']['environment'][writer_key]=raw
+        with patch.object(Path,'stat',side_effect=AssertionError('NAS access')),patch.object(Path,'resolve',side_effect=AssertionError('NAS access')):
+            inventory=config.ordinary_ssd_append_reference_inventory(b)
+            self.assertEqual(inventory['reference'],EVIDENCE)
+            self.assertEqual(inventory['legacy']['backend']['environment'],{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':''})
+            self.assertEqual(config.ordinary_ssd_append_reference_plan(b,FENCE)['reference'],EVIDENCE)
+        for role,key in (('backend',reader_key),('append_writer',writer_key)):
+            missing=copy.deepcopy(b);del missing[role]['environment'][key]
+            with self.assertRaises(config.ConfigError):config.ordinary_ssd_append_reference_inventory(missing)
+        for changed in ({**descriptor,'sourceIdentity':'nfs-append-v1:'+'0'*64},{**descriptor,'rootHandleSha256':'0'*64},{**descriptor,'unknown':True},{**descriptor,'protocol':'other'}):
+            bad=copy.deepcopy(b);encoded=json.dumps([changed],sort_keys=True,separators=(',',':'),ensure_ascii=True)
+            bad['backend']['environment'][reader_key]=encoded;bad['append_writer']['environment'][writer_key]=encoded
+            with self.assertRaises(config.ConfigError):config.ordinary_ssd_append_reference_inventory(bad)
+        with self.assertRaises(config.ConfigError):config.ordinary_ssd_append_reference_plan(b,{**FENCE,'unresolved_operations':1})
+        with self.assertRaises(config.ConfigError):config.ordinary_ssd_external_paths(b)
+
     def test_retired_root_receipt_must_match_exact_active_handoff(self):
         active={'format':'homecloud-nfs-append-generation-v1','phase':'active','generationId':FENCE['writer_generation'],
                 'sourceIdentity':SOURCE_ID,'containerId':'6'*64,'bootId':'00b571a9-db2d-42ea-b962-8b7b4abcf187',
