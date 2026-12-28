@@ -50,7 +50,10 @@ export class NfsAppendCatalogue {
     binding: NfsNodeBinding,
   ): Promise<boolean> {
     if (!this.signedTarget(binding)) return false;
-    const [mode] = await manager.query("SELECT (management_enabled OR EXISTS(SELECT 1 FROM external_library_management_operations WHERE library_id=$1) OR EXISTS(SELECT 1 FROM external_library_acl WHERE library_id=$1 AND manage_users IS NOT NULL)) AS management_enabled FROM external_libraries WHERE id=$1::uuid", [binding.library.id]);
+    const [mode] = await manager.query(
+      "SELECT (management_enabled OR EXISTS(SELECT 1 FROM external_library_management_operations WHERE library_id=$1) OR EXISTS(SELECT 1 FROM external_library_acl WHERE library_id=$1 AND manage_users IS NOT NULL)) AS management_enabled FROM external_libraries WHERE id=$1::uuid",
+      [binding.library.id],
+    );
     if (!mode || mode.management_enabled !== false) return false;
     const access = await readLibraryAccess(manager, binding.library.id);
     if (!access?.canUpload(binding.key, String(actor.userId))) return false;
@@ -197,11 +200,18 @@ export class NfsAppendCatalogue {
     id: string,
     key: string,
     operationId: string,
+    protocol: "append-v3" | "append-resumable-v1" = "append-v3",
   ): Promise<boolean> {
     try {
       if (!uuid(operationId)) return false;
       const { binding, profile } = await this.target(actor, id, key);
-      const repo = new AppendOperationRepository(this.db);
+      const repo = new AppendOperationRepository(
+        this.db,
+        undefined,
+        undefined,
+        undefined,
+        protocol,
+      );
       const done = await repo.load(profile, {
         operationId,
         ownerId: String(actor.userId),
@@ -246,7 +256,7 @@ export class NfsAppendCatalogue {
         const terminal = await manager.query(
           `SELECT 1 FROM ${TABLE} WHERE operation_id=$1::uuid AND owner_id=$2::integer
             AND source_identity=$3 AND phase='done' AND revision=$4::bigint
-            AND reservation=$5::jsonb AND prepared=$6::jsonb AND intent=$7::jsonb`,
+            AND reservation=$5::jsonb AND prepared=$6::jsonb AND intent=$7::jsonb AND protocol=$8`,
           [
             operationId,
             actor.userId,
@@ -255,6 +265,7 @@ export class NfsAppendCatalogue {
             JSON.stringify(r),
             JSON.stringify(done.prepared),
             JSON.stringify(done.intent),
+            protocol,
           ],
         );
         if (terminal.length !== 1) return false;

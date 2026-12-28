@@ -17,7 +17,21 @@ import { AppendOperationRepository } from "./nfs-append-operations";
 import type { NfsAppendSource } from "./nfs-append-profile";
 import { NfsAppendWriteService } from "./nfs-append-write-service";
 import { uuid } from "./nfs-append-writer-wire";
-import { verifyRetiredNfsAppendGeneration } from "./nfs-append-generation-registry";
+import {
+  verifyRetiredNfsAppendGeneration,
+  assertActiveNfsAppendGeneration,
+} from "./nfs-append-generation-registry";
+import { openCaptureWriterChannel } from "./nfs-append-writer-client";
+import { parseCaptureEnrollment } from "./nfs-append-capture-wire";
+import { NfsAppendCaptureService } from "./nfs-append-capture-service";
+import {
+  captureReservationInput,
+  captureView,
+  captureBody,
+  captureAction,
+} from "./nfs-append-capture-api";
+import { isCaptureAction } from "./nfs-append-capture-journal";
+import type { CapturePart } from "./nfs-append-capture-cursor";
 import {
   appendError,
   appendRevision,
@@ -62,6 +76,7 @@ export interface NfsAppendUploadTarget {
     id: string,
     folderKey: string,
     operationId: string,
+    protocol?: "append-v3" | "append-resumable-v1",
   ): Promise<boolean>;
 }
 @Injectable()
@@ -112,6 +127,346 @@ export class NfsAppendUploadService {
       owner,
       ref: { operationId: operation ?? "", ownerId: owner },
     };
+  }
+  private async captureContext(
+    actor: UserInfo,
+    id: string,
+    folder: string,
+    operation?: string,
+    cancelling = false,
+  ) {
+    const { p, owner, ref } = await this.context(
+      actor,
+      id,
+      folder,
+      operation,
+      cancelling,
+    );
+    // This value is supplied by the signed root host projection only. An
+    // absent opt-in (including all old installations) cannot enable capture.
+    const raw =
+      process.env.HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES;
+    if (raw === undefined || Buffer.byteLength(raw) > 64 * 1024)
+      throw new NotFoundException();
+    let enrollment;
+    try {
+      const rows: unknown = JSON.parse(raw);
+      if (!Array.isArray(rows) || rows.length !== 1) throw Error();
+      enrollment = parseCaptureEnrollment(p, rows[0]);
+    } catch {
+      throw new NotFoundException();
+    }
+    const a = createNfsAppendAdmission(p, actor, id, "append-resumable-v1");
+    const repo = new AppendOperationRepository(
+      this.db,
+      verifyRetiredNfsAppendGeneration,
+      a.stage,
+      a.reserve,
+      "append-resumable-v1",
+    );
+    return {
+      p,
+      owner,
+      ref,
+      enrollment,
+      repo,
+      a,
+      service: new NfsAppendCaptureService(repo),
+    };
+  }
+  async captureReserve(
+    actor: UserInfo,
+    id: string,
+    folder: string,
+    input: unknown,
+  ) {
+    try {
+      const { p, owner, repo, enrollment } = await this.captureContext(
+        actor,
+        id,
+        folder,
+      );
+      const value = captureReservationInput(p, owner, input);
+      if (
+        !(await repo.load(p, {
+          operationId: value.operationId,
+          ownerId: owner,
+        }))
+      ) {
+        if (
+          await this.target.knownAppendName(
+            actor,
+            id,
+            folder,
+            p,
+            value.finalName,
+          )
+        )
+          throw new ConflictException({
+            code: "NFS_APPEND_NAME_EXISTS",
+            message: "A visible indexed entry already uses this name",
+          });
+        const ch = await openCaptureWriterChannel(p, enrollment, {
+          operationId: value.operationId,
+          ownerId: owner,
+          sourceIdentity: p.identity,
+          action: "capture-create",
+        });
+        try {
+          await assertActiveNfsAppendGeneration(p, ch.generationId);
+        } finally {
+          ch.close();
+        }
+      }
+      const result = await repo.reserve(p, owner, value);
+      const current = await this.captureContext(
+        actor,
+        id,
+        folder,
+        value.operationId,
+      );
+      if (current.p.identity !== p.identity) throw new NotFoundException();
+      return captureView(result);
+    } catch (e) {
+      appendError(e);
+    }
+  }
+  async captureStatus(
+    actor: UserInfo,
+    id: string,
+    folder: string,
+    operation: string,
+  ) {
+    try {
+      const { p, repo, ref } = await this.captureContext(
+        actor,
+        id,
+        folder,
+        operation,
+      );
+      const result = await repo.load(p, ref);
+      const current = await this.captureContext(actor, id, folder, operation);
+      if (current.p.identity !== p.identity) throw new NotFoundException();
+      if (!result)
+        throw new NotFoundException({
+          code: "NFS_APPEND_OPERATION_ABSENT",
+          message: "No capture for this owner and target",
+        });
+      return captureView(result);
+    } catch (e) {
+      appendError(e);
+    }
+  }
+  async captureOutstanding(actor: UserInfo, id: string, folder: string) {
+    try {
+      const { p, owner, repo } = await this.captureContext(actor, id, folder);
+      const ids = await this.db.transaction(
+        "REPEATABLE READ",
+        async (manager) => {
+          await assertNfsActor(manager, actor);
+          const library = await manager.query(
+            "SELECT source_identity FROM external_libraries WHERE id=$1::uuid FOR SHARE",
+            [id],
+          );
+          if (library.length !== 1 || library[0].source_identity !== p.identity)
+            throw new NotFoundException();
+          return manager.query<{ operationId: string }[]>(
+            `SELECT operation_id::text AS "operationId" FROM ${TABLE} WHERE owner_id=$1::integer AND source_identity=$2 AND protocol='append-resumable-v1' AND phase NOT IN ('done','cancelled') ORDER BY created_at,operation_id LIMIT 5`,
+            [owner, p.identity],
+          );
+        },
+      );
+      if (ids.length > 4) throw Error("Capture bound exceeded");
+      const rows = await Promise.all(
+        ids.map((r) =>
+          repo.load(p, { operationId: r.operationId, ownerId: owner }),
+        ),
+      );
+      const current = await this.captureContext(actor, id, folder);
+      if (current.p.identity !== p.identity) throw new NotFoundException();
+      return rows.flatMap((r) =>
+        r && r.phase !== "done" && r.phase !== "cancelled"
+          ? [captureView(r)]
+          : [],
+      );
+    } catch (e) {
+      appendError(e);
+    }
+  }
+  async captureChunk(
+    actor: UserInfo,
+    id: string,
+    folder: string,
+    operation: string,
+    revisionInput: unknown,
+    part: CapturePart,
+    req: Request,
+  ) {
+    try {
+      const revision = appendRevision(revisionInput);
+      const { p, ref, repo, service, enrollment } = await this.captureContext(
+        actor,
+        id,
+        folder,
+        operation,
+      );
+      const o = expectCurrent(await repo.load(p, ref), revision);
+      if (
+        o.phase !== "reserved" ||
+        o.claim ||
+        !o.capture?.allocated ||
+        o.capture.cancelRequested
+      )
+        throw new ConflictException("Capture is not ready for a part");
+      const body = captureBody(req, part.bytes);
+      try {
+        const result = await service.step(
+          p,
+          enrollment,
+          ref,
+          revision,
+          "capture-chunk",
+          part,
+          body,
+        );
+        const current = await this.captureContext(actor, id, folder, operation);
+        if (current.p.identity !== p.identity) throw new NotFoundException();
+        return captureView(result);
+      } finally {
+        if (!body.destroyed) body.destroy();
+      }
+    } catch (e) {
+      appendError(e);
+    }
+  }
+  async captureAdvance(
+    actor: UserInfo,
+    id: string,
+    folder: string,
+    operation: string,
+    revisionInput: unknown,
+  ) {
+    try {
+      const revision = appendRevision(revisionInput);
+      const { p, ref, repo, service, enrollment, a } =
+        await this.captureContext(actor, id, folder, operation);
+      const o = expectCurrent(await repo.load(p, ref), revision);
+      let result = o;
+      const action = captureAction(o);
+      if (o.claim) {
+        try {
+          result = await service.collectLost(p, ref, revision);
+        } catch {
+          result = await repo.reapOrphan(p, ref, revision);
+        }
+      } else if (action && isCaptureAction(action)) {
+        result = await service.step(p, enrollment, ref, revision, action);
+      } else if (action === "link" || action === "reconcile") {
+        result = await service.publication(
+          p,
+          enrollment,
+          ref,
+          revision,
+          action,
+          a.publish,
+        );
+      }
+      let indexed: boolean | undefined;
+      if (result.phase === "done") {
+        try {
+          indexed = await this.target.refreshAfterNfsAppend(
+            actor,
+            id,
+            folder,
+            operation,
+            "append-resumable-v1",
+          );
+        } catch {
+          indexed = false;
+        }
+      }
+      const current = await this.captureContext(actor, id, folder, operation);
+      if (current.p.identity !== p.identity) throw new NotFoundException();
+      return captureView(result, indexed);
+    } catch (e) {
+      appendError(e);
+    }
+  }
+  async captureCancel(
+    actor: UserInfo,
+    id: string,
+    folder: string,
+    operation: string,
+    revisionInput: unknown,
+    kind: "empty" | "discard-conflict",
+  ) {
+    try {
+      const revision = appendRevision(revisionInput);
+      const { p, ref, repo, service, enrollment, a } =
+        await this.captureContext(actor, id, folder, operation, true);
+      const o = expectCurrent(await repo.load(p, ref));
+      if (o.phase === "cancelled") {
+        if ((kind === "discard-conflict") !== o.conflictDiscardApproved)
+          throw new ConflictException("Different terminal cancellation");
+        return captureView(o);
+      }
+      expectCurrent(o, revision);
+      if (o.claim) {
+        if (!o.capture?.cancelRequested && !o.conflictDiscardApproved)
+          throw new ConflictException("Active capture must first settle");
+        let result;
+        try {
+          result = await service.collectLost(p, ref, revision);
+        } catch {
+          result = await repo.reapOrphan(p, ref, revision);
+        }
+        const current = await this.captureContext(
+          actor,
+          id,
+          folder,
+          operation,
+          true,
+        );
+        if (current.p.identity !== p.identity) throw new NotFoundException();
+        return captureView(result);
+      }
+      let result;
+      if (kind === "discard-conflict") {
+        result = await service.publication(
+          p,
+          enrollment,
+          ref,
+          revision,
+          "discard-conflict",
+          undefined,
+          a.cancel,
+        );
+      } else if (!o.capture?.stageHandleSha256) {
+        result = await repo.cancelEmptyCapture(p, ref, revision, a.cancel);
+      } else {
+        result = await service.step(
+          p,
+          enrollment,
+          ref,
+          revision,
+          "capture-cancel",
+          undefined,
+          undefined,
+          a.cancel,
+        );
+      }
+      const current = await this.captureContext(
+        actor,
+        id,
+        folder,
+        operation,
+        true,
+      );
+      if (current.p.identity !== p.identity) throw new NotFoundException();
+      return captureView(result);
+    } catch (e) {
+      appendError(e);
+    }
   }
   async outstanding(actor: UserInfo, id: string, folder: string) {
     try {

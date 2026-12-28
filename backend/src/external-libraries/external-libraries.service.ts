@@ -630,10 +630,16 @@ export class ExternalLibrariesService implements OnModuleInit, OnModuleDestroy {
     id: string,
     key: string,
     operationId: string,
+    protocol: "append-v3" | "append-resumable-v1" = "append-v3",
   ) {
     return (
-      this.appendCatalogue?.refreshAfterDone(actor, id, key, operationId) ??
-      false
+      this.appendCatalogue?.refreshAfterDone(
+        actor,
+        id,
+        key,
+        operationId,
+        protocol,
+      ) ?? false
     );
   }
   async isNfsLibrary(id: string) {
