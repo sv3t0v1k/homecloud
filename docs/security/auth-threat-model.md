@@ -1,6 +1,6 @@
 # Auth Threat Model — HomeCloud Phase 9
 
-> **Current contract — administrative user lifecycle (2026-11-20).**
+> **Current contract — administrative user lifecycle and browser sessions (2026-12-29).**
 > Sections 1–9 below are preserved as a historical Phase 9 baseline.
 > Their registration, token hashing, JWT payload and revocation
 > descriptions are superseded by the following current contract.
@@ -38,12 +38,26 @@
   revokes all refresh rows atomically. Existing access tokens become
   invalid too. Password change performs the same session revocation
   in the transaction that changes the password.
-- Logout follows the user's own refresh replacement chain and
-  revokes that chain. It does not advance the global sessionVersion.
+- Logout revokes the current authentication family and its viewer capabilities;
+  it does not advance the global sessionVersion. Device management and password
+  changes continue to use existing server-side revocation.
 - The migration revokes legacy noncanonical refresh-token hashes.
-  Token storage in the frontend remains access-in-memory and
-  refresh-in-sessionStorage. XSS exposure and operational secret
-  custody remain relevant risks.
+- Modern same-origin HTTPS browsers with Web Locks use the persistent
+  `__Secure-hc_browser_refresh` host-only HttpOnly/Secure/SameSite=Strict cookie,
+  scoped to `/api/v1/auth/browser`. Its expiry comes from the existing signed
+  refresh JWT (default seven days, renewed on successful rotation). The browser
+  endpoints require a same-origin POST and explicit request header, reject
+  missing/ambiguous cookies and bind rotation/logout to the expected server
+  family. Browser JSON returns only the access JWT and non-secret family ID.
+  Access JWT remains in memory; localStorage stores only that family identifier.
+  Web Locks serialize login/rotation/logout across an origin, stale tabs are
+  invalidated when the marker changes, and the server also rejects family
+  mismatches before token reuse handling. A separate IP/domain is a separate
+  cookie origin. Password change, remote session revocation and key expiry keep
+  their previous effect. The explicit legacy API and HTTP development clients
+  retain body refresh plus per-tab sessionStorage. XSS can still operate as the
+  active user; this is not a claim of XSS immunity. Loss of an acknowledged
+  rotation response still fails closed under the existing replay policy.
 
 ### Administrative account lifecycle
 

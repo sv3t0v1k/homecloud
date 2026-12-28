@@ -18,6 +18,7 @@ import {
   isSessionVersion,
   sessionVersionMatches,
   parseRefreshSessionClaims,
+  parseAccessSessionClaims,
   RefreshSessionClaims,
   refreshTokenDigest,
 } from "./session-token";
@@ -36,6 +37,11 @@ export type JwtPayload = RefreshSessionClaims;
 export interface Tokens {
   accessToken: string;
   refreshToken: string;
+}
+
+export interface BrowserSessionTokens extends Tokens {
+  familyId: string;
+  expiresAt: Date;
 }
 
 type RefreshTransactionResult =
@@ -127,7 +133,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
-  async refresh(userId: number, refreshToken: string, agent?: string): Promise<Tokens> {
+  async refresh(userId: number, refreshToken: string, agent?: string, expectedFamilyId?: string): Promise<Tokens> {
     const verified = await this.verifyRefreshToken(refreshToken);
 
     if (verified.sub !== userId) {
@@ -156,7 +162,9 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
           refreshToken,
         );
 
-        if (!storedToken) {
+        if (!storedToken || (expectedFamilyId !== undefined && storedToken.authFamilyId !== expectedFamilyId)) {
+          // Stale browser tabs must not adopt a different owner or revoke the
+          // newly signed-in device family by presenting their old marker.
           throw new UnauthorizedException("Invalid refresh token");
         }
 
@@ -223,6 +231,43 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     }
 
     return result.tokens;
+  }
+
+  private async browserTokens(tokens: Tokens): Promise<BrowserSessionTokens> {
+    const access = parseAccessSessionClaims(this.jwtService.verify(tokens.accessToken, {
+      secret: this.configService.get("JWT_SECRET"), algorithms: ["HS256"],
+    }));
+    const refresh = await this.verifyRefreshToken(tokens.refreshToken);
+    if (!access?.sid || access.sub !== refresh.sub) throw new UnauthorizedException("Browser session unavailable");
+    return {...tokens,familyId:access.sid,expiresAt:new Date(refresh.exp * 1000)};
+  }
+
+  async browserLogin(email:string,password:string,agent?:string,previous?:string):Promise<BrowserSessionTokens> {
+    const tokens = await this.browserTokens(await this.login(email,password,agent));
+    // Only after valid credentials: retire the prior cookie's device family,
+    // without revoking any other legitimate logins or replaying refresh.
+    if (previous) {
+      try { await this.browserLogout(previous); }
+      catch (error) { if (!(error instanceof UnauthorizedException)) throw error; }
+    }
+    return tokens;
+  }
+
+  async browserRefresh(refreshToken:string,familyId:string,agent?:string):Promise<BrowserSessionTokens> {
+    const claims = await this.verifyRefreshToken(refreshToken);
+    return this.browserTokens(await this.refresh(claims.sub,refreshToken,agent,familyId));
+  }
+
+  async browserLogout(refreshToken:string,expectedFamilyId?:string):Promise<void> {
+    const claims = await this.verifyRefreshToken(refreshToken);
+    await this.refreshTokenRepository.manager.transaction(async manager => {
+      const user = await lockSessionUser(manager,claims.sub);
+      if (!user || !sessionVersionMatches(claims.sv,user.sessionVersion)) throw new UnauthorizedException("Browser session unavailable");
+      const row = await this.findAndLockRefreshToken(manager,claims.sub,refreshToken);
+      if (!row?.authFamilyId || row.expiresAt.getTime() <= Date.now() ||
+          (expectedFamilyId !== undefined && row.authFamilyId !== expectedFamilyId)) throw new UnauthorizedException("Browser session unavailable");
+      await this.closeAuthFamily(manager,claims.sub,row.authFamilyId);
+    });
   }
 
   async logout(
