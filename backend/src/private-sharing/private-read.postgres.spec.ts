@@ -1,5 +1,7 @@
 import {randomUUID,createHash} from "node:crypto";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import {performance} from "node:perf_hooks";
 import * as os from "node:os";
 import * as path from "node:path";
 import {INestApplication,ExecutionContext,UnauthorizedException} from "@nestjs/common";
@@ -20,7 +22,8 @@ const databaseUrl=process.env.HOMECLOUD_TEST_DATABASE_URL;
 const pg=databaseUrl&&process.platform==="linux"?describe:describe.skip;
 pg("Private read grants — HTTP + PG16 + secure original FD",()=>{
   let admin:DataSource,db:DataSource,app:INestApplication,sharing:PrivateSharingService,storage:StorageService;
-  let schema:string,root:string,grantId:string,filename:string;
+  let schema:string,root:string,grantId:string,filename:string,origin:string;
+  let reader:PrivateReadService;
   const family=randomUUID(),otherFamily=randomUUID(),ownerFamily=randomUUID();
   const bytes=Buffer.from("Scoped native file content\n");
   const actor=(id:number)=>({userId:id,email:`u${id}@example.test`,sessionVersion:"1",authFamilyId:id===1?ownerFamily:id===2?family:otherFamily});
@@ -50,9 +53,10 @@ pg("Private read grants — HTTP + PG16 + secure original FD",()=>{
       const req=ctx.switchToHttp().getRequest();const id=Number(req.headers.authorization);
       if(![1,2,3].includes(id))throw new UnauthorizedException();req.user=actor(id);return true;
     }}).compile();
-    app=module.createNestApplication();app.setGlobalPrefix("api/v1");await app.init();
+    reader=module.get(PrivateReadService);app=module.createNestApplication();app.setGlobalPrefix("api/v1");await app.listen(0,"127.0.0.1");origin=await app.getUrl();
   },60000);
   beforeEach(async()=>{
+    for(const id of reader["sessions"].keys())reader["clear"](id);
     await db.query('UPDATE refresh_tokens SET revoked=false; UPDATE users SET "isActive"=true');
     await db.query('UPDATE files SET name=\'proof.bin\', "isDeleted"=false, "mimeType"=\'application/octet-stream\',size=$1,"contentGeneration"=NULL WHERE id=1',[bytes.length]);
     await db.query('TRUNCATE private_share_grants');
@@ -91,6 +95,8 @@ pg("Private read grants — HTTP + PG16 + secure original FD",()=>{
     expect(createHash("sha256").update(full.body).digest("hex")).toBe(createHash("sha256").update(bytes).digest("hex"));
     const partial=await read(s.route,s.cookie).set("Range","bytes=4-8").set("If-Range",head.headers.etag).expect(206);
     expect(partial.body).toEqual(bytes.subarray(4,9));
+    const mismatched=await read(s.route,s.cookie).set("Range","bytes=4-8").set("If-Range",'"mismatch"').expect(200);
+    expect(mismatched.body).toEqual(bytes);
     await read(s.route,s.cookie).set("Range","bytes=999-1000").expect(416);
     await read(s.route.replace("/files/1/","/files/2/"),s.cookie).expect(404);
     await prepare("download",3).expect(404);
@@ -164,6 +170,140 @@ pg("Private read grants — HTTP + PG16 + secure original FD",()=>{
       expect(await waiting).toBe(404);
     }finally{if(runner.isTransactionActive)await runner.rollbackTransaction();await runner.release();}
   });
+  it("reclaims completed inactive downloads while preserving pending and recent resumable sessions",async()=>{
+    const pending=await session();
+    const active=await session(),failed=await session();
+    for(const held of [active,failed])await read(held.route,held.cookie).expect(200);
+    const charge=(s:{route:string;cookie:string})=>reader.beginRead(reader.credential(grantId,1,s.route.split("/").at(-2)!,s.cookie.split("=")[1]),true);
+    const releaseActive=charge(active);charge(failed)(false);
+    let oldest:{route:string;cookie:string}|undefined,latest:{route:string;cookie:string}|undefined;
+    for(let i=0;i<66;i++){
+      latest=await session();oldest??=latest;
+      await read(latest.route,latest.cookie).expect(200);
+    }
+    await read(oldest!.route,oldest!.cookie).expect(404);
+    expect(reader.credential(grantId,1,active.route.split("/").at(-2)!,active.cookie.split("=")[1]).activeReads).toBe(1);
+    releaseActive(true);
+    await read(active.route,active.cookie).set("Range","bytes=1-3").expect(206);
+    await read(failed.route,failed.cookie).set("Range","bytes=1-3").expect(206);
+    await read(pending.route,pending.cookie).expect(200);
+    await read(latest!.route,latest!.cookie).set("Range","bytes=1-3").expect(206);
+  },20000);
+  it("does not evict pending credentials to admit a new download",async()=>{
+    for(let i=0;i<64;i++)await session();
+    await prepare().expect(429);
+    expect(reader["sessions"].size).toBe(64);
+  },15000);
+  it("does not retain an issued credential when its admission transaction fails",async()=>{
+    const original=sharing.transact.bind(sharing);
+    let transactions=0;
+    const spy=jest.spyOn(sharing,"transact").mockImplementation(callback=>{
+      transactions++;
+      return transactions===2?original(async manager=>{await callback(manager);throw new Error("fixture commit failure");}):original(callback);
+    });
+    try{await expect(reader.prepare(actor(2),grantId,1,{purpose:"download"})).rejects.toThrow("fixture commit failure");}
+    finally{spy.mockRestore();}
+    expect(reader["sessions"].size).toBe(0);
+    expect(reader["derivativeBytes"]).toBe(0);
+  });
+  it("discards a prepared session if the client disconnects before cookie delivery",async()=>{
+    let announce!:()=>void,unblock!:()=>void;
+    const ready=new Promise<void>(resolve=>{announce=resolve;});
+    const held=new Promise<void>(resolve=>{unblock=resolve;});
+    const original=reader.prepare.bind(reader);
+    const spy=jest.spyOn(reader,"prepare").mockImplementation(async(...args)=>{const prepared=await original(...args);announce();await held;return prepared;});
+    const outgoing=http.request(origin+prefix()+"/prepare",{method:"POST",headers:{Authorization:"2","Content-Type":"application/json"}});
+    outgoing.on("error",()=>{});
+    outgoing.end(JSON.stringify({purpose:"download"}));
+    try{
+      await ready;
+      outgoing.destroy();
+      await new Promise(resolve=>setTimeout(resolve,80));
+      unblock();
+      await new Promise(resolve=>setTimeout(resolve,80));
+      expect(reader["sessions"].size).toBe(0);
+    }finally{unblock();outgoing.destroy();spy.mockRestore();}
+  },5000);
+  it("expires cookie sessions fail closed and never resumes with a new backend instance",async()=>{
+    const s=await session(),[id]=s.route.split("/").slice(-2);
+    const token=s.cookie.split("=")[1];
+    const capability=reader.credential(grantId,1,id,token);
+    expect(capability.expires-performance.now()).toBeGreaterThan(7_190_000);
+    const fresh=new PrivateReadService(sharing,storage);
+    try{expect(()=>fresh.credential(grantId,1,id,token)).toThrow()}finally{fresh.onModuleDestroy();}
+    capability.expires=performance.now()-1;
+    await read(s.route,s.cookie).expect(404);
+    await request(app.getHttpServer()).head(s.route).set("Cookie",s.cookie).expect(404);
+  });
+  it("holds native range slots until slow responses actually close",async()=>{
+    const length=64*1024**2;
+    fs.truncateSync(filename,length);
+    await db.query('UPDATE files SET size=$1 WHERE id=1',[length]);
+    const s=await session();
+    const start=()=>new Promise<{request:http.ClientRequest,response:http.IncomingMessage}>((resolve,reject)=>{
+      const outgoing=http.get(origin+s.route,{headers:{Cookie:s.cookie}},response=>{response.pause();resolve({request:outgoing,response});});
+      outgoing.once("error",reject);
+    });
+    const first=await start(),second=await start();
+    try{
+      expect(first.response.statusCode).toBe(200);expect(second.response.statusCode).toBe(200);
+      const refused=await request(app.getHttpServer()).head(s.route).set("Cookie",s.cookie).expect(429);
+      expect(refused.status).toBe(429);
+    }finally{
+      first.request.destroy();second.request.destroy();
+      first.response.destroy();second.response.destroy();
+    }
+    await new Promise(resolve=>setTimeout(resolve,150));
+    await request(app.getHttpServer()).head(s.route).set("Cookie",s.cookie).expect(200);
+  },10000);
+  it("closes a live preview stream when grant revocation commits during transfer",async()=>{
+    const length=32*1024**2;
+    const prefix=Buffer.from("%PDF-1.7\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\n");
+    const tail=Buffer.from("startxref\n9\n%%EOF\n");
+    fs.truncateSync(filename,length);
+    const fd=fs.openSync(filename,"r+");
+    try{fs.writeSync(fd,prefix,0,prefix.length,0);fs.writeSync(fd,tail,0,tail.length,length-tail.length);}
+    finally{fs.closeSync(fd);}
+    await db.query('UPDATE files SET size=$1,"mimeType"=\'application/pdf\' WHERE id=1',[length]);
+    const s=await session("preview");
+    const pending=await new Promise<{request:http.ClientRequest,response:http.IncomingMessage}>((resolve,reject)=>{
+      const outgoing=http.get(origin+s.route,{headers:{Cookie:s.cookie}},response=>{response.pause();resolve({request:outgoing,response});});
+      outgoing.once("error",reject);
+    });
+    try{
+      expect(pending.response.statusCode).toBe(200);
+      await sharing.revoke(actor(1),grantId);
+      // Wait for the canonical preview stream lease to re-check. Once resumed
+      // the client must see only a partial response, not the original file.
+      await new Promise(resolve=>setTimeout(resolve,2600));
+      let received=0;
+      const complete=await new Promise<boolean>(resolve=>{
+        pending.response.on("data",chunk=>{received+=chunk.length;});
+        pending.response.once("end",()=>resolve(true));
+        pending.response.once("aborted",()=>resolve(false));
+        pending.response.once("error",()=>resolve(false));
+        pending.response.once("close",()=>resolve(pending.response.complete));
+        pending.response.resume();
+      });
+      expect(complete).toBe(false);expect(received).toBeLessThan(length);
+    }finally{pending.request.destroy();pending.response.destroy();}
+  },10000);
+  // An isolated-worker Unix socket is not provided by the standard backend
+  // builder CI. This opt-in profile is explicitly run in the real renderer
+  // fixture environment, with generated OOXML documents only.
+  if(process.env.HOMECLOUD_PRIVATE_OFFICE_FIXTURES)it.each(["docx","xlsx","pptx"])("renders an actual %s over private read and revokes its derivative",async(ext)=>{
+    const source=fs.readFileSync(path.join(process.env.HOMECLOUD_PRIVATE_OFFICE_FIXTURES!,"fixture."+ext));
+    fs.writeFileSync(filename,source);
+    await db.query('UPDATE files SET name=$1,size=$2 WHERE id=1',["fixture."+ext,source.length]);
+    const s=await session("preview");
+    const rendered=await read(s.route,s.cookie).expect(200);
+    expect(rendered.headers["content-type"]).toBe("application/pdf");
+    expect(Buffer.isBuffer(rendered.body)).toBe(true);
+    expect(rendered.body.subarray(0,8).toString()).toMatch(/^%PDF-/);
+    expect(rendered.body.toString("latin1")).toContain("/Subtype /Image");
+    expect(rendered.body.length).toBeLessThanOrEqual(8*1024**2);
+    await sharing.revoke(actor(1),grantId);await read(s.route,s.cookie).expect(404);
+  },65000);
   it("rejects unsupported preview and never returns arbitrary content as HTML",async()=>{
     fs.writeFileSync(filename,"<html><script>alert(1)</script></html>");
     await db.query('UPDATE files SET "mimeType"=\'text/html\',size=$1 WHERE id=1',[fs.statSync(filename).size]);

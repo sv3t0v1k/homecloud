@@ -55,14 +55,22 @@ export class PrivateReadController {
   async prepare(@Req() req:Request & {user:UserInfo},@Res({passthrough:true}) res:Response,@Param("grantId") rawGrant:string,@Param("fileId") rawFile:string,@Body() body:Record<string,unknown>){
     res.set(headers);sameOrigin(req);
     const grant=privateGrantId(rawGrant),file=privateFileId(rawFile),controller=new AbortController();
-    const abort=()=>controller.abort();
+    let prepared:Awaited<ReturnType<PrivateReadService["prepare"]>>|undefined;
+    const abort=()=>{
+      controller.abort();
+      if(prepared&&!res.headersSent)this.reader.abandonPrepared(prepared.id,prepared.token);
+    };
     res.once("close",abort);if(res.destroyed)abort();
     try{
-      const prepared=await this.reader.prepare(req.user,grant,file,body,controller.signal);
-      if(controller.signal.aborted)return;
+      prepared=await this.reader.prepare(req.user,grant,file,body,controller.signal);
+      if(controller.signal.aborted){this.reader.abandonPrepared(prepared.id,prepared.token);return;}
       res.cookie(COOKIE,prepared.token,{...this.options(grant,file,prepared.id),maxAge:prepared.ttl});
       return prepared.metadata;
-    }finally{res.off("close",abort);}
+    }catch(error){if(prepared&&!res.headersSent)this.reader.abandonPrepared(prepared.id,prepared.token);throw error;}
+    finally{
+      if(!prepared||controller.signal.aborted)res.off("close",abort);
+      else res.once("finish",()=>res.off("close",abort));
+    }
   }
   @Head(":sessionId/content")
   head(@Req() req:Request,@Res() res:Response,@Param("grantId") grant:string,@Param("fileId") file:string,@Param("sessionId") id:string){
@@ -73,9 +81,17 @@ export class PrivateReadController {
     res.set(headers);sameOrigin(req);
     const session=this.reader.credential(grant,file,id,cookie(req));
     const release=session.purpose==="preview"?this.previewSlots.acquire(session):this.slots.acquire(session.actor.userId,session.fileId);
-    let settled=false,ended=res.destroyed||res.writableFinished;
+    let endRead:(received:boolean)=>void;
+    try{endRead=this.reader.beginRead(session,req.method==="GET");}catch(error){release();throw error;}
+    let settled=false,ended=res.destroyed||res.writableFinished,released=false;
     const finish=()=>{ended=true;maybeRelease();};
-    const maybeRelease=()=>{if(settled&&ended){res.off("finish",finish);res.off("close",finish);release();}};
+    const maybeRelease=()=>{
+      if(settled&&ended&&!released){
+        released=true;res.off("finish",finish);res.off("close",finish);
+        endRead(req.method==="GET"&&res.writableFinished&&res.headersSent&&(res.statusCode===200||res.statusCode===206));
+        release();
+      }
+    };
     res.once("finish",finish);res.once("close",finish);
     try{
       if(ended)return;

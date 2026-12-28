@@ -18,6 +18,7 @@ describe("Public sharing security middleware (HTTP)", () => {
       .get("/api/v1/sharing/public/ok", (_req: Request, res: Response) =>
         res.sendStatus(200),
       );
+    app.getHttpAdapter().getInstance().get("/api/v1/private-shares/auth-rejected", (_req:Request,res:Response)=>res.sendStatus(401));
     await app.init();
   });
 
@@ -42,6 +43,28 @@ describe("Public sharing security middleware (HTTP)", () => {
       .expect("Cache-Control", "no-store")
       .expect("Access-Control-Allow-Headers", /Range/)
       .expect("Access-Control-Allow-Headers", /X-Share-Password/)
+      .expect(204);
+  });
+
+  it("sets private no-store and same-origin policy on private-grant errors and preflight", async () => {
+    // Simulate an authentication rejection from a private route before a
+    // controller can set its success response headers.
+    await request(app.getHttpServer())
+      .get("/api/v1/private-shares/auth-rejected")
+      .expect("Cache-Control", "private, no-store")
+      .expect("Cross-Origin-Resource-Policy", "same-origin")
+      .expect(401);
+    await request(app.getHttpServer())
+      .get("/api/v1/private-shares/missing")
+      .expect("Cache-Control", "private, no-store")
+      .expect("Referrer-Policy", "no-referrer")
+      .expect("Cross-Origin-Resource-Policy", "same-origin")
+      .expect(404);
+    await request(app.getHttpServer())
+      .options("/api/v1/Private-Shares/incoming")
+      .set("Origin","http://localhost:5173")
+      .set("Access-Control-Request-Method","GET")
+      .expect("Cache-Control","private, no-store")
       .expect(204);
   });
 
