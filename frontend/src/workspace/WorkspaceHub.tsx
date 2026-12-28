@@ -29,16 +29,17 @@ function waitForDestination(selector: string): Promise<void> {
   })
 }
 
-export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile', navigate: () => void) {
+function morphWorkspace(section: HubSection, destination: 'panel' | 'tile', navigate: () => void) {
   const doc = document as unknown as TransitionDoc
   const selector = destination === 'panel' ? `[data-workspace-panel="${section}"]` : `[data-workspace-tile="${section}"]`
   const root = document.documentElement
   if (running) { running.skipTransition(); running = null }
   const stamp = ++sequence
   if (!doc.startViewTransition || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-    delete root.dataset.workspaceMorph; navigate(); return
+    delete root.dataset.workspaceMorph; delete root.dataset.workspaceDirection; navigate(); return
   }
   root.dataset.workspaceMorph = section
+  root.dataset.workspaceDirection = destination === 'panel' ? 'open' : 'close'
   let committed = false
   const commit = () => { if (!committed) { committed = true; if (stamp === sequence) navigate() } }
   try {
@@ -55,10 +56,11 @@ export function morphWorkspace(section: HubSection, destination: 'panel' | 'tile
       if (stamp !== sequence) return
       running = null
       delete root.dataset.workspaceMorph
+      delete root.dataset.workspaceDirection
       commit()
     }
     void transition.finished.then(finish, finish)
-  } catch { delete root.dataset.workspaceMorph; commit() }
+  } catch { delete root.dataset.workspaceMorph; delete root.dataset.workspaceDirection; commit() }
 }
 
 function plainClick(event: MouseEvent<HTMLAnchorElement>) {
@@ -94,6 +96,6 @@ export function WorkspacePanel({ section, children }: { section: HubSection; chi
   const navigate = useNavigate()
   return <div className="workspace-panel-shell">
     <Link to={HUB_PATH} className="workspace-hub-back" onClick={event => { if (!plainClick(event)) return; event.preventDefault(); morphWorkspace(section, 'tile', () => navigate(HUB_PATH)) }}><Icon name="arrow-left"/>Хранилище</Link>
-    <div className="workspace-glass-panel" data-workspace-panel={section}>{children}</div>
+    <div className="workspace-glass-panel" data-workspace-panel={section}><div className="workspace-panel-content">{children}</div></div>
   </div>
 }
