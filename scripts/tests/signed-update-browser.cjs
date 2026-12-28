@@ -460,7 +460,7 @@ async function openUpdates(browser, plan, password, gate, report) {
     if (url.origin !== plan.origin) return route.abort();
     const method = request.method();
     if (method === 'GET' || method === 'HEAD') return relayLocalResponse(route);
-    if (method === 'POST' && [`${API}/auth/login`, `${API}/auth/refresh`].includes(url.pathname) &&
+    if (method === 'POST' && [`${API}/auth/login`, `${API}/auth/refresh`, `${API}/auth/browser/login`, `${API}/auth/browser/refresh`].includes(url.pathname) &&
         !url.search) return relayLocalResponse(route);
     if (url.pathname === REQUEST && method === 'POST' && gate.allow(url.search ? null : request.postData())) return relayLocalResponse(route);
     return route.abort();
@@ -481,9 +481,9 @@ async function openUpdates(browser, plan, password, gate, report) {
   await page.getByLabel('Пароль', { exact: true }).fill(password);
   const fileProof = needsFileCanary(plan);
   const [login] = await Promise.all([
-    fileProof ? page.waitForResponse(response => response.url() === `${plan.origin}${API}/auth/login` &&
+    fileProof ? page.waitForResponse(response => [`${plan.origin}${API}/auth/login`, `${plan.origin}${API}/auth/browser/login`].includes(response.url()) &&
       response.request().method() === 'POST' && response.status() === 200) : null,
-    page.waitForURL(`${plan.origin}/files`, { waitUntil: 'domcontentloaded' }),
+    page.waitForURL(url=>url.origin===plan.origin&&['/files','/files/home'].includes(url.pathname), { waitUntil: 'domcontentloaded' }),
     page.getByRole('button', { name: 'Войти', exact: true }).click(),
   ]);
   const token = login ? (await envelope(login, 200)).accessToken : null;

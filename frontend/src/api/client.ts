@@ -6,6 +6,7 @@ import axios, {
 
 import { publishSessionExpired } from '../auth/sessionEvents'
 import { tokenStorage } from '../auth/tokenStorage'
+import { BROWSER_AUTH_HEADERS, withBrowserAuthLock } from '../auth/browserSession'
 import type { Tokens } from '../types/auth'
 import type { ApiEnvelope } from './contracts'
 import { ApiError, normalizeApiError } from './errors'
@@ -37,6 +38,7 @@ let refreshPromise: Promise<Tokens> | null = null
 
 apiClient.interceptors.request.use((config) => {
   if (config.skipAuth) return config
+  if(!tokenStorage.verifyBrowserOwner())throw new ApiError('Сессия пользователя изменилась. Запрос остановлен.', 'authentication')
   if (config.ownerGenerationUsed !== undefined && config.ownerGenerationUsed !== tokenStorage.getOwnerGeneration()) {
     throw new ApiError('Сессия пользователя изменилась. Запрос остановлен.', 'authentication')
   }
@@ -51,7 +53,12 @@ apiClient.interceptors.request.use((config) => {
 })
 
 apiClient.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    // Preserve late response delivery for existing capability cleanup paths.
+    // Owner-bound consumers already check their captured generation.
+    if(!response.config.skipAuth)tokenStorage.verifyBrowserOwner()
+    return response
+  },
   async (error: AxiosError) => {
     const config = error.config
     if (!config || error.response?.status !== 401 || !isRefreshEligible(config)) {
@@ -59,7 +66,7 @@ apiClient.interceptors.response.use(
     }
 
     // Never replay an old owner's request after logout or a new login.
-    if (config.ownerGenerationUsed !== tokenStorage.getOwnerGeneration()) return Promise.reject(error)
+    if (!tokenStorage.verifyBrowserOwner() || config.ownerGenerationUsed !== tokenStorage.getOwnerGeneration()) return Promise.reject(error)
     if (config.authRetry) {
       expireSession()
       return Promise.reject(error)
@@ -74,7 +81,7 @@ apiClient.interceptors.response.use(
       return retryWithCurrentToken(config, currentAccessToken)
     }
 
-    if (!tokenStorage.getRefreshToken()) {
+    if (!tokenStorage.hasRefreshCredential()) {
       expireSession()
       return Promise.reject(error)
     }
@@ -104,22 +111,27 @@ export async function apiRequest<T>(config: AxiosRequestConfig): Promise<T> {
 export function refreshSession(): Promise<Tokens> {
   if (refreshPromise) return refreshPromise
 
+  tokenStorage.verifyBrowserOwner()
   const refreshToken = tokenStorage.getRefreshToken()
-  if (!refreshToken) {
+  const browserFamily = tokenStorage.getBrowserSessionId()
+  if (!refreshToken && !browserFamily) {
     expireSession()
     return Promise.reject(new Error('No refresh token'))
   }
   const refreshEpoch = tokenStorage.getEpoch()
 
-  refreshPromise = sessionClient
-    .post<ApiEnvelope<Tokens>>('/auth/refresh', { refreshToken })
-    .then((response) => {
-      const tokens = response.data.data
-      if (!tokenStorage.setIfCurrent(tokens, refreshEpoch)) {
-        throw new Error('The session changed while refresh was in progress')
-      }
-      return tokens
+  function accept(tokens:Tokens) {
+    if (!tokenStorage.setIfCurrent(tokens, refreshEpoch)) throw new Error('The session changed while refresh was in progress')
+    return tokens
+  }
+  const operation=browserFamily
+    ? withBrowserAuthLock(async()=>{
+      if(!tokenStorage.verifyBrowserOwner()||tokenStorage.getEpoch()!==refreshEpoch||tokenStorage.getBrowserSessionId()!==browserFamily)throw new Error('The session changed while refresh was in progress')
+      const response=await sessionClient.post<ApiEnvelope<Tokens>>('/auth/browser/refresh',{familyId:browserFamily},{headers:BROWSER_AUTH_HEADERS})
+      return accept(response.data.data)
     })
+    : sessionClient.post<ApiEnvelope<Tokens>>('/auth/refresh',{refreshToken}).then(response=>accept(response.data.data))
+  refreshPromise = operation
     .catch((error: AxiosError) => {
       if (tokenStorage.getEpoch() === refreshEpoch && (error.response?.status === 400 || error.response?.status === 401)) {
         expireSession()
@@ -150,7 +162,7 @@ function retryWithCurrentToken(
 function isRefreshEligible(config: InternalAxiosRequestConfig): boolean {
   if (config.skipAuth || config.skipRefresh) return false
   const url = config.url || ''
-  return !['/auth/login', '/auth/refresh'].some((path) =>
+  return !['/auth/login', '/auth/refresh', '/auth/browser/login', '/auth/browser/refresh', '/auth/browser/logout'].some((path) =>
     url.endsWith(path),
   )
 }
