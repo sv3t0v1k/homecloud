@@ -109,6 +109,7 @@ function FileBrowserLayout() {
   const received = location.pathname === '/files/received' || location.pathname.startsWith('/files/received/')
   const [accountOpen, setAccountOpen] = useState(false)
   const [collection, setCollection] = useState<CollectionKind | null>(null)
+  const [transferVisited, setTransferVisited] = useState(false)
   const [trashOpen, setTrashOpen] = useState(trash)
   const [revision, setRevision] = useState(0)
   const [libraryRevision, setLibraryRevision] = useState(0)
@@ -127,7 +128,10 @@ function FileBrowserLayout() {
   const modalOpen = accountOpen || trashOpen || collection !== null
   useEffect(() => { setCollection(null) }, [location.key])
   function openCollection(kind: CollectionKind) {
-    if (!accountOpen && !trashOpen && location.pathname !== '/files/' + kind) setCollection(kind)
+    if (!accountOpen && !trashOpen && location.pathname !== '/files/' + kind) {
+      if (kind === 'transfers') setTransferVisited(true)
+      setCollection(kind)
+    }
   }
   // Engage inert after the dialog captures its opener. Release it in the
   // layout phase, before the focus trap's passive cleanup restores focus.
@@ -160,7 +164,7 @@ function FileBrowserLayout() {
       {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}
       {collection === "activity" ? <ActivityPage onClose={() => setCollection(null)} /> : null}
       {collection === "favorites" ? <FavoritesPage onClose={() => setCollection(null)} /> : null}
-      {collection === "transfers" ? <TransferCenter ownerId={session.user?.id} onClose={() => setCollection(null)} /> : null}
+      {transferVisited ? <TransferCenter ownerId={session.user?.id} open={collection === "transfers"} onClose={() => setCollection(null)} /> : null}
       {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} onLibrariesChanged={() => setLibraryRevision(value => value + 1)} /> : null}
       <HolidayDecorAuto />
     </div>

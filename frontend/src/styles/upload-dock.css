@@ -348,3 +348,12 @@
 .transfer-center .upload-queue-item .state-actions > .button { border-radius: 999px; }
 .transfer-center .upload-save-note { margin: 0; }
 .transfer-center .upload-details:empty { display: none; }
+
+.transfer-group { display: grid; gap: 7px; min-width: 0; }
+.transfer-group > h3 { font-size: 13px; font-weight: 600; color: var(--text-secondary); display: flex; justify-content: space-between; margin: 0; }
+.transfer-group > h3 > span { font-variant-numeric: tabular-nums; }
+.transfer-attention > h3 { color: var(--warning); }
+.transfer-center .transfer-empty { min-height: 108px; }
+.transfer-center .transfer-empty > h3 { font-size: 15px; }
+.transfer-center .transfer-empty > p { font-size: 12px; }
+.transfer-center-summary { padding: 8px 10px; font-size: 12px; gap: 7px 12px; border-radius: 12px; }

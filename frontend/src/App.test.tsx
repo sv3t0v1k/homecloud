@@ -16,7 +16,7 @@ import { publishSessionExpired } from './auth/sessionEvents'
 import { tokenStorage } from './auth/tokenStorage'
 
 describe('authentication UX', () => {
-  it.each([['Избранное', 'Избранное', 'Сохраните нужное под рукой'], ['Недавние и история', 'Активность', 'Недавних просмотров пока нет']])('opens %s as a modal and preserves the workspace', async (launcher, title, empty) => {
+  it.each([['Избранное', 'Избранное', 'Сохраните нужное под рукой'], ['Недавние и история', 'Активность', 'Недавних просмотров пока нет']])('opens %s as a compact panel and preserves the workspace', async (launcher, title, empty) => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
     apiClient.defaults.adapter = async config => config.url?.startsWith('/activity/') ? response(config, { success: true, data: { items: [], hasMore: false } }) : config.url === '/favorites' || config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
@@ -27,6 +27,7 @@ describe('authentication UX', () => {
     await user.click(opener)
     const dialog = screen.getByRole('dialog', { name: title })
     expect(await screen.findByText(empty)).toBeInTheDocument()
+    expect(dialog).toHaveClass('collection-popover')
     expect(workspace?.isConnected).toBe(true)
     expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(true)
     expect(dialog).toContainElement(document.activeElement as HTMLElement)
@@ -48,12 +49,13 @@ describe('authentication UX', () => {
     await user.click(opener)
     const dialog = screen.getByRole('dialog', { name: 'Центр передач' })
     expect(dialog).toHaveTextContent('Нет текущих передач')
-    expect(dialog).toHaveTextContent('в загрузках браузера')
+    expect(dialog).toHaveClass('collection-popover')
+    expect(dialog).not.toHaveTextContent('Скачивания')
+    expect(screen.queryByRole('button', { name: /Завершены/ })).not.toBeInTheDocument()
     expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(true)
-    await user.click(screen.getByRole('button', { name: /Требуют действия/ }))
-    expect(dialog).toHaveTextContent('Нет передач, требующих действия')
     await user.keyboard('{Escape}')
-    expect(dialog).not.toBeInTheDocument()
+    expect(dialog).not.toBeVisible()
+    expect(screen.queryByRole('dialog', { name: 'Центр передач' })).not.toBeInTheDocument()
     expect(opener).toHaveFocus()
     expect(workspace?.isConnected).toBe(true)
     expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(false)

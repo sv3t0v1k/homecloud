@@ -1,7 +1,6 @@
 import { NfsCaptureCenter } from '../external-libraries/NfsCaptureCenter'
 import { externalTransfers } from './externalTransferStatus'
 import { CollectionDialog } from '../ui/CollectionDialog'
-import { downloadHandoffs } from './transferHandoffs'
 import { FileVersionPanel } from "./FileVersionPanel"
 import { supportsThumbnail } from './previewPng'
 import { canPreviewOwnedFile } from './previewCapability'
@@ -1568,37 +1567,31 @@ export function TransferLauncher({ onOpen, compact = false }: { onOpen(): void; 
   </button>
 }
 
-export function TransferCenter({ onClose, ownerId }: { onClose(): void; ownerId?: number }) {
+export function TransferCenter({ onClose, ownerId, open = true }: { onClose(): void; ownerId?: number; open?: boolean }) {
   const queue = useContext(UploadQueueContext)
   if (!queue) throw new Error('Transfer center requires an upload queue')
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
-  const handoffs = useSyncExternalStore(downloadHandoffs.subscribe, downloadHandoffs.getSnapshot)
   const external = useSyncExternalStore(externalTransfers.subscribe, externalTransfers.getSnapshot)
   const speed = useQueueUploadSpeed(items)
   const destinations = useUploadDestinations(items)
   const recovery = useSyncExternalStore(queue.subscribe, queue.getTreeRecovery, queue.getTreeRecovery)
   const durability = useSyncExternalStore(queue.subscribe, queue.getTreeDurability, queue.getTreeDurability)
   const activeRecovery = recovery?.isCurrent() ? recovery : null
-  const [tab, setTab] = useState<TransferTab>(items.some(item => transferTab(item) === 'attention') && !items.some(item => transferTab(item) === 'active') ? 'attention' : 'active')
-  const filtered = items.filter(item => transferTab(item) === tab)
-  const tabs: { key: TransferTab; label: string }[] = [{key:'active',label:'В работе'}, {key:'attention',label:'Требуют действия'}, {key:'finished',label:'Завершены'}]
-  const totals = uploadTotals(items.filter(item => transferTab(item) !== 'finished'))
-  return <CollectionDialog kind="transfers" onClose={onClose}>
+  const active = items.filter(item => transferTab(item) === 'active')
+  const attention = items.filter(item => transferTab(item) === 'attention')
+  const rows = (group: UploadQueueItem[]) => <ul className="upload-queue">{group.map(item => <UploadRow center key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
+  return <CollectionDialog kind="transfers" open={open} onClose={onClose}>
     <div className="transfer-center">
-      <div className="transfer-center-summary"><div><strong>Личные загрузки в работе: {items.filter(item => transferTab(item) === 'active').length}</strong><small>Подтверждено сервером: {formatBytes(totals.received)}</small></div>
-        {external.length > 0 && <div><strong>Внешние операции в работе: {external.length}</strong><small>Только открытые окна</small></div>}
-        {speed && <div><strong>{formatUploadSpeed(speed.bytesPerSecond)}</strong>{speed.etaSeconds != null && <small>До конца передачи {formatEta(speed.etaSeconds)}</small>}</div>}</div>
-      <div className="transfer-tabs" role="group" aria-label="Состояние личных загрузок">{tabs.map(value => <button key={value.key} type="button" className="button button--ghost" aria-pressed={tab === value.key} onClick={() => setTab(value.key)}>{value.label} <span>{items.filter(item => transferTab(item) === value.key).length}</span></button>)}</div>
+      {(active.length > 0 || external.length > 0) && <div className="transfer-center-summary"><div><strong>Личные загрузки в работе: {active.length}</strong></div>
+        {external.length > 0 && <div><strong>Внешние операции в работе: {external.length}</strong></div>}
+        {speed && <div><strong>{formatUploadSpeed(speed.bytesPerSecond)}</strong>{speed.etaSeconds != null && <small>До конца передачи {formatEta(speed.etaSeconds)}</small>}</div>}</div>}
       {(activeRecovery || durability) && <div className="inline-alert" role="status"><p>{activeRecovery?.message ?? durability}</p>{activeRecovery && <><p>Папка назначения: <strong>{activeRecovery.destination}</strong></p><button className="button button--ghost" type="button" onClick={() => { queue.offerTreeRecovery(null); void activeRecovery.run().catch((error: unknown) => {if (!queue.getTreeRecovery()) queue.warnTreeDurability(error instanceof Error ? error.message : 'Не удалось продолжить папку.')}) }}>{activeRecovery.label}</button></>}</div>}
-      {filtered.length ? <ul className="upload-queue">{filtered.map(item => <UploadRow center key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul> : <p className="empty-state">{tab === 'active' ? (external.length > 0 ? 'Нет текущих личных передач' : 'Нет текущих передач') : tab === 'attention' ? 'Нет передач, требующих действия' : 'Нет завершённых передач'}</p>}
-      {tab === 'attention' && filtered.some(item => item.state === 'error' && item.canRetry && !item.cancellationPending) && <button className="button button--ghost" type="button" onClick={() => queue.retryFailed()}>Повторить временные сбои</button>}
-      {tab === 'finished' && filtered.length > 0 && <button className="button button--ghost" type="button" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>}
-      <section className="transfer-downloads" aria-label="Скачивания браузера"><h3>Скачивания</h3><p className="muted">Скорость, пауза и результат — в загрузках браузера. HomeCloud не видит сохранение файла на устройстве.</p>
-        {handoffs.length > 0 && <><ul>{handoffs.map(item => <li key={item.id}><Icon name="download"/><strong>{item.name}</strong><span>Передано браузеру</span></li>)}</ul><button className="button button--ghost" type="button" onClick={() => downloadHandoffs.clear()}>Очистить список скачиваний</button></>}
-      </section>
-      {external.length > 0 && <section className="transfer-downloads" aria-label="Внешние операции"><h3>Внешние операции</h3><ul>{external.map((operation, index) => <li key={index}><Icon name="server"/><strong>{operation.label}</strong><span>В работе в открытом окне</span></li>)}</ul></section>}
+      {!active.length && !attention.length && !external.length && <div className="empty-state transfer-empty"><Icon name="sort"/><h3>Нет текущих передач</h3><p className="muted">Новые загрузки появятся здесь.</p></div>}
+      {active.length > 0 && <section className="transfer-group" aria-label="В работе"><h3>В работе <span>{active.length}</span></h3>{rows(active)}</section>}
+      {attention.length > 0 && <section className="transfer-group transfer-attention" aria-label="Требуют действия"><h3>Требуют действия <span>{attention.length}</span></h3>{rows(attention)}
+      {attention.some(item => item.state === 'error' && item.canRetry && !item.cancellationPending) && <button className="button button--ghost" type="button" onClick={() => queue.retryFailed()}>Повторить временные сбои</button>}</section>}
+      {external.length > 0 && <section className="transfer-downloads" aria-label="Внешние операции"><h3>Внешние операции</h3><ul>{external.map((operation, index) => <li key={index}><Icon name="server"/><strong>{operation.label}</strong><span>В работе</span></li>)}</ul></section>}
       {ownerId && <NfsCaptureCenter key={ownerId} ownerId={String(ownerId)} />}
-      <p className="muted transfer-external-note">Операции внешних библиотек проверяются в их собственных окнах. Переход на другую страницу может прервать передачу.</p>
     </div>
   </CollectionDialog>
 }
