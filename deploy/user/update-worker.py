@@ -912,6 +912,7 @@ def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_acti
         'postgres-transition.pending.json',
         'site-edge.pending.json',
         'nas-enrollment.pending.json',
+        'nfs-capture.pending.json',
     }
     if site_edge_receipt is not None:
         require(read_site_edge_enrollment_intent() == site_edge_receipt,

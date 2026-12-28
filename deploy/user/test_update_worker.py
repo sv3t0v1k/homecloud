@@ -1159,6 +1159,7 @@ class DurableAdmissionTests(WorkerCase):
 
         names = (
             'maintenance.inhibit',
+            'nfs-capture.pending.json',
             'restore.pending.json',
             'restore-migration.' + 'a' * 32,
             'postgres-transition.pending.json',
