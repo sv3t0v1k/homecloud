@@ -312,7 +312,7 @@ class NfsActivationEntryTests(unittest.TestCase):
 
 class CaptureActivationStateTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name).resolve()
         self.profile=self.root/'external-libraries-nfs-append.json';self.pending=self.root/'external-libraries-nfs-capture.pending.json'
         self.active=self.root/'external-libraries-nfs-capture.json';self.overlay=self.root/'external-libraries.compose.json'
         self.journal=self.root/'external-libraries-nfs-capture.activation.json'
@@ -330,6 +330,12 @@ class CaptureActivationStateTests(unittest.TestCase):
                    'bootId':'22222222-2222-4222-8222-222222222222','containerId':'a'*64,'sourceIdentity':'nfs-append-v1:'+'b'*64,
                    'authoritySha256':self.old['authority_sha256'],'startedAt':'2026-12-28T01:00:00Z','cgroup':'/docker/'+'a'*64}
         self.stack=contextlib.ExitStack();self.addCleanup(self.stack.close)
+        # The real production contract remains uid/gid 0. Unit fixtures run
+        # without privilege on hosted Linux and emulate only the authority IDs
+        # with their own real filesystem owner; stat/inode/mode checks stay real.
+        owner=self.root.stat()
+        self.stack.enter_context(mock.patch.object(w,'ROOT_UID',owner.st_uid))
+        self.stack.enter_context(mock.patch.object(w,'ROOT_GID',owner.st_gid))
         self.stack.enter_context(mock.patch.object(w,'read_upload_config_bytes',side_effect=lambda path,*a,**k:Path(path).read_bytes()))
     def publish(self,proof=None):
         return w.publish_capture_activation(self.root,self.old,self.new,self.manifest,self.inventory,self.proof if proof is None else proof)
@@ -440,6 +446,16 @@ class CaptureActivationStateTests(unittest.TestCase):
             ledger.side_effect=lambda _d,name:retired
             with self.assertRaises(w.Refusal):w.publish_stopped_capture_binding(*args)
             self.assertEqual(self.overlay.read_bytes(),new['payload'])
+
+    def test_capture_cutover_root_rejects_foreign_owner_and_mode(self):
+        root=self.root/'owner-bound-maintenance';root.mkdir(mode=0o711);root.chmod(0o711)
+        self.assertEqual(w.capture_cutover_root(root),root)
+        with mock.patch.object(w,'ROOT_UID',root.stat().st_uid+1):
+            with self.assertRaisesRegex(w.Refusal,'invalid NFS capture cutover root'):
+                w.capture_cutover_root(root)
+        root.chmod(0o700)
+        with self.assertRaisesRegex(w.Refusal,'invalid NFS capture cutover root'):
+            w.capture_cutover_root(root)
 
     def test_cutover_durable_drain_fence_requires_exact_owner_and_replays_link(self):
         root=self.root/'maintenance';root.mkdir(mode=0o711);root.chmod(0o711)
