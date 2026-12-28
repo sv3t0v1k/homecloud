@@ -1037,7 +1037,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 63
+    "SELECT count(*) FROM migrations;")" = 64
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1088,6 +1088,14 @@ docker exec "$DB_CID" \
   validator_refuses current "Schema migration set differs from confirmed inventory"
   validator_sql -c "UPDATE migrations SET name='CreateStorageHistorySamples1792834300000' WHERE timestamp=1792834300000" >/dev/null
   validate_restored_database current
+  validator_sql -c 'ALTER TABLE nfs_append_operations DISABLE TRIGGER hc_nfs_capture_identity' >/dev/null
+  validator_refuses current "NFS capture catalog differs from confirmed schema"
+  validator_sql -c 'ALTER TABLE nfs_append_operations ENABLE TRIGGER hc_nfs_capture_identity' >/dev/null
+  validate_restored_database current
+  validator_sql -c "DROP TRIGGER hc_nfs_capture_identity ON nfs_append_operations; DROP FUNCTION public.hc_nfs_capture_identity(); ALTER TABLE nfs_append_operations DROP CONSTRAINT nfs_append_capture_shape, DROP COLUMN capture, DROP COLUMN protocol; DELETE FROM migrations WHERE timestamp=1792834500000 AND name='AddNfsResumableCapture1792834500000'" >/dev/null
+  test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 63
+  validate_restored_database historical
+  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
   validator_sql -c "DROP TABLE private_share_grants; DELETE FROM migrations WHERE timestamp=1792834400000 AND name='CreatePrivateShareGrants1792834400000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 62
   validate_restored_database historical
@@ -1432,8 +1440,8 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "CreatePrivateShareGrants1792834400000");
-        for (const migration of ["CreatePrivateShareGrants1792834400000", "CreateStorageHistorySamples1792834300000", "ExternalLibraryReplacementCapture1792834200000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryManagement1792834000000", "ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
+        assert.equal(row.name, "AddNfsResumableCapture1792834500000");
+        for (const migration of ["AddNfsResumableCapture1792834500000", "CreatePrivateShareGrants1792834400000", "CreateStorageHistorySamples1792834300000", "ExternalLibraryReplacementCapture1792834200000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryManagement1792834000000", "ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
           const [current] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
           assert.equal(current.name, migration);
           await db.undoLastMigration({ transaction: "all" });
@@ -1577,7 +1585,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 63
+    'SELECT count(*) FROM public.migrations')" = 64
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1599,7 +1607,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_63_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_64_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1627,7 +1635,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 63
+  "SELECT count(*) FROM migrations")" = 64
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

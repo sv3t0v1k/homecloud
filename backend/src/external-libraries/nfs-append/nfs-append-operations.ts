@@ -1,3 +1,14 @@
+import {
+  parseCaptureJournal,
+  isCaptureAction,
+  captureClaimDigest,
+  type CaptureJournal,
+} from "./nfs-append-capture-journal";
+import {
+  nextCaptureCursor,
+  parseCaptureCursor,
+  classifyCaptureChunk,
+} from "./nfs-append-capture-cursor";
 import { isAppendOwnerId } from "./nfs-append-owner";
 import { randomUUID } from "node:crypto";
 import type { DataSource, EntityManager } from "typeorm";
@@ -37,7 +48,9 @@ interface Admission {
 interface BoundAdmission extends Admission {
   readonly generationId: string;
 }
+type AppendProtocol = "append-v3" | "append-resumable-v1";
 export interface AppendOperation {
+  readonly capture?: CaptureJournal;
   readonly reservation: AppendReservation;
   readonly prepared: PreparedAppend | null;
   readonly intent: AppendPublishIntent | null;
@@ -178,7 +191,12 @@ function sameClaim(a: AppendWorkerClaim, b: AppendWorkerClaim): boolean {
 function decode(
   profile: NfsAppendSource,
   row: Record<string, unknown>,
+  protocol: AppendProtocol,
 ): AppendOperation {
+  check(
+    row.protocol === protocol &&
+      (protocol === "append-v3" ? row.capture === null : row.capture !== null),
+  );
   const reservation = parseAppendReservation(profile, row.reservation);
   check(
     row.operation_id === reservation.operationId &&
@@ -187,6 +205,10 @@ function decode(
       row.stage_name === reservation.stageName &&
       rev(row.revision),
   );
+  const capture =
+    protocol === "append-resumable-v1"
+      ? parseCaptureJournal(profile, reservation, row.capture)
+      : undefined;
   const prepared =
     row.prepared === null ? null : parsePreparedAppend(profile, row.prepared);
   check(!prepared || sameReservation(prepared.reservation, reservation));
@@ -238,11 +260,15 @@ function decode(
         claim.intentDigest ===
           (claim.action === "discard-conflict"
             ? discard?.discardDigest
-            : (intent?.intentDigest ?? null)) &&
+            : isCaptureAction(claim.action) && capture
+              ? captureClaimDigest(reservation, capture, claim.action)
+              : (intent?.intentDigest ?? null)) &&
         (claim.action !== "link" ||
           admission?.generationId === claim.generationId) &&
         ((phase === "reserved" &&
-          (claim.action === "stage" || claim.action === "inspect")) ||
+          (capture
+            ? isCaptureAction(claim.action)
+            : claim.action === "stage" || claim.action === "inspect")) ||
           (phase === "publishing" &&
             (discardApproved
               ? claim.action === "discard-conflict"
@@ -288,7 +314,20 @@ function decode(
         !row.stage_allowed &&
         !row.link_allowed),
   );
+  if (capture) {
+    check(
+      !row.stage_allowed &&
+        (!prepared ||
+          (capture.allocated &&
+            capture.cursor.offset === reservation.size &&
+            capture.stageHandleSha256 === prepared.stageHandleSha256 &&
+            !capture.pendingPart &&
+            !capture.cancelRequested)),
+    );
+    check(phase !== "cancelled" || discardApproved || capture.cancelRequested);
+  }
   return Object.freeze({
+    ...(capture ? { capture } : {}),
     reservation,
     prepared,
     intent,
@@ -307,6 +346,7 @@ function decode(
 type Patch = Partial<
   Pick<
     AppendOperation,
+    | "capture"
     | "phase"
     | "prepared"
     | "intent"
@@ -335,6 +375,7 @@ export class AppendOperationRepository {
     private readonly verifyGenerationReap?: AppendGenerationReapVerifier,
     private readonly authorizeStage?: AppendAuthorizeStage,
     private readonly authorizeReserve?: AppendAuthorizeReserve,
+    private readonly protocol: AppendProtocol = "append-v3",
   ) {}
   private async read(
     manager: EntityManager,
@@ -345,11 +386,11 @@ export class AppendOperationRepository {
     const r = reference(input);
     const rows: Record<string, unknown>[] = await manager.query(
       `SELECT * FROM ${TABLE}
-      WHERE operation_id=$1::uuid AND owner_id=$2::integer AND source_identity=$3${lock ? " FOR UPDATE" : ""}`,
-      [r.operationId, r.ownerId, profile.identity],
+      WHERE operation_id=$1::uuid AND owner_id=$2::integer AND source_identity=$3 AND protocol=$4${lock ? " FOR UPDATE" : ""}`,
+      [r.operationId, r.ownerId, profile.identity, this.protocol],
     );
     check(rows.length <= 1);
-    return rows.length ? decode(profile, rows[0]) : null;
+    return rows.length ? decode(profile, rows[0], this.protocol) : null;
   }
   async load(
     profile: NfsAppendSource,
@@ -365,11 +406,30 @@ export class AppendOperationRepository {
     const data = record(input, ["operationId", "finalName", "sha256", "size"]);
     check(isAppendOwnerId(ownerId));
     const r = reserveAppend(profile, { ...data, ownerId });
+    const capture =
+      this.protocol === "append-resumable-v1"
+        ? parseCaptureJournal(profile, r, {
+            stageHandleSha256: null,
+            allocated: false,
+            cursor: { size: r.size, offset: "0", last: null },
+            pendingPart: null,
+            cancelRequested: false,
+          })
+        : null;
     return this.db.transaction(async (m) => {
       await m.query(
-        `INSERT INTO ${TABLE}(operation_id,owner_id,source_identity,stage_name,reservation)
-        VALUES($1::uuid,$2::integer,$3,$4,$5::jsonb) ON CONFLICT DO NOTHING`,
-        [r.operationId, r.ownerId, r.sourceIdentity, r.stageName, json(r)],
+        `INSERT INTO ${TABLE}(operation_id,owner_id,source_identity,stage_name,reservation,protocol,capture,stage_allowed)
+        VALUES($1::uuid,$2::integer,$3,$4,$5::jsonb,$6,$7::jsonb,$8) ON CONFLICT DO NOTHING`,
+        [
+          r.operationId,
+          r.ownerId,
+          r.sourceIdentity,
+          r.stageName,
+          json(r),
+          this.protocol,
+          json(capture),
+          !capture,
+        ],
       );
       const existing = await this.read(
         m,
@@ -410,8 +470,8 @@ export class AppendOperationRepository {
     const rows: Record<string, unknown>[] = await m.query(
       `WITH changed AS (
       UPDATE ${TABLE} SET phase=$1,prepared=$2::jsonb,intent=$3::jsonb,admission=$4::jsonb,claim=$5::jsonb,
-        stage_allowed=$6,link_allowed=$7,hold_reason=$8,recovery=$9,conflict_final_handle_sha256=$10,conflict_discard_approved=$11,revision=revision+1
-      WHERE operation_id=$12::uuid AND owner_id=$13::integer AND source_identity=$14 AND revision=$15::bigint RETURNING *
+        stage_allowed=$6,link_allowed=$7,hold_reason=$8,recovery=$9,conflict_final_handle_sha256=$10,conflict_discard_approved=$11,capture=$17::jsonb,revision=revision+1
+      WHERE operation_id=$12::uuid AND owner_id=$13::integer AND source_identity=$14 AND revision=$15::bigint AND protocol=$16 RETURNING *
     ) SELECT * FROM changed`,
       [
         n.phase,
@@ -429,10 +489,12 @@ export class AppendOperationRepository {
         ownerId,
         profile.identity,
         current.revision,
+        this.protocol,
+        json(n.capture ?? null),
       ],
     );
     check(rows.length === 1);
-    return decode(profile, rows[0]);
+    return decode(profile, rows[0], this.protocol);
   }
   // Empty only: stageAllowed is created by the original reservation or an
   // exact post-reap missing-stage proof. No cleanup or NAS work is permitted.
@@ -444,7 +506,8 @@ export class AppendOperationRepository {
   ): Promise<AppendOperation> {
     return this.locked(profile, input, revision, async (m, o) => {
       check(
-        o.phase === "reserved" &&
+        !o.capture &&
+          o.phase === "reserved" &&
           o.stageAllowed &&
           !o.claim &&
           !o.prepared &&
@@ -475,14 +538,16 @@ export class AppendOperationRepository {
         !o.claim &&
           isUuid(generationId) &&
           !o.conflictDiscardApproved &&
-          action !== "discard-conflict",
+          action !== "discard-conflict" &&
+          !isCaptureAction(action),
       );
       // Future caller must revalidate owner/ACL/quota/maintenance before every
       // stage claim, even after verified missing. This store is not an API.
       if (o.phase === "reserved")
         check(
-          action === "inspect" ||
-            (action === "stage" && o.stageAllowed && !o.holdReason),
+          !o.capture &&
+            (action === "inspect" ||
+              (action === "stage" && o.stageAllowed && !o.holdReason)),
         );
       else if (o.phase === "publishing")
         check(
@@ -516,6 +581,113 @@ export class AppendOperationRepository {
         holdReason: null,
         recovery: null,
         conflictFinalHandleSha256: null,
+      });
+    });
+  }
+  // Before any CREATE there is nothing to delete. Unknown CREATE stays held;
+  // it is never converted into an empty cancellation on elapsed time alone.
+  async cancelEmptyCapture(
+    profile: NfsAppendSource,
+    input: AppendOperationRef,
+    revision: string,
+    authorize: AppendAuthorizeStage,
+  ): Promise<AppendOperation> {
+    return this.locked(profile, input, revision, async (m, o) => {
+      check(
+        o.phase === "reserved" &&
+          o.capture &&
+          !o.claim &&
+          !o.capture.stageHandleSha256 &&
+          !o.holdReason &&
+          !o.capture.cancelRequested &&
+          typeof authorize === "function" &&
+          (await authorize(m, o)) === true,
+      );
+      return this.save(m, profile, o, {
+        phase: "cancelled",
+        capture: { ...o.capture, cancelRequested: true },
+      });
+    });
+  }
+  // Every physical step consumes a fresh generation-bound claim. Preserve a
+  // pending part across a lost ACK; a different part must never replace it.
+  async claimCapture(
+    profile: NfsAppendSource,
+    input: AppendOperationRef,
+    revision: string,
+    generationId: string,
+    action: AppendWorkerAction,
+    part?: unknown,
+    authorizeCancel?: AppendAuthorizeStage,
+  ): Promise<AppendOperation> {
+    return this.locked(profile, input, revision, async (m, o) => {
+      check(
+        this.protocol === "append-resumable-v1" &&
+          o.capture &&
+          (o.phase === "reserved" ||
+            (o.phase === "prepared" && action === "capture-cancel")) &&
+          !o.claim &&
+          isUuid(generationId) &&
+          isCaptureAction(action),
+      );
+      let capture = o.capture;
+      if (action !== "capture-chunk") check(part === undefined);
+      if (action === "capture-cancel") {
+        check(
+          capture.stageHandleSha256 &&
+            authorizeCancel &&
+            (await authorizeCancel(m, o)) === true,
+        );
+        capture = { ...capture, cancelRequested: true };
+      } else {
+        check(
+          !capture.cancelRequested &&
+            this.authorizeStage &&
+            (await this.authorizeStage(m, o)) === true,
+        );
+        if (action === "capture-create")
+          check(!capture.stageHandleSha256 && !o.holdReason);
+        else if (action === "capture-allocate")
+          check(capture.stageHandleSha256 && !capture.allocated);
+        else if (action === "capture-chunk") {
+          check(capture.allocated);
+          classifyCaptureChunk(capture.cursor, part);
+          const pending = nextCaptureCursor(capture.cursor, part).last;
+          check(
+            pending &&
+              (!capture.pendingPart ||
+                JSON.stringify(capture.pendingPart) ===
+                  JSON.stringify(pending)),
+          );
+          capture = { ...capture, pendingPart: pending };
+        } else
+          check(
+            capture.allocated &&
+              !capture.pendingPart &&
+              capture.cursor.offset === o.reservation.size,
+          );
+      }
+      capture = parseCaptureJournal(profile, o.reservation, capture);
+      const claim = parseAppendWorkerClaim({
+        claimId: randomUUID(),
+        operationId: o.reservation.operationId,
+        ownerId: o.reservation.ownerId,
+        sourceIdentity: profile.identity,
+        generationId,
+        action,
+        revision: next(o.revision),
+        intentDigest: captureClaimDigest(o.reservation, capture, action),
+      });
+      return this.save(m, profile, o, {
+        ...(o.phase === "prepared"
+          ? { phase: "reserved" as const, prepared: null }
+          : {}),
+        claim,
+        capture,
+        stageAllowed: false,
+        linkAllowed: false,
+        holdReason: null,
+        recovery: null,
       });
     });
   }
@@ -735,6 +907,60 @@ export class AppendOperationRepository {
       const result = answer.result;
       check(result && typeof result === "object" && !Array.isArray(result));
       const state = (result as Record<string, unknown>).state;
+      if (isCaptureAction(claim.action)) {
+        check(o.capture && o.phase === "reserved");
+        const c = o.capture;
+        if (claim.action === "capture-create") {
+          const r = record(result, ["state", "stageHandleSha256"]);
+          check(
+            state === "created" &&
+              !c.stageHandleSha256 &&
+              typeof r.stageHandleSha256 === "string",
+          );
+          return {
+            capture: parseCaptureJournal(profile, o.reservation, {
+              ...c,
+              stageHandleSha256: r.stageHandleSha256,
+            }),
+          };
+        }
+        if (claim.action === "capture-allocate") {
+          record(result, ["state"]);
+          check(state === "allocated" && c.stageHandleSha256 && !c.allocated);
+          return { capture: { ...c, allocated: true } };
+        }
+        if (claim.action === "capture-chunk") {
+          const r = record(result, ["state", "cursor"]);
+          check(state === "written" && c.pendingPart);
+          const cursor = parseCaptureCursor(r.cursor);
+          check(
+            JSON.stringify(cursor) ===
+              JSON.stringify(nextCaptureCursor(c.cursor, c.pendingPart)),
+          );
+          return { capture: { ...c, cursor, pendingPart: null } };
+        }
+        if (claim.action === "capture-verify") {
+          const r = record(result, ["state", "prepared"]);
+          const prepared = parsePreparedAppend(profile, r.prepared);
+          check(
+            state === "prepared" &&
+              c.allocated &&
+              !c.pendingPart &&
+              c.cursor.offset === o.reservation.size &&
+              prepared.stageHandleSha256 === c.stageHandleSha256 &&
+              sameReservation(o.reservation, prepared.reservation),
+          );
+          return { phase: "prepared", prepared };
+        }
+        record(result, ["state"]);
+        check(state === "cancelled" && c.cancelRequested);
+        return {
+          phase: "cancelled",
+          capture: { ...c, pendingPart: null },
+          holdReason: null,
+          recovery: null,
+        };
+      }
       if (claim.action === "stage" || claim.action === "inspect") {
         if (state === "prepared") {
           const prepared = parsePreparedAppend(
@@ -837,8 +1063,8 @@ export class AppendOperationRepository {
     // A future reader uses its own ACL DB snapshot manager here. Return no
     // private names/content/user IDs. The bounded policy refuses incomplete.
     const rows: { fh: unknown }[] = await manager.query(
-      `SELECT DISTINCT prepared->>'stageHandleSha256' AS fh
-      FROM ${TABLE} WHERE source_identity=$1 AND phase NOT IN ('done','cancelled') AND prepared IS NOT NULL LIMIT $2`,
+      `SELECT DISTINCT COALESCE(prepared->>'stageHandleSha256',capture->>'stageHandleSha256') AS fh
+      FROM ${TABLE} WHERE source_identity=$1 AND phase NOT IN ('done','cancelled') AND (prepared IS NOT NULL OR capture->>'stageHandleSha256' IS NOT NULL) LIMIT $2`,
       [profile.identity, NFS_APPEND_PENDING_READ_LIMIT + 1],
     );
     if (

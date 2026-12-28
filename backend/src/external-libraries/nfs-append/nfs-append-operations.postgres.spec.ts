@@ -5,6 +5,7 @@ import { prepareAppend } from "./nfs-append-intent";
 import {
   NfsAppendChildSupervisor,
   type AppendWorkerClaim,
+  type AppendWorkerAction,
 } from "./nfs-append-supervision";
 import {
   AppendOperationRepository,
@@ -160,6 +161,364 @@ pg("draft durable NFS append operations (actual isolated PG)", () => {
       await reply(c.claim!, { state: "prepared", prepared: prepared(o) }),
     );
   }
+  it("isolates resumable capture rows from all legacy journal paths", async () => {
+    const r = request();
+    const reservation = await repo.reserve(p, "18", r);
+    const capture = {
+      stageHandleSha256: null,
+      allocated: false,
+      cursor: { size: "3", offset: "0", last: null },
+      pendingPart: null,
+      cancelRequested: false,
+    };
+    await expect(
+      db.query(
+        "UPDATE nfs_append_operations SET protocol='append-resumable-v1',capture=$2,stage_allowed=false WHERE operation_id=$1",
+        [r.operationId, JSON.stringify(capture)],
+      ),
+    ).rejects.toThrow();
+    const id = randomUUID();
+    const next = {
+      ...reservation.reservation,
+      operationId: id,
+      stageName: "hc-" + id.replace(/-/g, ""),
+    };
+    await db.query(
+      `INSERT INTO nfs_append_operations(operation_id,owner_id,source_identity,stage_name,reservation,protocol,capture,stage_allowed)
+       VALUES($1,18,$2,$3,$4,'append-resumable-v1',$5,false)`,
+      [
+        id,
+        p.identity,
+        next.stageName,
+        JSON.stringify(next),
+        JSON.stringify(capture),
+      ],
+    );
+    const captureRef = { operationId: id, ownerId: "18" };
+    expect(await repo.load(p, captureRef)).toBeNull();
+    await expect(
+      repo.reserve(p, "18", { ...r, operationId: id }),
+    ).rejects.toThrow();
+    await expect(
+      repo.claim(p, captureRef, "0", supervisor.generationId, "stage"),
+    ).rejects.toThrow();
+    await expect(
+      repo.cancelReserved(p, captureRef, "0", async () => true),
+    ).rejects.toThrow();
+    await expect(
+      db.query(
+        "UPDATE nfs_append_operations SET protocol='append-v3',capture=NULL WHERE operation_id=$1",
+        [id],
+      ),
+    ).rejects.toThrow();
+    await expect(
+      db.query(
+        "UPDATE nfs_append_operations SET capture='{}'::jsonb WHERE operation_id=$1",
+        [id],
+      ),
+    ).rejects.toThrow();
+    await expect(
+      db.query(
+        "UPDATE nfs_append_operations SET phase='done' WHERE operation_id=$1",
+        [id],
+      ),
+    ).rejects.toThrow();
+    expect(
+      await db.query(
+        "SELECT protocol,revision::text FROM nfs_append_operations WHERE operation_id=$1",
+        [id],
+      ),
+    ).toEqual([{ protocol: "append-resumable-v1", revision: "0" }]);
+  });
+  it("durably binds resumable claims, exact part retry and publication", async () => {
+    const captureRepo = new AppendOperationRepository(
+      db,
+      undefined,
+      async () => true,
+      async () => true,
+      "append-resumable-v1",
+    );
+    const r = request();
+    let o = await captureRepo.reserve(p, "18", r);
+    expect(o.capture?.cursor.offset).toBe("0");
+    await expect(
+      captureRepo.claim(
+        p,
+        ref(o),
+        o.revision,
+        supervisor.generationId,
+        "stage",
+      ),
+    ).rejects.toThrow();
+    const step = async (
+      action: AppendWorkerAction,
+      result: unknown,
+      part?: unknown,
+    ) => {
+      o = await captureRepo.claimCapture(
+        p,
+        ref(o),
+        o.revision,
+        supervisor.generationId,
+        action,
+        part,
+      );
+      o = await captureRepo.finish(
+        p,
+        ref(o),
+        result === null ? await lost(o.claim!) : await reply(o.claim!, result),
+      );
+    };
+    await step("capture-create", { state: "created", stageHandleSha256: fh });
+    expect(o.capture?.stageHandleSha256).toBe(fh);
+    await step("capture-allocate", null);
+    expect(o.capture?.allocated).toBe(false);
+    await step("capture-allocate", { state: "allocated" });
+    expect(o.capture?.allocated).toBe(true);
+    const part = { offset: "0", bytes: 3, sha256: sha };
+    await step("capture-chunk", null, part);
+    expect(o.capture?.pendingPart).toEqual(part);
+    expect(o.capture?.cursor.offset).toBe("0");
+    await expect(
+      captureRepo.claimCapture(
+        p,
+        ref(o),
+        o.revision,
+        supervisor.generationId,
+        "capture-chunk",
+        { ...part, sha256: "f".repeat(64) },
+      ),
+    ).rejects.toThrow();
+    const cursor = { size: "3", offset: "3", last: part };
+    await step("capture-chunk", { state: "written", cursor }, part);
+    expect(o.capture?.cursor).toEqual(cursor);
+    expect(o.capture?.pendingPart).toBeNull();
+    await step("capture-chunk", { state: "written", cursor }, part);
+    await step("capture-verify", { state: "prepared", prepared: prepared(o) });
+    expect(o.phase).toBe("prepared");
+    await expect(repo.load(p, ref(o))).resolves.toBeNull();
+    expect((await repo.pendingVisibility(p)).handles).toContain(fh);
+    o = await captureRepo.claimPublish(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      async () => auth(),
+    );
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, { state: "linked" }),
+    );
+    o = await captureRepo.claim(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "reconcile",
+    );
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, { state: "done" }),
+    );
+    expect(o.phase).toBe("done");
+    expect((await repo.pendingVisibility(p)).handles).not.toContain(fh);
+  });
+  it("never adopts a stage when CREATE receipt is lost; cancellation intent is sticky", async () => {
+    const captureRepo = new AppendOperationRepository(
+      db,
+      undefined,
+      async () => true,
+      async () => true,
+      "append-resumable-v1",
+    );
+    let o = await captureRepo.reserve(p, "18", request());
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-create",
+    );
+    o = await captureRepo.finish(p, ref(o), await lost(o.claim!));
+    for (const action of [
+      "capture-create",
+      "capture-allocate",
+      "capture-cancel",
+    ] as const)
+      await expect(
+        captureRepo.claimCapture(
+          p,
+          ref(o),
+          o.revision,
+          supervisor.generationId,
+          action,
+        ),
+      ).rejects.toThrow();
+    o = await captureRepo.reserve(p, "18", request());
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-create",
+    );
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, { state: "created", stageHandleSha256: fh }),
+    );
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-cancel",
+      undefined,
+      async () => true,
+    );
+    o = await captureRepo.finish(p, ref(o), await lost(o.claim!));
+    expect(o.capture?.cancelRequested).toBe(true);
+    await expect(
+      captureRepo.claimCapture(
+        p,
+        ref(o),
+        o.revision,
+        supervisor.generationId,
+        "capture-allocate",
+      ),
+    ).rejects.toThrow();
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-cancel",
+      undefined,
+      async () => true,
+    );
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, { state: "cancelled" }),
+    );
+    expect(o.phase).toBe("cancelled");
+  });
+  it("cancels only an unspent reservation or exact pre-publication stage", async () => {
+    const captureRepo = new AppendOperationRepository(
+      db,
+      undefined,
+      async () => true,
+      async () => true,
+      "append-resumable-v1",
+    );
+    let o = await captureRepo.reserve(p, "18", request());
+    o = await captureRepo.cancelEmptyCapture(
+      p,
+      ref(o),
+      o.revision,
+      async () => true,
+    );
+    expect(o.phase).toBe("cancelled");
+    o = await captureRepo.reserve(p, "18", request());
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-create",
+    );
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, { state: "created", stageHandleSha256: fh }),
+    );
+    expect((await repo.pendingVisibility(p)).handles).toContain(fh);
+    await expect(
+      captureRepo.cancelEmptyCapture(p, ref(o), o.revision, async () => true),
+    ).rejects.toThrow();
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-allocate",
+    );
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, { state: "allocated" }),
+    );
+    const part = { offset: "0", bytes: 3, sha256: sha };
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-chunk",
+      part,
+    );
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, {
+        state: "written",
+        cursor: {
+          size: "3",
+          offset: "3",
+          last: { ...part, sha256: "f".repeat(64) },
+        },
+      }),
+    );
+    expect(o.capture?.cursor.offset).toBe("0");
+    expect(o.holdReason).toBe("uncertain");
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-chunk",
+      part,
+    );
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, {
+        state: "written",
+        cursor: { size: "3", offset: "3", last: part },
+      }),
+    );
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-verify",
+    );
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, { state: "prepared", prepared: prepared(o) }),
+    );
+    o = await captureRepo.claimCapture(
+      p,
+      ref(o),
+      o.revision,
+      supervisor.generationId,
+      "capture-cancel",
+      undefined,
+      async () => true,
+    );
+    expect(o.prepared).toBeNull();
+    o = await captureRepo.finish(
+      p,
+      ref(o),
+      await reply(o.claim!, { state: "cancelled" }),
+    );
+    expect(o.phase).toBe("cancelled");
+    expect((await repo.pendingVisibility(p)).handles).not.toContain(fh);
+  });
   it("reservation is idempotent and owner/source bound; concurrent different input cannot replace", async () => {
     const owner = "17",
       r = request();

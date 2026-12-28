@@ -137,7 +137,7 @@ export class NfsAppendUploadService {
           `SELECT operation_id::text AS "operationId",revision::text,phase,claim IS NOT NULL AS active,
            stage_allowed AS "stageAllowed",hold_reason AS "holdReason",recovery,
            conflict_final_handle_sha256 IS NOT NULL AS "foreignProof",conflict_discard_approved AS "conflictDiscardApproved"
-           FROM ${TABLE} WHERE owner_id=$1::integer AND source_identity=$2 AND phase NOT IN ('done','cancelled')
+           FROM ${TABLE} WHERE owner_id=$1::integer AND source_identity=$2 AND protocol='append-v3' AND phase NOT IN ('done','cancelled')
            ORDER BY created_at,operation_id LIMIT 101`,
           [owner, p.identity],
         );

@@ -10,6 +10,7 @@ import { UploadWorkspaceEntity } from "../../entities/upload-workspace.entity";
 import { UploadSessionEntity } from "../../entities/upload-session.entity";
 import { UploadChunkEntity } from "../../entities/upload-chunk.entity";
 import { CreateNfsAppendOperations1792833400000 } from "../../migrations/1792833400000-CreateNfsAppendOperations";
+import { AddNfsResumableCapture1792834500000 } from "../../migrations/1792834500000-AddNfsResumableCapture";
 import { createLibraryTables } from "../library-store";
 import { libraryPathKey } from "../library-store";
 import { parseNfsAppendProfile } from "./nfs-append-profile";
@@ -96,6 +97,7 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
     const runner = db.createQueryRunner();
     try {
       await new CreateNfsAppendOperations1792833400000().up(runner);
+      await new AddNfsResumableCapture1792834500000().up(runner);
     } finally {
       await runner.release();
     }

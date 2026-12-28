@@ -106,7 +106,7 @@ export function createNfsAppendAdmission(
       const [budget] = await manager.query<{ n: number; bytes: string }[]>(
         `SELECT count(*)::int AS n,
         coalesce(sum((reservation->>'size')::bigint),0)::text AS bytes FROM ${TABLE}
-        WHERE source_identity=$1 AND owner_id=$2::integer AND operation_id<>$3::uuid
+        WHERE source_identity=$1 AND owner_id=$2::integer AND operation_id<>$3::uuid AND protocol='append-v3'
           AND (phase NOT IN ('done','cancelled') OR (created_at>now()-interval '24 hours' AND (phase='done' OR (phase='cancelled' AND conflict_discard_approved))))`,
         [profile.identity, ownerId, r.operationId],
       );
