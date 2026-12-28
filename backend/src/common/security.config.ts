@@ -311,6 +311,13 @@ export function applySecurityMiddleware(
     },
   );
 
+  app.use("/api/v1/private-shares", (_req:Request,res:Response,next:NextFunction)=>{
+    res.setHeader("Cache-Control","private, no-store");
+    res.setHeader("Referrer-Policy","no-referrer");
+    res.setHeader("Cross-Origin-Resource-Policy","same-origin");
+    next();
+  });
+
   app.use(cors(buildCorsOptions(configService)));
 
   if (transfer) {

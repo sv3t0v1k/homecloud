@@ -48,6 +48,26 @@ class NativeArchiveNginxTest(unittest.TestCase):
             self.assertFalse(any(re.fullmatch(pattern.strip('"'), session + "/renew")
                                  for pattern, _ in locations))
 
+    def test_scoped_private_share_only_content_is_streamed(self):
+        grant = "12345678-1234-4123-a123-123456789abc"
+        session = "12345678-1234-4123-b123-123456789abc"
+        base = f"/api/v1/private-shares/{grant}/files/12/{session}"
+        for config in CONFIGS:
+            source = config.read_text()
+            locations = re.findall(r"location ~ (\S+) \{([^}]+)\}", source)
+            routes = [base + suffix for suffix in ("/content", "/content/", "/Content")]
+            routes.append(base.replace("/v1/private-shares/", "/V1/Private-Shares/").replace("/files/", "/Files/") + "/CONTENT")
+            for route in routes:
+                with self.subTest(config=config.relative_to(ROOT), route=route):
+                    bodies = [body for pattern, body in locations if re.fullmatch(pattern.strip('"'), route)]
+                    self.assertEqual(len(bodies), 1)
+                    self.assertIn("proxy_buffering off;", bodies[0])
+                    self.assertIn("proxy_max_temp_file_size 0;", bodies[0])
+                    self.assertIn("proxy_set_header Range $http_range;", bodies[0])
+                    self.assertIn("proxy_set_header If-Range $http_if_range;", bodies[0])
+            for denied in (base + "/renew", base + "/session", base + "/content/extra", base.replace(grant, "bad") + "/content", base.replace("/12/", "/0/") + "/content"):
+                self.assertFalse(any(re.fullmatch(pattern.strip('"'), denied) for pattern, _ in locations))
+
 
 if __name__ == "__main__":
     unittest.main()

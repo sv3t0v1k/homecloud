@@ -945,11 +945,20 @@ validator_sql -c "
 test "$(validator_sql -c \
   "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
 
-echo "=== VALIDATOR CASE 2: CURRENT 35-TABLE SCHEMA ==="
+echo "=== VALIDATOR CASE 2: CURRENT 40-TABLE SCHEMA ==="
 
 validate_restored_database current
 
 echo "PASS: original restore validator accepts current schema"
+
+# Synthetic grants only in the cloned validator DB: verify that a real
+# dump/replay preserves both active and revoked identities and target binding.
+validator_sql -c "INSERT INTO private_share_grants (id, \"ownerUserId\", \"recipientUserId\", \"targetFileId\", \"createdAt\", \"revokedAt\")
+  SELECT '11111111-2222-3333-4444-666666666661'::uuid, 1, 2, id, '2026-01-01 00:00:00+00'::timestamptz, NULL FROM files WHERE \"userId\"=1 AND name='source.bin'" >/dev/null
+validator_sql -c "INSERT INTO private_share_grants (id, \"ownerUserId\", \"recipientUserId\", \"targetFileId\", \"createdAt\", \"revokedAt\")
+  SELECT '11111111-2222-3333-4444-666666666662'::uuid, 1, 2, id, '2026-01-01 00:00:00+00'::timestamptz, '2026-01-02 00:00:00+00'::timestamptz FROM files WHERE \"userId\"=1 AND name='source.bin'" >/dev/null
+PRIVATE_FIXTURE_ROWS="$(validator_sql -c 'SELECT id, "ownerUserId", "recipientUserId", "targetFileId", "createdAt", "revokedAt" FROM private_share_grants ORDER BY id')"
+test "$(validator_sql -c 'SELECT count(*) FROM private_share_grants')" = 2
 
 echo "=== VALIDATOR CASE 3: REAL DUMP AND SQL REPLAY ==="
 
@@ -976,6 +985,8 @@ docker exec "$DB_CID" \
 
   # Only the disposable replay database is modified.
   test "$VALIDATION_DB" = "$REPLAY_DB"
+  test "$(validator_sql -c 'SELECT id, "ownerUserId", "recipientUserId", "targetFileId", "createdAt", "revokedAt" FROM private_share_grants ORDER BY id')" = "$PRIVATE_FIXTURE_ROWS"
+  echo "PRIVATE_GRANT_ROWS_DUMP_REPLAY_PASS"
 
   # One original nested predicate and one flattened replay predicate.
   validator_sql -c '
@@ -1026,7 +1037,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 62
+    "SELECT count(*) FROM migrations;")" = 63
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1037,6 +1048,31 @@ docker exec "$DB_CID" \
   validator_sql -c 'ALTER TABLE external_libraries ALTER COLUMN enabled SET DEFAULT false' >/dev/null
   validator_refuses current "External library catalog differs from confirmed schema"
   validator_sql -c 'ALTER TABLE external_libraries ALTER COLUMN enabled SET DEFAULT true' >/dev/null
+  validate_restored_database current
+
+  # Private grants are enforced by the same strict catalog during restore.
+  validator_sql -c 'ALTER TABLE private_share_grants ADD COLUMN unexpected integer' >/dev/null
+  validator_refuses current "Private share grant catalog differs from trusted definition"
+  validator_sql -c 'ALTER TABLE private_share_grants DROP COLUMN unexpected' >/dev/null
+  validator_sql -c 'ALTER TABLE private_share_grants DROP CONSTRAINT private_share_grants_check' >/dev/null
+  validator_refuses current "Private share grant catalog differs from trusted definition"
+  validator_sql -c 'ALTER TABLE private_share_grants ADD CONSTRAINT private_share_grants_check CHECK ("ownerUserId" <> "recipientUserId")' >/dev/null
+  validator_sql -c 'ALTER TABLE private_share_grants DROP CONSTRAINT "private_share_grants_targetFileId_fkey"' >/dev/null
+  validator_refuses current "Private share grant catalog differs from trusted definition"
+  validator_sql -c 'ALTER TABLE private_share_grants ADD CONSTRAINT "private_share_grants_targetFileId_fkey" FOREIGN KEY ("targetFileId") REFERENCES public.files(id) ON DELETE CASCADE' >/dev/null
+  validator_sql -c 'ALTER TABLE private_share_grants DISABLE TRIGGER ALL' >/dev/null
+  validator_refuses current "Private share grant catalog differs from trusted definition"
+  validator_sql -c 'ALTER TABLE private_share_grants ENABLE TRIGGER ALL' >/dev/null
+  validator_sql -c 'DROP INDEX private_share_grants_active_unique' >/dev/null
+  validator_refuses current "Private share grant catalog differs from trusted definition"
+  validator_sql -c 'CREATE UNIQUE INDEX private_share_grants_active_unique ON private_share_grants ("ownerUserId","recipientUserId","targetFileId") WHERE "revokedAt" IS NULL' >/dev/null
+  validator_sql -c 'ALTER TABLE private_share_grants ENABLE ROW LEVEL SECURITY' >/dev/null
+  validator_refuses current "Private share grant catalog differs from trusted definition"
+  validator_sql -c 'ALTER TABLE private_share_grants DISABLE ROW LEVEL SECURITY' >/dev/null
+  validate_restored_database current
+  validator_sql -c "UPDATE migrations SET name='InvalidGrantMigration' WHERE timestamp=1792834400000" >/dev/null
+  validator_refuses current "Schema migration set differs from confirmed inventory"
+  validator_sql -c "UPDATE migrations SET name='CreatePrivateShareGrants1792834400000' WHERE timestamp=1792834400000" >/dev/null
   validate_restored_database current
 
   # History is part of the exact current catalog. Reject extra columns,
@@ -1052,17 +1088,21 @@ docker exec "$DB_CID" \
   validator_refuses current "Schema migration set differs from confirmed inventory"
   validator_sql -c "UPDATE migrations SET name='CreateStorageHistorySamples1792834300000' WHERE timestamp=1792834300000" >/dev/null
   validate_restored_database current
+  validator_sql -c "DROP TABLE private_share_grants; DELETE FROM migrations WHERE timestamp=1792834400000 AND name='CreatePrivateShareGrants1792834400000'" >/dev/null
+  test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 62
+  validate_restored_database historical
+  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
   validator_sql -c "DROP TABLE storage_history_samples; DELETE FROM migrations WHERE timestamp=1792834300000 AND name='CreateStorageHistorySamples1792834300000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 61
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 39-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
 
   # A previous signed TEST backup had the exact preceding schema. It passes
   # historical preflight but must still migrate before current-schema use.
   validator_sql -c "DROP TABLE external_library_replacement_captures; DELETE FROM migrations WHERE timestamp=1792834200000 AND name='ExternalLibraryReplacementCapture1792834200000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 60
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 39-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
   validator_sql -c "ALTER TABLE external_libraries DROP CONSTRAINT external_libraries_management_pending_fk;
     DROP TABLE external_library_management_operations,external_library_management_refusals;
     ALTER TABLE external_libraries DROP COLUMN management_pending,DROP COLUMN management_enabled;
@@ -1070,15 +1110,19 @@ docker exec "$DB_CID" \
     DELETE FROM migrations WHERE (timestamp=1792834000000 AND name='ExternalLibraryManagement1792834000000') OR (timestamp=1792834100000 AND name='ExternalLibraryReplacement1792834100000')" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 58
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 39-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
   validator_sql -c "ALTER TABLE external_libraries DROP COLUMN enabled;
     DELETE FROM migrations WHERE timestamp=1792833900000 AND name='ExternalLibraryEnabled1792833900000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 57
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 39-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
   echo "EXTERNAL_LIBRARY_ENABLED_HISTORICAL_57_ACCEPTED_CURRENT_REJECTED"
 )
 
+# Remove only the two cloned synthetic rows so the historical downgrade
+# fixture can exercise its intentionally empty-grant migration guard.
+validator_sql -c "DELETE FROM private_share_grants WHERE id IN ('11111111-2222-3333-4444-666666666661','11111111-2222-3333-4444-666666666662')" >/dev/null
+test "$(validator_sql -c 'SELECT count(*) FROM private_share_grants')" = 0
 echo "PASS: real pg_dump / psql replay preserves qualified schema"
 
 echo "=== VALIDATOR CASE 4: WRONG MIGRATION IDENTITY ==="
@@ -1388,8 +1432,8 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "CreateStorageHistorySamples1792834300000");
-        for (const migration of ["CreateStorageHistorySamples1792834300000", "ExternalLibraryReplacementCapture1792834200000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryManagement1792834000000", "ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
+        assert.equal(row.name, "CreatePrivateShareGrants1792834400000");
+        for (const migration of ["CreatePrivateShareGrants1792834400000", "CreateStorageHistorySamples1792834300000", "ExternalLibraryReplacementCapture1792834200000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryManagement1792834000000", "ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
           const [current] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
           assert.equal(current.name, migration);
           await db.undoLastMigration({ transaction: "all" });
@@ -1533,7 +1577,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 62
+    'SELECT count(*) FROM public.migrations')" = 63
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1555,7 +1599,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_62_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_63_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1572,7 +1616,7 @@ echo "=== VALIDATOR CASE 7: HISTORICAL IS NOT CURRENT ==="
 
 validator_refuses \
   current \
-  "Migration compatibility failed: expected current 39-table schema"
+  "Migration compatibility failed: expected current 40-table schema"
 
 echo "=== VERIFY ORIGINAL E2E DATABASE UNCHANGED ==="
 
@@ -1583,7 +1627,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 62
+  "SELECT count(*) FROM migrations")" = 63
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

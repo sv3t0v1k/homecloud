@@ -307,7 +307,7 @@ def verify_same_source_restore(p, password, *, channel, manifest, app_generation
                           sql_validated=sql,application_members=4,verified_sources=1),
              'ordinary encrypted application validation receipt')
     progress('CAPTURE_RESTORE')
-    result=json.loads(worker('recovery-restore',app_generation))
+    result=json.loads(worker('recovery-restore',app_generation,'--acknowledge-access-restore'))
     need(result==dict(format='homecloud-ordinary-archive-restore-v1',channel=channel,manifest_sha256=manifest,
                       generation=app_generation,restored=True,guest_registry_rewritten=False,
                       external_reindex_required=True,verified_sources=1),'ordinary same-source native restore')

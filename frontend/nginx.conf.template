@@ -128,7 +128,7 @@ server {
     proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Real-IP $remote_addr;
   }
-  location ~ "^/api/(?:(?i:v1/viewer)/[1-9][0-9]*/[a-f0-9-]{36}/(?i:content)/?|v1/(?:native-downloads/[1-9][0-9]*|native-download-archives/[a-f0-9]{32}|external-library-downloads/[a-f0-9]{32}|external-library-guest/[a-f0-9]{64}/files/[a-f0-9]{64}|files/[1-9][0-9]*/download|sharing/public/[^/]+/download|uploads/session/[^/]+/complete))$" {
+  location ~ "^/api/(?:(?i:v1/viewer)/[1-9][0-9]*/[a-f0-9-]{36}/(?i:content)/?|(?i:v1/private-shares)/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}/(?i:files)/[1-9][0-9]{0,9}/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}/(?i:content)/?|v1/(?:native-downloads/[1-9][0-9]*|native-download-archives/[a-f0-9]{32}|external-library-downloads/[a-f0-9]{32}|external-library-guest/[a-f0-9]{64}/files/[a-f0-9]{64}|files/[1-9][0-9]*/download|sharing/public/[^/]+/download|uploads/session/[^/]+/complete))$" {
     proxy_buffering off;
     proxy_max_temp_file_size 0;
     proxy_request_buffering off;

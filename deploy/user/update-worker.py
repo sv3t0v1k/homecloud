@@ -17957,7 +17957,7 @@ def ordinary_external_replacement(deps, generation, source_key):
 
 def main(argv=None, deps=None):
     deps = deps or Deps()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume', 'resume-ssd-test',
                                         'approve-share-policy', 'repair-launcher',
                                         'activate-external-libraries', 'activate-external-libraries-test',
@@ -17968,7 +17968,24 @@ def main(argv=None, deps=None):
                                         'recovery-replace'))
     parser.add_argument('generation', nargs='?')
     parser.add_argument('source_key', nargs='?')
+    parser.add_argument('--acknowledge-access-restore', action='store_true',
+                        help='explicitly acknowledge historical permissions before full manual restore')
     args = parser.parse_args(argv)
+
+    # Full backup restore deliberately replays historical private grants and
+    # ordinary public links. Warn the operator and require a separate explicit
+    # acknowledgement before either restore dispatcher performs admission.
+    # Stderr leaves the existing machine-readable stdout receipt unchanged.
+    if args.mode == 'recovery-restore':
+        print('Восстановление вернёт состояние прав и публичных ссылок на момент копии. '
+              'Доступы и ссылки, отозванные после создания копии, могут снова стать действующими. '
+              'После восстановления проверьте выданные права.', file=sys.stderr, flush=True)
+        if not args.acknowledge_access_restore:
+            print('Для подтверждения повторите команду с --acknowledge-access-restore.', file=sys.stderr, flush=True)
+            raise Refusal('manual restore requires explicit access acknowledgement')
+    else:
+        require(not args.acknowledge_access_restore,
+                'access restore acknowledgement is only valid for manual restore')
 
     if args.mode == 'recovery-replace':
         try:

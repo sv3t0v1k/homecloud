@@ -8,8 +8,9 @@ import {
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
+  UnauthorizedException,
 } from "@nestjs/common";
-import { DataSource } from "typeorm";
+import { DataSource, EntityManager } from "typeorm";
 
 import { UserEntity, UserRole } from "../entities/user.entity";
 import { FileEntity } from "../entities/file.entity";
@@ -25,11 +26,16 @@ import {
   UploadWorkspaceResolver,
 } from "../uploads/upload-workspace";
 import { StorageService } from "../storage/storage.service";
+import { hasActiveAuthFamily } from "../auth/auth-family";
 import { lockSessionUser, revokeLockedUserSessions } from "../auth/session-revocation";
 import { lockAdminTransactions } from "./admin-transaction-lock";
 import { assertAdminActor, AdminActor, validateActorIdentity } from "./admin-users-read.service";
-import { parseAdminUserId } from "./dtos/admin-user.dto";
+import { parseAdminUserId, parseAdminPrivateShareRevocation } from "./dtos/admin-user.dto";
+import { normalizeUserEmail } from "./user-email";
 import { revokeAlternativeUserAccess } from "./account-access-revocation";
+
+// New private-access admin actions use the current verified JWT family.
+type AdminPrivateShareActor = AdminActor & { authFamilyId?: string };
 
 export interface AdminUserDeletionResult {
   deleted: true;
@@ -57,6 +63,83 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
     this.workspaceResolver.close();
   }
 
+  // Count includes every unrevoked outgoing grant, including temporarily
+  // hidden or inactive targets. The administrator receives no file metadata.
+  async privateShareSummary(actor: AdminPrivateShareActor, rawId: unknown): Promise<{ activeOutgoing: number }> {
+    return this.database.transaction("READ COMMITTED", async manager => {
+      validateActorIdentity(actor);
+      // The JWT guard precedes transaction admission. Hold the same shared
+      // user lock that logout/session revocation takes exclusively; recheck
+      // both the current role/version and the particular access family.
+      const current = await manager.findOne(UserEntity, {
+        select: { id:true, role:true, isActive:true, sessionVersion:true, legacyAccessRevoked:true },
+        where: { id:actor.userId },
+        lock: { mode:"pessimistic_read" },
+      });
+      assertAdminActor(actor,current);
+      await this.assertPrivateShareFamily(manager,actor,current!);
+      const id = parseAdminUserId(rawId);
+      const [row] = await manager.query(
+        `SELECT (SELECT count(*)::int FROM private_share_grants
+          WHERE "ownerUserId" = u.id AND "revokedAt" IS NULL) AS "activeOutgoing"
+         FROM users u WHERE u.id = $1`, [id]);
+      if (!row) throw new NotFoundException({ code: "USER_NOT_FOUND", message: "User not found" });
+      return { activeOutgoing: row.activeOutgoing };
+    });
+  }
+
+  // This is an independent, explicitly confirmed revocation, never deletion.
+  async revokeOutgoingPrivateShares(actor: AdminPrivateShareActor, rawId: unknown, rawBody: unknown): Promise<{ revokedCount: number }> {
+    validateActorIdentity(actor);
+    // Reject ordinary users before acquiring the global administrative lock.
+    const current = await this.database.manager.findOne(UserEntity, {
+      select: { id: true, role: true, isActive: true, sessionVersion: true },
+      where: { id: actor.userId },
+    });
+    assertAdminActor(actor, current);
+    const id = parseAdminUserId(rawId);
+    const confirmation = parseAdminPrivateShareRevocation(rawBody);
+    return this.database.transaction("READ COMMITTED", async manager => {
+      await lockAdminTransactions(manager);
+      const locked = await this.lockUsers(manager, actor, id);
+      await this.assertPrivateShareFamily(manager, actor, locked.get(actor.userId)!);
+      const target = locked.get(id);
+      if (!target) throw new NotFoundException({ code: "USER_NOT_FOUND", message: "User not found" });
+      if (await normalizeUserEmail(manager, confirmation) !== target.email) {
+        throw new ConflictException({ code: "ADMIN_CONFIRMATION_MISMATCH", message: "Account confirmation does not match" });
+      }
+      // Grant creation uses the same ascending user locks and cannot race
+      // between this update and its commit. A later new grant will still block
+      // the separate deletion action.
+      const [result] = await manager.query(
+        `WITH revoked AS (
+           UPDATE private_share_grants SET "revokedAt" = GREATEST(clock_timestamp(), "createdAt")
+           WHERE "ownerUserId" = $1 AND "revokedAt" IS NULL RETURNING 1
+         ) SELECT count(*)::int AS "revokedCount" FROM revoked`, [id]);
+      return { revokedCount: result.revokedCount };
+    });
+  }
+
+  // Caller already revalidated the admin account under the user-row lock.
+  // Never authorize a revoked individual auth family just because account
+  // sessionVersion has not changed; legacy JWTs have their own cutoff flag.
+  private async assertPrivateShareFamily(manager: EntityManager, actor: AdminPrivateShareActor, user: Pick<UserEntity,"legacyAccessRevoked">): Promise<void> {
+    const active = actor.authFamilyId === undefined
+      ? user.legacyAccessRevoked === false
+      : await hasActiveAuthFamily(manager, actor.userId, actor.authFamilyId);
+    if (!active) throw new UnauthorizedException({ code: "UNAUTHORIZED", message: "Unauthorized" });
+  }
+
+  private async lockUsers(manager: EntityManager, actor: AdminActor, id: number): Promise<Map<number, UserEntity>> {
+    const locked = new Map<number, UserEntity>();
+    for (const userId of [...new Set([actor.userId, id])].sort((a,b) => a-b)) {
+      const user = await lockSessionUser(manager, userId);
+      if (user) locked.set(userId, user);
+    }
+    assertAdminActor(actor, locked.get(actor.userId) ?? null);
+    return locked;
+  }
+
   async delete(
     actor: AdminActor,
     rawId: unknown,
@@ -81,15 +164,7 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
       async (manager) => {
         await lockAdminTransactions(manager);
 
-        const locked = new Map<number, UserEntity>();
-        const ids = [...new Set([actor.userId, id])].sort((a, b) => a - b);
-
-        for (const userId of ids) {
-          const user = await lockSessionUser(manager, userId);
-          if (user) locked.set(userId, user);
-        }
-
-        assertAdminActor(actor, locked.get(actor.userId) ?? null);
+        const locked = await this.lockUsers(manager, actor, id);
         const target = locked.get(id);
 
         if (!target) {
@@ -123,6 +198,19 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
               message: "The last active administrator cannot be removed",
             });
           }
+        }
+
+        // A grant can be temporarily inaccessible (trash/disabled account)
+        // and still must be explicitly revoked. Never silently revoke while
+        // deleting the owner. Missing/unavailable schema fails closed.
+        const outgoing = await manager.query(
+          `SELECT id FROM private_share_grants
+           WHERE "ownerUserId" = $1 AND "revokedAt" IS NULL LIMIT 1`, [id]);
+        if (outgoing.length !== 0) {
+          throw new ConflictException({
+            code: "PRIVATE_SHARES_ACTIVE",
+            message: "Explicitly revoke outgoing private shares before deleting the account",
+          });
         }
 
         // Immutable recovery journals and live storage operations are explicit

@@ -242,6 +242,38 @@ describe('UsersSection mutations', () => {
     expect(mutationCalls()[0]).toEqual(expect.objectContaining({ method: 'DELETE', url: '/admin/users/8' }))
   })
 
+  it('requires a separate confirmed outgoing access revocation and never auto-deletes', async () => {
+    let revoked = false
+    mockRequests((raw) => {
+      const config = raw as { method: string; url: string }
+      if (config.method === 'GET') return { activeOutgoing: 3 }
+      if (config.method === 'POST' && config.url.endsWith('/revoke-all')) {
+        revoked = true
+        return { revokedCount: 3 }
+      }
+      if (!revoked) throw new ApiError('private backend detail', 'unknown', 409, undefined, 'PRIVATE_SHARES_ACTIVE')
+      return { deleted: true, cleanupPending: false }
+    })
+    const user = userEvent.setup()
+    render(<UsersSection currentUserId={7} />)
+    await screen.findByRole('table')
+    await user.click(screen.getByRole('button', { name: 'Удалить Мария' }))
+    await user.type(screen.getByLabelText('Введите email пользователя для подтверждения'), member.email)
+    await user.click(screen.getByRole('button', { name: 'Удалить навсегда' }))
+    await user.click(await screen.findByRole('button', { name: 'Отозвать личные доступы' }))
+    expect(await screen.findByText('Неотозванных доступов: 3.')).toBeInTheDocument()
+    const revoke = screen.getByRole('button', { name: 'Отозвать все личные доступы' })
+    expect(revoke).toBeDisabled()
+    await user.type(screen.getByLabelText('Введите email пользователя для подтверждения отзыва'), member.email)
+    await user.click(revoke)
+    expect(await screen.findByText(/Личные доступы отозваны: 3/)).toBeInTheDocument()
+    expect(mutationCalls()).toHaveLength(2)
+    expect(mutationCalls()[1]).toEqual(expect.objectContaining({
+      method: 'POST', url: '/admin/users/8/private-shares/revoke-all', data: { confirmationEmail: member.email },
+    }))
+    expect(screen.queryByRole('button', { name: 'Удалить навсегда' })).not.toBeInTheDocument()
+  })
+
   it('warns when the account is gone but physical cleanup remains pending', async () => {
     mockRequests(() => ({ deleted: true, cleanupPending: true }))
     const user = userEvent.setup()

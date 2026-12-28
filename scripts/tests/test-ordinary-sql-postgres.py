@@ -43,6 +43,23 @@ class OrdinaryPostgresReplayTests(unittest.TestCase):
         cls.query('postgres','CREATE DATABASE fixture_snapshot')
         cls.query('fixture_snapshot','CREATE TABLE public.restored_fixture (id integer); '
                                      'INSERT INTO public.restored_fixture VALUES (314)')
+        cls.query('fixture_snapshot', """
+          CREATE TABLE users(id integer primary key);
+          CREATE TABLE files(id integer primary key,"userId" integer REFERENCES users(id));
+          CREATE TABLE private_share_grants(id uuid PRIMARY KEY,
+            "ownerUserId" integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            "recipientUserId" integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            "targetFileId" integer NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+            "createdAt" timestamptz NOT NULL, "revokedAt" timestamptz,
+            CHECK ("ownerUserId" <> "recipientUserId"));
+          CREATE TABLE share_links(id integer primary key,"isActive" boolean);
+          INSERT INTO users VALUES (1),(2);
+          INSERT INTO files VALUES (17,1);
+          INSERT INTO private_share_grants VALUES
+            ('11111111-2222-4333-8444-666666666661',1,2,17,'2026-01-01 00:00:00+00',NULL),
+            ('11111111-2222-4333-8444-666666666662',1,2,17,'2026-01-01 00:00:00+00','2026-01-02 00:00:00+00');
+          INSERT INTO share_links VALUES (1,true),(2,false);
+        """)
         output=cls.command('pg_dump',*cls.connection('fixture_snapshot'),'--clean','--if-exists')
         cls.dump=cls.root/'synthetic.sql.gz'
         cls.dump.write_bytes(gzip.compress(output))
@@ -102,6 +119,25 @@ class OrdinaryPostgresReplayTests(unittest.TestCase):
         def refused(): raise host.StorageError('fixture fence lost')
         with self.assertRaisesRegex(host.StorageError,'fence lost'): self.attempt(digest=self.digest,confirm=refused)
         self.assertEqual(self.query('fixture_target','TABLE public.before_fixture'),b'271')
+
+    def test_real_historical_snapshot_replays_exact_private_and_public_access_rows(self):
+        grant_snapshot='SELECT * FROM private_share_grants ORDER BY id'
+        link_snapshot='SELECT * FROM share_links ORDER BY id'
+        archived_grants=self.query('fixture_snapshot',grant_snapshot)
+        archived_links=self.query('fixture_snapshot',link_snapshot)
+        # A newer target has revoked the exact previously active grant/link.
+        # The operator-approved full restore intentionally overwrites them.
+        self.query('fixture_target',"""
+          CREATE TABLE private_share_grants(id uuid PRIMARY KEY, "revokedAt" timestamptz);
+          INSERT INTO private_share_grants VALUES ('11111111-2222-4333-8444-666666666661','2026-01-03 00:00:00+00');
+              CREATE TABLE share_links(id integer primary key,"isActive" boolean);
+              INSERT INTO share_links VALUES (1,false)""")
+        self.attempt(digest=self.digest,confirm=lambda:None)
+        self.assertEqual(self.query('fixture_target',grant_snapshot),archived_grants)
+        self.assertEqual(self.query('fixture_target',link_snapshot),archived_links)
+        self.assertEqual(self.query('fixture_snapshot',grant_snapshot),archived_grants)
+        self.assertEqual(self.query('fixture_snapshot',link_snapshot),archived_links)
+        self.assertEqual(hashlib.sha256(self.dump.read_bytes()).hexdigest(),self.digest)
 
     def test_exact_native_pg_dump_replay_commits_and_is_queryable(self):
         self.attempt(digest=self.digest,confirm=lambda:None)

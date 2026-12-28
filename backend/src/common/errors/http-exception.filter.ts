@@ -103,9 +103,14 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const nasActionCode = nasAdminPath && request.method === "POST" && Boolean(request.user) &&
       !request.path?.endsWith("/nas") && requestedCode !== undefined &&
       nasActionCodes[status]?.includes(requestedCode);
+    const adminPrivateShareCode = Boolean(request.user) && status === HttpStatus.CONFLICT &&
+      ((request.method === "DELETE" && requestedCode === "PRIVATE_SHARES_ACTIVE" &&
+        /^\/api\/v1\/admin\/users\/[1-9][0-9]*$/.test(request.path ?? "")) ||
+       (request.method === "POST" && requestedCode === "ADMIN_CONFIRMATION_MISMATCH" &&
+        /^\/api\/v1\/admin\/users\/[1-9][0-9]*\/private-shares\/revoke-all$/.test(request.path ?? "")));
     const safeCode =
       requestedCode !== undefined &&
-      (allowedCodes[status]?.includes(requestedCode) || nfsAppendAbsent || nasActionCode)
+      (allowedCodes[status]?.includes(requestedCode) || nfsAppendAbsent || nasActionCode || adminPrivateShareCode)
         ? requestedCode
         : adminUserRequest && status === HttpStatus.UNAUTHORIZED
           ? "UNAUTHORIZED"
@@ -128,7 +133,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       /^\/api\/v1\/(external-library-guest|external-library-downloads)(?:\/|$)/i.exec(
         request.path ?? "",
       );
-    if (privateLibraryCapability || nasAdminPath) {
+    if (privateLibraryCapability || nasAdminPath || (adminUserRequest && request.path?.includes("/private-shares"))) {
       response.setHeader("Cache-Control", "private, no-store");
       response.setHeader("Referrer-Policy", "no-referrer");
     }

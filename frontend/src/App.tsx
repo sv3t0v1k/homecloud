@@ -19,6 +19,7 @@ import { InitialsAvatar } from './ui/InitialsAvatar'
 import { LibraryGuestPage } from './external-libraries/LibraryGuestPage'
 import { ExternalLibrariesPage, LibraryShelf } from './external-libraries/ExternalLibrariesPage'
 import { PublicSharePage } from './sharing/PublicSharePage'
+import { ReceivedFilesPage, ReceivedShelf } from './private-sharing/ReceivedFilesPage'
 import { GlobalSearchPage } from './files/GlobalSearchPage'
 import { SearchSessionProvider } from './files/useGlobalSearch'
 import { HolidayDecorAuto, HolidayLogoDecorAuto } from './holidays/HolidayDecor'
@@ -41,6 +42,8 @@ function App() {
             <Route path="favorites" element={<FavoritesPage />} />
             <Route path="activity" element={<ActivityPage />} />
             <Route path="search" element={<GlobalSearchPage />} />
+            <Route path="received" element={<ReceivedFilesPage />} />
+            <Route path="received/:grantId/:folderId" element={<ReceivedFilesPage />} />
             <Route path="libraries" element={<Navigate to="/files" replace />} />
             <Route path="libraries/:libraryId" element={<LibraryDirectoryRoute />} />
             <Route path="preview/holidays" element={<HolidayPreviewPage />} />
@@ -80,7 +83,7 @@ function LibraryDirectoryRoute() {
 
 function DirectoryRoute({ root = false }: { root?: boolean }) {
   const { revision, libraryRevision } = useOutletContext<{ revision: number; libraryRevision: number }>()
-  return <FileBrowserPage revision={revision} rootContent={root ? <LibraryShelf key={libraryRevision} /> : undefined} />
+  return <FileBrowserPage revision={revision} rootContent={root ? <><ReceivedShelf/><LibraryShelf key={libraryRevision} /></> : undefined} />
 }
 
 function useOffline(): boolean {
@@ -103,6 +106,7 @@ function FileBrowserLayout() {
   const navigate = useNavigate()
   const location = useLocation()
   const trash = location.pathname === '/files/trash'
+  const received = location.pathname === '/files/received' || location.pathname.startsWith('/files/received/')
   const [accountOpen, setAccountOpen] = useState(false)
   const [collection, setCollection] = useState<CollectionKind | null>(null)
   const [trashOpen, setTrashOpen] = useState(trash)
@@ -150,7 +154,7 @@ function FileBrowserLayout() {
         <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision, libraryRevision, openCollection }} /></main>
         <div className="workspace-dock" ref={setDockHost}>
           {compactTransfers && <TransferLauncher compact onOpen={() => openCollection("transfers")} />}
-          <button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>
+          {!received&&<button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>}
         </div>
       </div>
       {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}

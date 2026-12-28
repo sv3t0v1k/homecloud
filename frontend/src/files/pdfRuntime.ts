@@ -1,5 +1,5 @@
 import { getDocument, PDFWorker } from 'pdfjs-dist'
-import type { ViewerSession } from './viewerSession'
+import { isViewerContentPath, type ViewerSession } from './viewerSession'
 import { HomeCloudPdfRangeTransport } from './pdfRangeTransport'
 import { MAX_PDF_BYTES, MAX_BUFFERED_PDF_BYTES } from './pdfLimits'
 export { MAX_PDF_BYTES, MAX_BUFFERED_PDF_BYTES } from './pdfLimits'
@@ -11,8 +11,6 @@ const RANGE_CHUNK_BYTES = 1024 ** 2
 const OPEN_DEADLINE_MS = 30_000
 const DESTROY_DEADLINE_MS = 2000
 
-const CONTENT_ROUTE =
-  /^\/api\/v1\/viewer\/[1-9][0-9]*\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/content$/
 
 type DocumentTask = ReturnType<typeof getDocument>
 type DocumentProxy = Awaited<DocumentTask['promise']>
@@ -42,7 +40,6 @@ function assetRoot(): string {
 
 function validateSession(session: ViewerSession) {
   const url = new URL(session.contentUrl)
-  const match = CONTENT_ROUTE.exec(url.pathname)
 
   if (
     session.mimeType !== 'application/pdf' ||
@@ -51,7 +48,7 @@ function validateSession(session: ViewerSession) {
     url.password ||
     url.search ||
     url.hash ||
-    match?.[1] !== session.sessionId
+    !isViewerContentPath(url.pathname,session.sessionId,session.privateGrantId,session.privateFileId)
   ) {
     throw new TypeError('Invalid PDF viewer session')
   }

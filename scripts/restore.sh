@@ -180,6 +180,7 @@ validation_psql() {
 }
 
 validate_restored_database() {
+  local HC_PRIVATE_GRANTS=false EXPECTED_PRIVATE_GRANT_MIGRATIONS PRIVATE_GRANT_CATALOG
   local HC113=false EXPECTED_HISTORY_MIGRATIONS HISTORY_CATALOG HC112=false HC112_LIBRARY_ENABLED=false HC112_MANAGEMENT=false HC112_REPLACEMENT=false HC112_CAPTURE=false EXPECTED_REPLACEMENT_MIGRATIONS EXPECTED_MANAGEMENT_MIGRATIONS EXPECTED_ENABLED_MIGRATIONS EXPECTED_RELEASE_BASE_MIGRATIONS EXPECTED_RELEASE_MIGRATIONS RELEASE_CATALOG
   local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS MIGRATION_JSON EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_PREVIEW_MIGRATIONS EXPECTED_VIEWER_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
   TABLE_COUNT=$(validation_psql -tAc \
@@ -194,8 +195,8 @@ validate_restored_database() {
     13) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks" ;;
     15) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities" ;;
     17) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations" ;;
-    18|19|20|21|24|26|27|28|29|30|35|37|38|39) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
-    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29/30/35/37/38/39-table schema, found $TABLE_COUNT" ;;
+    18|19|20|21|24|26|27|28|29|30|35|37|38|39|40) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
+    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29/30/35/37/38/39/40-table schema, found $TABLE_COUNT" ;;
   esac
   if [ "$TABLE_COUNT" -ge 19 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES viewer_capabilities"
@@ -233,8 +234,11 @@ validate_restored_database() {
   if [ "$TABLE_COUNT" -ge 38 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES external_library_replacement_captures"
   fi
-  if [ "$TABLE_COUNT" = 39 ]; then
+  if [ "$TABLE_COUNT" -ge 39 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES storage_history_samples"
+  fi
+  if [ "$TABLE_COUNT" = 40 ]; then
+    EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES private_share_grants"
   fi
   for t in $EXPECTED_TABLE_NAMES; do
     EXISTS=$(validation_psql -tAc \
@@ -404,8 +408,11 @@ except (ValueError, TypeError):
 1792834200000:ExternalLibraryReplacementCapture1792834200000"
         EXPECTED_HISTORY_MIGRATIONS="$EXPECTED_RELEASE_MIGRATIONS
 1792834300000:CreateStorageHistorySamples1792834300000"
+        EXPECTED_PRIVATE_GRANT_MIGRATIONS="$EXPECTED_HISTORY_MIGRATIONS
+1792834400000:CreatePrivateShareGrants1792834400000"
         if [ "$TABLE_COUNT" -ge 35 ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ENABLED_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_BASE_MIGRATIONS" ]; then
           case "$MIGRATIONS" in
+            "$EXPECTED_PRIVATE_GRANT_MIGRATIONS") [ "$TABLE_COUNT" = 40 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true; HC_PRIVATE_GRANTS=true ;;
             "$EXPECTED_HISTORY_MIGRATIONS") [ "$TABLE_COUNT" = 39 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true ;;
             "$EXPECTED_RELEASE_MIGRATIONS") [ "$TABLE_COUNT" = 38 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true ;;
             "$EXPECTED_REPLACEMENT_MIGRATIONS") [ "$TABLE_COUNT" = 37 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true ;;
@@ -1232,6 +1239,38 @@ HC113_HISTORY_SQL
     )") || die "Storage history catalog check failed"
     [ "$HISTORY_CATALOG" = "6ee13eb7661ff314facca604102a8599d9ddc2eceec99d87cc830ac19528b560" ] || die "Storage history catalog differs from trusted definition"
   fi
+  if [ "$HC_PRIVATE_GRANTS" = true ]; then
+    # Fingerprint from trusted PostgreSQL16 migration and independent dump/replay.
+    PRIVATE_GRANT_CATALOG=$(validation_psql -qAt -c "$(cat <<'PRIVATE_GRANT_SCHEMA_SQL'
+/* Exact private share grant catalog. */
+SET search_path=pg_catalog;
+SET quote_all_identifiers=off;
+WITH t AS (
+ SELECT c.oid,c.relname,c.relkind,c.relpersistence,c.relispartition,c.relrowsecurity,c.relforcerowsecurity,c.relreplident,c.reloptions
+ FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='public' AND c.relname='private_share_grants'
+), inventory AS (
+ SELECT jsonb_build_array('table',relname,relkind,relpersistence,relispartition,relrowsecurity,relforcerowsecurity,relreplident,reloptions)::text AS line FROM t
+ UNION ALL SELECT jsonb_build_array('column',relname,a.attnum,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,a.attgenerated,pg_get_expr(d.adbin,d.adrelid,false))::text
+ FROM t JOIN pg_attribute a ON a.attrelid=t.oid LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attnum>0 AND NOT a.attisdropped
+ UNION ALL SELECT jsonb_build_array('constraint',relname,conname,pg_get_constraintdef(k.oid,false),convalidated,condeferrable,condeferred,connoinherit)::text FROM t JOIN pg_constraint k ON k.conrelid=t.oid
+ UNION ALL SELECT jsonb_build_array('index',relname,pg_get_indexdef(i.indexrelid,0,false),i.indisvalid,i.indisready,i.indislive)::text FROM t JOIN pg_index i ON i.indrelid=t.oid
+ UNION ALL SELECT jsonb_build_array('trigger',relname,g.tgname,pg_get_triggerdef(g.oid,false),g.tgenabled,g.tgdeferrable,g.tginitdeferred)::text FROM t JOIN pg_trigger g ON g.tgrelid=t.oid WHERE NOT g.tgisinternal
+ -- PostgreSQL allocates fresh OIDs/names to internal FK triggers on replay.
+ -- Compare their stable identity and enablement on both referencing and
+ -- referenced tables, not generated RI_ConstraintTrigger_* names.
+ UNION ALL SELECT jsonb_build_array('foreign-key-trigger',k.conname,cn.nspname,ct.relname,g.tgfoid::regprocedure::text,g.tgtype,g.tgenabled,g.tgdeferrable,g.tginitdeferred)::text
+ FROM t JOIN pg_constraint k ON k.conrelid=t.oid AND k.contype='f' JOIN pg_trigger g ON g.tgconstraint=k.oid AND g.tgisinternal
+ JOIN pg_class ct ON ct.oid=g.tgrelid JOIN pg_namespace cn ON cn.oid=ct.relnamespace
+ UNION ALL SELECT jsonb_build_array('policy',relname,p.polname,p.polcmd,p.polpermissive,p.polroles,pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))::text FROM t JOIN pg_policy p ON p.polrelid=t.oid
+ UNION ALL SELECT jsonb_build_array('rule',relname,r.rulename,r.ev_enabled,pg_get_ruledef(r.oid,false))::text FROM t JOIN pg_rewrite r ON r.ev_class=t.oid
+ UNION ALL SELECT jsonb_build_array('inheritance',relname,i.inhseqno)::text FROM t JOIN pg_inherits i ON i.inhrelid=t.oid OR i.inhparent=t.oid
+)
+SELECT CASE WHEN (SELECT count(*) FROM t)=1 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM inventory;
+PRIVATE_GRANT_SCHEMA_SQL
+    )") || die "Private share grant catalog check failed"
+    [ "$PRIVATE_GRANT_CATALOG" = "c038c45c9e5380b228c2835ab81ff219fe9fab10fdc60116bb10ddc5e117c151" ] || die "Private share grant catalog differs from trusted definition"
+  fi
   log "  All expected tables present: OK ($TABLE_COUNT tables)"
   # Verify key columns against the existing historical gate.
   FILES_COLS=$(validation_psql -tAc \
@@ -1241,7 +1280,7 @@ HC113_HISTORY_SQL
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
   { printf "SET homecloud.management_restore = 'on';\n"; cat "$SCRIPT_DIR/recovery-pending.sql"; } | validation_psql >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$HC113" = true ] && [ "$TABLE_COUNT" = 39 ] || die "Migration compatibility failed: expected current 39-table schema"
+    [ "$HC_PRIVATE_GRANTS" = true ] && [ "$TABLE_COUNT" = 40 ] || die "Migration compatibility failed: expected current 40-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \
