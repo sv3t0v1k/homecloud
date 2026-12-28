@@ -2136,6 +2136,9 @@ def inspect_qualified_append_writer(config,deps,installed,project,binding,*,allo
     for value in actual.get('Env',[]):
         k,sep,v=value.partition('=');require(sep and k not in env,'invalid writer environment');env[k]=v
     raw=rendered_service['environment']['HOMECLOUD_NFS_APPEND_WRITER_SOURCES']
+    capture_key='HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES'
+    if capture_key in rendered_service['environment']:
+        require(env.pop(capture_key,None)==rendered_service['environment'][capture_key],'NFS append capture runtime envelope changed')
     require(env.pop('HOMECLOUD_NFS_APPEND_WRITER_SOURCES',None)==raw and all(k in ('PATH','HOSTNAME','HOME','NODE_VERSION','YARN_VERSION','NODE_ENV','LANG') or k=='UV_USE_IO_URING' and v=='0' for k,v in env.items()),
             'untrusted writer environment')
     verify_recovery_mounts(config,deps,docker,role,cid,rendered_service,read_runtime_values(config))
