@@ -16,7 +16,8 @@ import { useFavorites } from '../favorites/FavoritesContext'
 import { ownFavoriteKey } from '../favorites/favoriteTypes'
 import { ActionMenu } from '../ui/ActionMenu'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
-import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom'
+import { WorkspaceDirectoryToolbar, WorkspaceEmptyState, WorkspaceNameFilter, WorkspacePageHeader } from '../workspace/WorkspaceSectionChrome'
 
 import { ApiError } from '../api/errors'
 import { DestinationBranch } from './DestinationBranch'
@@ -217,6 +218,7 @@ function useTreeRecoveryScope(queue: UploadQueue, destination: number | null | u
 
 function FileBrowserContent({ revision, rootContent }: { revision: number; rootContent?: ReactNode }) {
   const { undoRevision } = useFileWorkspace()
+  const workspaceMode = Boolean(useOutletContext<{hubMode?:boolean} | null>()?.hubMode)
   const { folderId: folderIdParam } = useParams()
   const location = useLocation()
   const target = locatedTarget(location.state)
@@ -312,7 +314,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
   }
 
   return (
-    <section aria-labelledby="files-heading" className={`files-page${dragging ? ' files-page--drop' : ''}`}
+    <section aria-labelledby="files-heading" className={`files-page workspace-section-page${dragging ? ' files-page--drop' : ''}`}
       onDragEnter={(event) => { if (!Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); dragDepth.current += 1; setDragging(true) }}
       onDragOver={(event) => { if (!Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = readyPage ? 'copy' : 'none' }}
       onDragLeave={(event) => { event.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false) }}
@@ -386,12 +388,9 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
       ) : null}
       {dropError ? <p className="inline-alert" role="alert">{dropError}</p> : null}
       {collecting ? <p role="status">Добавляем папки и файлы…</p> : null}
-      <Breadcrumbs key={folderId ?? 'root'} crumbs={crumbs} onChanged={refresh} dropLock={dropLock} />
+      {folderIdParam !== undefined || !workspaceMode ? <Breadcrumbs key={folderId ?? 'root'} crumbs={crumbs} onChanged={refresh} dropLock={dropLock} /> : null}
       {searchBack ? <div className="located-object-note"><Link className="text-link" to={searchBack}><Icon name="arrow-left" />Вернуться к результатам поиска</Link>{readyPage && target ? <span role="status">{(target.kind === 'file' ? readyPage.contents.files : readyPage.contents.folders).some(item => item.id === target.id) ? 'Объект найден в этой папке.' : 'Расположение изменилось или объект больше недоступен. Повторите поиск.'}</span> : null}</div> : null}
-      <div className="files-page-header">
-      <div className="page-heading"><h2 id="files-heading">{title}</h2></div>
-      {folderIdParam === undefined || folderId !== null ? (
-        <div className="files-toolbar">
+      <WorkspacePageHeader id="files-heading" title={title} description={folderIdParam === undefined ? 'Личное хранилище' : 'Личная папка'} actions={folderIdParam === undefined || folderId !== null ? (
           <UploadControl
             enabled={readyPage !== null}
             queue={queue}
@@ -400,9 +399,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
             onUploaded={() => setReloadKey((key) => key + 1)}
             parentId={folderId ?? undefined}
           />
-        </div>
-      ) : null}
-      </div>
+        ) : null}/>
       {folderIdParam === undefined ? rootContent : null}
       {page.status === 'loading' ? (
         <div aria-live="polite" className="directory-loading" role="status"><p className="sr-only">Загрузка файлов…</p>{[1, 2, 3, 4].map((row) => <div aria-hidden="true" className="skeleton-row" key={row}><span className="skeleton-icon" /><span className="skeleton-line" /><span className="skeleton-line skeleton-short" /></div>)}</div>
@@ -1185,11 +1182,8 @@ function DirectoryTable({
   }
   return (
     <div onKeyDown={onShortcut} ref={directoryRef}>
-      <div className="directory-controls">
-        <div className="directory-toolbar">
-          <p className="muted">Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</p>
-          <div className="directory-tools" data-compact={compactTools}>
-            <label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder={compactTools ? "Фильтр" : "Фильтр по имени"} type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label>
+      <WorkspaceDirectoryToolbar summary={<>Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</>} compact={compactTools}>
+            <WorkspaceNameFilter label="Фильтр по имени в этой папке" value={filter} onChange={setFilter} compact={compactTools}/>
             <div className={`directory-sort${view === 'grid' ? ' directory-sort--grid' : ''}`}>
               <DirectorySortMenu sortKey={sort.key} direction={sort.direction} compact={compactTools} onChange={changeSort} onDirectionChange={changeDirection} />
               {!compactTools && <button className="icon-button" type="button" aria-label={sort.direction === 'asc' ? 'По возрастанию. Сменить направление' : 'По убыванию. Сменить направление'} onClick={() => changeSort(sort.key)}>
@@ -1203,9 +1197,7 @@ function DirectoryTable({
               <span className="view-switch-icon" data-active={view === 'grid'} aria-hidden="true"><Icon name="grid" /></span>
             </button>
             <button aria-label="Горячие клавиши" className="icon-button shortcuts-trigger" onClick={() => setShortcutsOpen(true)} title="Горячие клавиши (?)" type="button"><Icon name="keyboard" /></button>
-          </div>
-        </div>
-      </div>
+      </WorkspaceDirectoryToolbar>
       {selection.size ? <><WorkspaceDockItem><div
         className="selection-toolbar liquid-selection-dock"
         data-has-archive={visibleSelection.length >= 2}
@@ -1350,8 +1342,9 @@ function DirectoryTable({
         </SmallDialog>
       ) : null}
       {shortcutsOpen ? <SmallDialog title="Горячие клавиши" onClose={() => setShortcutsOpen(false)}><ul className="shortcuts-list">{DIRECTORY_SHORTCUTS.map((hint) => <li key={hint.keys}><kbd>{hint.keys}</kbd><span>{hint.description}</span></li>)}</ul></SmallDialog> : null}
-      {trulyEmpty ? <div className="empty-state"><Icon name="folder" /><h3>В этой папке пока пусто</h3><p>Перетащите файлы сюда или воспользуйтесь кнопкой «Добавить».</p></div> : empty ? (
-        <div className="empty-state" role="status"><Icon name="search" /><h3>По фильтру ничего не найдено</h3><p>В этой папке нет имён, содержащих «{filter.trim()}».</p><button className="text-link" onClick={() => setFilter('')} type="button">Сбросить фильтр</button></div>
+      <div className="workspace-section-body">
+      {trulyEmpty ? <WorkspaceEmptyState icon="folder" title="В этой папке пока пусто" description="Перетащите файлы сюда или воспользуйтесь кнопкой «Добавить»."/> : empty ? (
+        <WorkspaceEmptyState icon="search" title="По фильтру ничего не найдено" description={`В этой папке нет имён, содержащих «${filter.trim()}».`} status action={<button className="text-link" onClick={() => setFilter('')} type="button">Сбросить фильтр</button>}/>
       ) : (
         <table
           className={view === 'grid' ? 'directory-list directory-grid' : 'directory-list'}
@@ -1391,6 +1384,7 @@ function DirectoryTable({
           </tbody>
         </table>
       )}
+      </div>
       {!action && !bulk && pending ? <p className="muted" role="status">Операция продолжается…</p> : null}
       {!action && error ? <p className="inline-alert" role="alert">{error}</p> : null}
       {versionDialog!==null?<SmallDialog title="Версии файла" onClose={()=>setVersionDialog(null)}><FileVersionPanel fileId={versionDialog} currentUpdatedAt={contents.files.find(file=>file.id===versionDialog)?.updatedAt} queue={queue} destinationPath={destinationPath} onChanged={()=>onChanged()} onClose={()=>setVersionDialog(null)} /></SmallDialog>:null}
