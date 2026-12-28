@@ -2,6 +2,8 @@ import {
   parseCaptureJournal,
   isCaptureAction,
   captureClaimDigest,
+  capturePublicationDigest,
+  isCapturePublicationAction,
   type CaptureJournal,
 } from "./nfs-append-capture-journal";
 import {
@@ -188,6 +190,16 @@ function sameClaim(a: AppendWorkerClaim, b: AppendWorkerClaim): boolean {
     a.intentDigest === b.intentDigest
   );
 }
+function publicationDigest(
+  reservation: AppendReservation,
+  capture: CaptureJournal | undefined,
+  action: AppendWorkerAction,
+  digest: string | null,
+): string | null {
+  if (!capture) return digest;
+  check(isCapturePublicationAction(action) && digest);
+  return capturePublicationDigest(reservation, capture, action, digest);
+}
 function decode(
   profile: NfsAppendSource,
   row: Record<string, unknown>,
@@ -259,10 +271,20 @@ function decode(
         claim.revision === row.revision &&
         claim.intentDigest ===
           (claim.action === "discard-conflict"
-            ? discard?.discardDigest
+            ? publicationDigest(
+                reservation,
+                capture,
+                claim.action,
+                discard?.discardDigest ?? null,
+              )
             : isCaptureAction(claim.action) && capture
               ? captureClaimDigest(reservation, capture, claim.action)
-              : (intent?.intentDigest ?? null)) &&
+              : publicationDigest(
+                  reservation,
+                  capture,
+                  claim.action,
+                  intent?.intentDigest ?? null,
+                )) &&
         (claim.action !== "link" ||
           admission?.generationId === claim.generationId) &&
         ((phase === "reserved" &&
@@ -570,7 +592,12 @@ export class AppendOperationRepository {
         generationId,
         action,
         revision: next(o.revision),
-        intentDigest: o.intent?.intentDigest ?? null,
+        intentDigest: publicationDigest(
+          o.reservation,
+          o.capture,
+          action,
+          o.intent?.intentDigest ?? null,
+        ),
       });
       // Consumption BEFORE dispatch. A missing reply never re-enables raw
       // stage/create or LINK; a new inspection/reconcile proof is mandatory.
@@ -733,7 +760,12 @@ export class AppendOperationRepository {
         generationId,
         action: "discard-conflict",
         revision: next(o.revision),
-        intentDigest: discard.discardDigest,
+        intentDigest: publicationDigest(
+          o.reservation,
+          o.capture,
+          "discard-conflict",
+          discard.discardDigest,
+        ),
       });
       return this.save(m, profile, o, {
         claim,
@@ -781,7 +813,12 @@ export class AppendOperationRepository {
         generationId,
         action: "link",
         revision: next(o.revision),
-        intentDigest: intent.intentDigest,
+        intentDigest: publicationDigest(
+          o.reservation,
+          o.capture,
+          "link",
+          intent.intentDigest,
+        ),
       });
       return this.save(m, profile, o, {
         phase: "publishing",

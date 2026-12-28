@@ -110,3 +110,43 @@ export function captureClaimDigest(
     )
     .digest("hex");
 }
+
+export type CapturePublicationAction =
+  "link" | "reconcile" | "discard-conflict";
+export function isCapturePublicationAction(
+  value: unknown,
+): value is CapturePublicationAction {
+  return (
+    value === "link" || value === "reconcile" || value === "discard-conflict"
+  );
+}
+// A capture publication cannot be dispatched through the legacy wire even
+// if an exact common intent leaks into that code path. Bind the complete
+// durable capture and action, in addition to the immutable common intent.
+export function capturePublicationDigest(
+  reservation: AppendReservation,
+  capture: CaptureJournal,
+  action: CapturePublicationAction,
+  underlyingDigest: string,
+): string {
+  if (
+    !capture.allocated ||
+    !capture.stageHandleSha256 ||
+    capture.pendingPart ||
+    capture.cancelRequested ||
+    capture.cursor.offset !== reservation.size ||
+    !isCapturePublicationAction(action) ||
+    !/^[0-9a-f]{64}$/.test(underlyingDigest)
+  )
+    fail();
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        "append-resumable-v1-publication",
+        captureClaimDigest(reservation, capture, "capture-verify"),
+        action,
+        underlyingDigest,
+      ]),
+    )
+    .digest("hex");
+}

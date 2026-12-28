@@ -1,16 +1,22 @@
 import { once } from "node:events";
 import { randomUUID, createHash } from "node:crypto";
 import { parseNfsAppendProfile } from "./nfs-append-profile";
-import { reserveAppend } from "./nfs-append-intent";
+import {
+  reserveAppend,
+  createAppendPublishIntent,
+  createAppendConflictDiscard,
+} from "./nfs-append-intent";
 import {
   parseCaptureJournal,
   captureClaimDigest,
+  capturePublicationDigest,
   type CaptureAction,
 } from "./nfs-append-capture-journal";
 import {
   checkedCaptureRequest,
   parseCaptureEnrollment,
   enrolledCaptureSources,
+  captureBudgetMs,
 } from "./nfs-append-capture-wire";
 import { checkedRequest } from "./nfs-append-writer-wire";
 const raw = {
@@ -184,6 +190,81 @@ it("non-chunk capture transitions require exact compatible durable state and zer
       { reservation, capture: cancelled },
     ),
   ).toThrow();
+});
+
+it("large publication is domain separated from legacy and requires a complete uncancelled capture", () => {
+  const full = parseCaptureJournal(profile, reservation, {
+    ...capture,
+    pendingPart: null,
+    cursor: { size: "3", offset: "3", last: part },
+  });
+  const intent = createAppendPublishIntent(
+    profile,
+    {
+      reservation,
+      stageHandleSha256: full.stageHandleSha256,
+    },
+    { authorizationId: randomUUID(), accessRevision: "1" },
+  );
+  const c = {
+    ...claim("capture-verify", full),
+    action: "link",
+    intentDigest: capturePublicationDigest(
+      reservation,
+      full,
+      "link",
+      intent.intentDigest,
+    ),
+  };
+  expect(
+    checkedCaptureRequest(profile, enrollment, c, {
+      reservation,
+      capture: full,
+      publication: intent,
+    }).bytes,
+  ).toBe(0);
+  expect(() => checkedRequest(profile, c, intent)).toThrow();
+  expect(() =>
+    checkedCaptureRequest(
+      profile,
+      enrollment,
+      { ...c, intentDigest: intent.intentDigest },
+      { reservation, capture: full, publication: intent },
+    ),
+  ).toThrow();
+  expect(() =>
+    checkedCaptureRequest(profile, enrollment, c, {
+      reservation,
+      capture: { ...full, cancelRequested: true },
+      publication: intent,
+    }),
+  ).toThrow();
+  const discard = createAppendConflictDiscard(profile, intent, "7".repeat(64));
+  const d = {
+    ...c,
+    action: "discard-conflict",
+    intentDigest: capturePublicationDigest(
+      reservation,
+      full,
+      "discard-conflict",
+      discard.discardDigest,
+    ),
+  };
+  expect(
+    checkedCaptureRequest(profile, enrollment, d, {
+      reservation,
+      capture: full,
+      publication: discard,
+    }).bytes,
+  ).toBe(0);
+  expect(() => checkedRequest(profile, d, discard)).toThrow();
+  expect(captureBudgetMs("capture-chunk", "1099511627776")).toBe(220_000);
+  expect(captureBudgetMs("capture-verify", "10737418240")).toBeGreaterThan(
+    300_000,
+  );
+  expect(captureBudgetMs("reconcile", "1099511627776")).toBeGreaterThan(
+    captureBudgetMs("reconcile", "10737418240"),
+  );
 });
 
 it("separate socket admission is denied unless enrolled, binds generation and accepts only exact capture bytes", async () => {

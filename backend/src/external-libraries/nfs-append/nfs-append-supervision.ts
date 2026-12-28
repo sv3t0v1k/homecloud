@@ -168,6 +168,7 @@ export class NfsAppendChildSupervisor {
     spec: AppendChildSpec,
     timeoutMs: number,
     stream?: AppendChildStream,
+    captureChannel = false,
   ): Promise<ReapedAppendChild> {
     const claim = parseAppendWorkerClaim(input);
     if (
@@ -186,7 +187,7 @@ export class NfsAppendChildSupervisor {
           stream.signal.aborted)) ||
       !Number.isSafeInteger(timeoutMs) ||
       timeoutMs < 1 ||
-      timeoutMs > 300_000 ||
+      timeoutMs > (captureChannel ? 7 * 24 * 60 * 60 * 1000 : 300_000) ||
       typeof spec.file !== "string" ||
       !isAbsolute(spec.file) ||
       spec.file.length > 4096 ||

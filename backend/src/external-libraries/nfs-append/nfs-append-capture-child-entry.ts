@@ -17,6 +17,9 @@ import {
   writeCaptureChunk,
   verifyCaptureStage,
   cancelCaptureStage,
+  linkAppend,
+  reconcileAppendDetailed,
+  discardConflictAppend,
   type NfsAppendCaptureWorkerIo,
 } from "./nfs-append-worker-core";
 import { linuxNfsAppendCaptureIo } from "./nfs-append-native-port";
@@ -49,12 +52,8 @@ export function executeCaptureChild(
   ]);
   check(req.v === 2);
   const p = parseNfsAppendProfile(req.profile);
-  const { claim, reservation, capture, bytes } = checkedCaptureRequest(
-    p,
-    req.enrollment,
-    req.claim,
-    req.payload,
-  );
+  const { claim, reservation, capture, bytes, publication } =
+    checkedCaptureRequest(p, req.enrollment, req.claim, req.payload);
   const body = readExact(bytes);
   check(read(Buffer.allocUnsafe(1), 0, 1) === 0);
   const table = io.readMountInfo(),
@@ -112,6 +111,18 @@ export function executeCaptureChild(
       check(handle);
       cancelCaptureStage(p, mountId, reservation, handle, io);
       result = { state: "cancelled" };
+      break;
+    case "link":
+      check(publication);
+      result = { state: linkAppend(p, mountId, publication, io) };
+      break;
+    case "reconcile":
+      check(publication);
+      result = reconcileAppendDetailed(p, mountId, publication, io);
+      break;
+    case "discard-conflict":
+      check(publication);
+      result = discardConflictAppend(p, mountId, publication, io);
       break;
     default:
       throw Error("NFS capture child unavailable");

@@ -1,17 +1,24 @@
 import { isAppendOwnerId } from "./nfs-append-owner";
 import {
   parseAppendReservation,
+  parseAppendPublishIntent,
+  parseAppendConflictDiscard,
+  type AppendPublishIntent,
+  type AppendConflictDiscard,
   type AppendReservation,
 } from "./nfs-append-intent";
 import {
   parseCaptureJournal,
   captureClaimDigest,
   isCaptureAction,
+  isCapturePublicationAction,
+  capturePublicationDigest,
   type CaptureJournal,
 } from "./nfs-append-capture-journal";
 import {
   parseAppendWorkerClaim,
   type AppendWorkerClaim,
+  type AppendWorkerAction,
 } from "./nfs-append-supervision";
 import type { NfsAppendSource } from "./nfs-append-profile";
 import {
@@ -80,6 +87,7 @@ export interface CheckedCaptureRequest {
   readonly reservation: AppendReservation;
   readonly capture: CaptureJournal;
   readonly bytes: number;
+  readonly publication?: AppendPublishIntent | AppendConflictDiscard;
 }
 // Distinct wire parser. Expected capability is from the writer's enrollment
 // map rather than anything supplied by an API caller or IPC frame.
@@ -91,14 +99,50 @@ export function checkedCaptureRequest(
 ): CheckedCaptureRequest {
   parseCaptureEnrollment(p, enrollment);
   const claim = parseAppendWorkerClaim(c),
-    r = exact(payload, ["reservation", "capture"]);
+    publishing = isCapturePublicationAction(claim.action),
+    r = exact(
+      payload,
+      publishing
+        ? ["reservation", "capture", "publication"]
+        : ["reservation", "capture"],
+    );
   const reservation = parseAppendReservation(p, r.reservation),
     capture = parseCaptureJournal(p, reservation, r.capture);
   check(
-    isCaptureAction(claim.action) &&
+    (isCaptureAction(claim.action) || publishing) &&
       claim.sourceIdentity === p.identity &&
       claim.operationId === reservation.operationId &&
-      claim.ownerId === reservation.ownerId &&
+      claim.ownerId === reservation.ownerId,
+  );
+  if (isCapturePublicationAction(claim.action)) {
+    const discard =
+      claim.action === "discard-conflict"
+        ? parseAppendConflictDiscard(p, r.publication)
+        : null;
+    const intent =
+      discard?.intent ?? parseAppendPublishIntent(p, r.publication);
+    check(
+      JSON.stringify(intent.prepared.reservation) ===
+        JSON.stringify(reservation) &&
+        intent.prepared.stageHandleSha256 === capture.stageHandleSha256 &&
+        claim.intentDigest ===
+          capturePublicationDigest(
+            reservation,
+            capture,
+            claim.action,
+            discard?.discardDigest ?? intent.intentDigest,
+          ),
+    );
+    return Object.freeze({
+      claim,
+      reservation,
+      capture,
+      bytes: 0,
+      publication: discard ?? intent,
+    });
+  }
+  check(
+    isCaptureAction(claim.action) &&
       claim.intentDigest ===
         captureClaimDigest(reservation, capture, claim.action),
   );
@@ -136,7 +180,7 @@ export function parseCaptureAdmission(value: unknown): WriterAdmission {
       isAppendOwnerId(r.ownerId) &&
       typeof r.sourceIdentity === "string" &&
       /^nfs-append-v1:[0-9a-f]{64}$/.test(r.sourceIdentity) &&
-      isCaptureAction(r.action),
+      (isCaptureAction(r.action) || isCapturePublicationAction(r.action)),
   );
   return {
     operationId: r.operationId,
@@ -144,4 +188,21 @@ export function parseCaptureAdmission(value: unknown): WriterAdmission {
     sourceIdentity: r.sourceIdentity,
     action: r.action,
   };
+}
+
+// The transfer is advanced in bounded foreground parts. Full verification,
+// LINK and reconcile are background operations; allow up to seven days,
+// proportional to worst-case repeated scans, without changing legacy timing.
+export const CAPTURE_MAX_WORK_MS = 7 * 24 * 60 * 60 * 1000;
+export function captureBudgetMs(
+  action: AppendWorkerAction,
+  size: string,
+): number {
+  check(/^[1-9][0-9]{0,15}$/.test(size) && Number.isSafeInteger(Number(size)));
+  if (action !== "capture-verify" && !isCapturePublicationAction(action))
+    return 220_000;
+  return Math.min(
+    CAPTURE_MAX_WORK_MS,
+    220_000 + Math.ceil((Number(size) / (2 * 1024 ** 2)) * 8_000),
+  );
 }

@@ -1,5 +1,6 @@
 import {
   checkedCaptureRequest,
+  captureBudgetMs,
   parseCaptureAdmission,
   type CaptureEnrollment,
 } from "./nfs-append-capture-wire";
@@ -91,7 +92,7 @@ export function createWriterServer(
     socket.on("close", () => abort.abort()).on("error", () => abort.abort());
     // Includes reply flushing / disconnected peers as well as dispatch.
     // Destroying IPC cannot short-circuit the await for a live NFS child.
-    const lifetime = setTimeout(
+    let lifetime = setTimeout(
       () => socket.destroy(),
       limits.handshakeMs + limits.totalMs + 1000,
     );
@@ -170,6 +171,9 @@ export function createWriterServer(
             payload: {
               reservation: captureReq.reservation,
               capture: captureReq.capture,
+              ...(captureReq.publication
+                ? { publication: captureReq.publication }
+                : {}),
             },
           }
         : checkedRequest(profile.source, dispatch.claim, dispatch.payload);
@@ -178,6 +182,15 @@ export function createWriterServer(
       if (req.claim.generationId !== supervisor.generationId)
         throw new AppendWriterError("stale");
       clearTimeout(handshake);
+      const total =
+        captureReq && limits.totalMs === WRITER_TOTAL_MS
+          ? captureBudgetMs(
+              captureReq.claim.action,
+              captureReq.reservation.size,
+            )
+          : limits.totalMs;
+      clearTimeout(lifetime);
+      lifetime = setTimeout(() => socket.destroy(), total + HANDSHAKE_MS);
       // The service only pumps bounded bytes/metadata and never calls NFS.
       // Abort/timeout asks for SIGKILL; no promise race can bypass real close.
       const result = await supervisor.run(
@@ -193,13 +206,14 @@ export function createWriterServer(
             payload: req.payload,
           }),
         },
-        limits.totalMs,
+        total,
         {
           body: rd.body(req.bytes, channelId, req.claim.claimId),
           bytes: req.bytes,
           idleMs: limits.idleMs,
           signal: abort.signal,
         },
+        isCapture,
       );
       await sendReap(socket, channelId, result);
     } catch (e) {

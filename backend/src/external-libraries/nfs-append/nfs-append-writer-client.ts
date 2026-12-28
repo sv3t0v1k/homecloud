@@ -1,5 +1,6 @@
 import {
   checkedCaptureRequest,
+  captureBudgetMs,
   parseCaptureAdmission,
   parseCaptureEnrollment,
   type CaptureEnrollment,
@@ -206,6 +207,9 @@ async function openWriterChannelInternal(
                 payload: {
                   reservation: capture.reservation,
                   capture: capture.capture,
+                  ...(capture.publication
+                    ? { publication: capture.publication }
+                    : {}),
                 },
               }
             : checkedRequest(p, c, payload);
@@ -218,7 +222,12 @@ async function openWriterChannelInternal(
           );
           body = inputBody;
           clearTimeout(timer);
-          timer = setTimeout(close, WRITER_TOTAL_MS + HANDSHAKE_MS);
+          timer = setTimeout(
+            close,
+            (capture
+              ? captureBudgetMs(capture.claim.action, capture.reservation.size)
+              : WRITER_TOTAL_MS) + HANDSHAKE_MS,
+          );
           const touch = () => {
             clearTimeout(idle);
             idle = setTimeout(close, WRITER_IDLE_MS + 1000);

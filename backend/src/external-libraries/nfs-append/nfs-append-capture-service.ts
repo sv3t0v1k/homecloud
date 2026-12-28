@@ -4,10 +4,15 @@ import type {
   AppendOperationRepository,
   AppendOperationRef,
   AppendAuthorizeStage,
+  AppendAuthorize,
   AppendOperation,
 } from "./nfs-append-operations";
 import type { NfsAppendSource } from "./nfs-append-profile";
-import type { CaptureAction } from "./nfs-append-capture-journal";
+import { createAppendConflictDiscard } from "./nfs-append-intent";
+import type {
+  CapturePublicationAction,
+  CaptureAction,
+} from "./nfs-append-capture-journal";
 import type { CaptureEnrollment } from "./nfs-append-capture-wire";
 import {
   openCaptureWriterChannel,
@@ -62,6 +67,70 @@ export class NfsAppendCaptureService {
         { reservation: row.reservation, capture: row.capture },
         body,
       );
+      return await this.operations.finish(p, ref, reap);
+    } finally {
+      ch.close();
+    }
+  }
+  async publication(
+    p: NfsAppendSource,
+    enrollment: CaptureEnrollment,
+    ref: AppendOperationRef,
+    revision: string,
+    action: CapturePublicationAction,
+    authorize?: AppendAuthorize,
+    authorizeDiscard?: AppendAuthorizeStage,
+  ): Promise<AppendOperation> {
+    const ch = await openCaptureWriterChannel(p, enrollment, {
+      operationId: ref.operationId,
+      ownerId: ref.ownerId,
+      sourceIdentity: p.identity,
+      action,
+    });
+    try {
+      await this.activeGeneration(p, ch.generationId);
+      let row: AppendOperation;
+      if (action === "link") {
+        check(authorize);
+        row = await this.operations.claimPublish(
+          p,
+          ref,
+          revision,
+          ch.generationId,
+          authorize,
+        );
+      } else if (action === "discard-conflict") {
+        check(authorizeDiscard);
+        row = await this.operations.claimDiscardConflict(
+          p,
+          ref,
+          revision,
+          ch.generationId,
+          authorizeDiscard,
+        );
+      } else {
+        row = await this.operations.claim(
+          p,
+          ref,
+          revision,
+          ch.generationId,
+          "reconcile",
+        );
+      }
+      check(row.claim && row.capture && row.intent);
+      const publication =
+        action === "discard-conflict"
+          ? createAppendConflictDiscard(
+              p,
+              row.intent,
+              row.conflictFinalHandleSha256,
+            )
+          : row.intent;
+      const reap = await ch.dispatch(row.claim, {
+        reservation: row.reservation,
+        capture: row.capture,
+        publication,
+      });
       return await this.operations.finish(p, ref, reap);
     } finally {
       ch.close();
