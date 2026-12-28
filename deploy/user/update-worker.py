@@ -10916,6 +10916,7 @@ def publish_append_activation(root,binding,manifest,inventory,*,old_overlay=_NFS
 CAPTURE_ACTIVATION_FORMAT='homecloud-nfs-capture-activation-v1'
 
 CAPTURE_CUTOVER_FORMAT='homecloud-nfs-capture-cutover-v1'
+CAPTURE_REVERSE_FORMAT='homecloud-nfs-capture-deactivation-v1'
 CAPTURE_CUTOVER_NAME='nfs-capture.pending.json'
 
 def capture_cutover_root(root):
@@ -10932,7 +10933,7 @@ def validate_capture_cutover(value):
     require(phase in ('drained','stopped','published','starting','committing'),'invalid NFS capture cutover phase')
     if phase in ('published','starting','committing'):keys.add('publication')
     if phase=='committing':keys.update(('newGeneration','newRoleIds'))
-    require(type(value) is dict and set(value)==keys and value['format']==CAPTURE_CUTOVER_FORMAT
+    require(type(value) is dict and set(value)==keys and value['format'] in (CAPTURE_CUTOVER_FORMAT,CAPTURE_REVERSE_FORMAT)
             and all(type(value[k]) is str and HASH.fullmatch(value[k])
                 for k in ('operationId','manifestSha256','inventorySha256','oldOverlaySha256','oldAuthoritySha256','runtimeSha256','ssdContractSha256'))
             and type(value['project']) is str and re.fullmatch(r'[a-z0-9][a-z0-9_-]*',value['project']),
@@ -10951,7 +10952,7 @@ def validate_capture_cutover(value):
                       'nfs_profile_sha256','append_profile_sha256','capability_sha256','old_overlay_sha256',
                       'old_authority_sha256','new_overlay_sha256','new_authority_sha256',
                       'retired_generation_id','retired_generation_sha256'}
-        require(type(receipt) is dict and set(receipt)==receipt_keys and receipt['format']==CAPTURE_ACTIVATION_FORMAT
+        require(type(receipt) is dict and set(receipt)==receipt_keys and receipt['format']==(CAPTURE_REVERSE_FORMAT if value['format']==CAPTURE_REVERSE_FORMAT else CAPTURE_ACTIVATION_FORMAT)
                 and all(_nfs_valid_sha(receipt[k]) for k in receipt_keys-{'format','local_profile_sha256','nfs_profile_sha256','retired_generation_id'})
                 and all(receipt[k] is None or _nfs_valid_sha(receipt[k]) for k in ('local_profile_sha256','nfs_profile_sha256'))
                 and receipt['manifest_sha256']==value['manifestSha256'] and receipt['inventory_sha256']==value['inventorySha256']
@@ -10963,11 +10964,11 @@ def validate_capture_cutover(value):
                 'invalid NFS capture cutover publication receipt')
         authority={'format':'external-libraries-parity-v3','local_profile_sha256':receipt['local_profile_sha256'],
                    'nfs_profile_sha256':receipt['nfs_profile_sha256'],'nfs_append_profile_sha256':receipt['append_profile_sha256'],
-                   'overlay_sha256':receipt['old_overlay_sha256']}
-        require(_nfs_sha(canonical(authority).encode('ascii'))==receipt['old_authority_sha256'],'NFS capture old receipt authority differs')
+                   'overlay_sha256':receipt['new_overlay_sha256' if value['format']==CAPTURE_REVERSE_FORMAT else 'old_overlay_sha256']}
+        require(_nfs_sha(canonical(authority).encode('ascii'))==receipt['new_authority_sha256' if value['format']==CAPTURE_REVERSE_FORMAT else 'old_authority_sha256'],'NFS capture v3 receipt authority differs')
         authority.update(format='external-libraries-parity-v3-capture-v1',nfs_capture_capability_sha256=receipt['capability_sha256'],
-                         overlay_sha256=receipt['new_overlay_sha256'])
-        require(_nfs_sha(canonical(authority).encode('ascii'))==receipt['new_authority_sha256'],'NFS capture new receipt authority differs')
+                         overlay_sha256=receipt['old_overlay_sha256' if value['format']==CAPTURE_REVERSE_FORMAT else 'new_overlay_sha256'])
+        require(_nfs_sha(canonical(authority).encode('ascii'))==receipt['old_authority_sha256' if value['format']==CAPTURE_REVERSE_FORMAT else 'new_authority_sha256'],'NFS capture enhanced receipt authority differs')
     if phase=='committing':
         new=validate_append_generation_receipt(value['newGeneration']);new_roles=value['newRoleIds']
         require(new['phase']=='active' and new['generationId']!=g['generationId'] and new['containerId']!=g['containerId']
@@ -11011,7 +11012,7 @@ def finish_capture_inhibitor_publication(root,state):
             'NFS capture drain fence not durable')
     nas_verify_fence_file(marker,body,identity,operation=operation)
 
-def begin_capture_cutover(root,old,manifest,inventory,project,active,role_ids,confirm_handoff,*,runtime_sha256):
+def begin_capture_cutover(root,old,manifest,inventory,project,active,role_ids,confirm_handoff,*,runtime_sha256,reverse=False):
     """Publish a durable admission fence only while the caller owns live drain.
     No project mutation is performed by this function.
     """
@@ -11023,7 +11024,7 @@ def begin_capture_cutover(root,old,manifest,inventory,project,active,role_ids,co
             and type(inventory) is bytes and type(old.get('ssd')) is dict and old['ssd'].get('mode')=='on',
             'NFS capture old overlay missing')
     active=validate_append_generation_receipt(active);operation=secrets.token_hex(32)
-    state={'format':CAPTURE_CUTOVER_FORMAT,'phase':'drained','operationId':operation,
+    state={'format':CAPTURE_REVERSE_FORMAT if reverse else CAPTURE_CUTOVER_FORMAT,'phase':'drained','operationId':operation,
            'manifestSha256':manifest,'inventorySha256':_nfs_sha(inventory),'project':project,
            'oldOverlaySha256':old['sha256'],'oldAuthoritySha256':old['authority_sha256'],
            'oldGeneration':active,'roleIds':role_ids,'inhibitorIdentity':[1,1],
@@ -11104,8 +11105,13 @@ def capture_verify_publication(root,state,*,inner_required=False):
     require((raw is None and not inner_required) or raw==(canonical(receipt)+'\n').encode('ascii'),
             'NFS capture inner publication receipt changed')
     snapshot=capture_activation_snapshot(base)
-    require(snapshot['active']==snapshot['pending'] and snapshot['active'] is not None
-            and _nfs_sha(snapshot['active'])==receipt['capability_sha256']
+    pending=snapshot['pending']
+    if state['format']==CAPTURE_REVERSE_FORMAT:
+        archived=_nfs_read_optional(reverse_pending_archive(base,receipt['capability_sha256']),4096)
+        require(archived is None or (_nfs_sha(archived)==receipt['capability_sha256'] and (pending is None or pending==archived)), 'NFS capture archived capability differs')
+        if pending is None:pending=archived
+    require((snapshot['active'] is None if state['format']==CAPTURE_REVERSE_FORMAT else snapshot['active']==snapshot['pending'])
+            and _nfs_sha(pending)==receipt['capability_sha256']
             and _nfs_sha(snapshot['append'])==receipt['append_profile_sha256']
             and _nfs_sha(snapshot['local'])==receipt['local_profile_sha256']
             and _nfs_sha(snapshot['nfs'])==receipt['nfs_profile_sha256']
@@ -11445,7 +11451,7 @@ def capture_start_application(config,deps,descriptors,installed,root,state,bindi
     return generation,proof
 
 
-def drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state):
+def drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state,*,reverse=False):
     """Explicit same-generation cutover and replay, while owning both locks.
     No publication can occur before the prior exact writer is retired and
     the old application is stopped. Each subsequent transition is durable.
@@ -11453,10 +11459,12 @@ def drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,
     def host():
         capture_verify_host_authority(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state)
     host()
+    require(state is None or (state['format']==(CAPTURE_REVERSE_FORMAT if reverse else CAPTURE_CUTOVER_FORMAT)), 'NFS capture cutover direction differs')
     if state is None:
-        require(not _nfs_profile_present(root.parent/EXTERNAL_NFS_CAPTURE_PROFILE_NAME)
-                and not _nfs_profile_present(root.parent/EXTERNAL_NFS_CAPTURE_PENDING_NAME),
-                'NFS capture capability is already active or has an unowned pending proof')
+        active_profile=_nfs_read_optional(root.parent/EXTERNAL_NFS_CAPTURE_PROFILE_NAME,4096)
+        pending_profile=_nfs_read_optional(root.parent/EXTERNAL_NFS_CAPTURE_PENDING_NAME,4096)
+        require((reverse and active_profile is not None and active_profile==pending_profile) or (not reverse and active_profile is None and pending_profile is None),
+                'NFS capture capability or pending proof differs')
         old=qualified_external_compose(config,installed)
         require(external_binding_has_append(old) and old['ssd']==ssd,'NFS capture requires exact existing v3 binding')
         proof=qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
@@ -11479,7 +11487,8 @@ def drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,
                 require(qualified_external_compose(config,installed)==old and qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)==proof
                         and inspect_qualified_append_writer(config,deps,installed,project,old)==observed
                         and append_ledger_read(ledger,'active.json')==active,'NFS capture old generation changed under drain')
-            state=begin_capture_cutover(root,old,installed['manifest_sha256'],inventory,project,active,roles,confirm,runtime_sha256=runtime_hash)
+            if reverse: require_no_resumable_history(config,deps,roles['db']);confirm()
+            state=begin_capture_cutover(root,old,installed['manifest_sha256'],inventory,project,active,roles,confirm,runtime_sha256=runtime_hash,reverse=reverse)
             capture_stop_old_apps(config,deps,descriptors,installed,root,state,old,host,handoff)
         state=capture_finish_old_stop(config,deps,root,state,old,host)
     elif state['phase']=='drained':
@@ -11492,6 +11501,7 @@ def drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,
             require(observed['db'][1]=='running','NFS capture old database stopped before its backend')
             factory,confirm_runtime=bind_ssd_drain_session(config,deps,installed,project,ssd)
             with ssd_update_drain(factory,confirm_runtime,timeout=120) as handoff:
+                if reverse: require_no_resumable_history(config,deps,state['roleIds']['db']);handoff()
                 capture_stop_old_apps(config,deps,descriptors,installed,root,state,old,host,handoff)
         else:
             capture_stop_old_apps(config,deps,descriptors,installed,root,state,old,host,None)
@@ -11508,7 +11518,10 @@ def drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,
 
     if state['phase']=='stopped':
         old_stopped()
-        binding,receipt=publish_stopped_capture_binding(config,deps,descriptors,installed,payload,project,
+        if reverse:
+            binding,receipt=publish_stopped_capture_deactivation(config,deps,descriptors,installed,payload,project,state,old_stopped)
+        else:
+            binding,receipt=publish_stopped_capture_binding(config,deps,descriptors,installed,payload,project,
                                                           state['oldGeneration']['generationId'],old_stopped)
         require(binding['authority_sha256']==receipt['new_authority_sha256'] and binding['sha256']==receipt['new_overlay_sha256'],
                 'NFS capture publication binding differs')
@@ -11541,6 +11554,8 @@ def drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,
         proof=qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
         capture_verify_ready_runtime(config,deps,installed,project,proof,state)
         require(open_active_site_edge(config,deps,descriptors,capture_state=state),'NFS capture signed public edge not ready')
+    if reverse:
+        archive_reverse_pending(root,state)
     capture_retire_cutover(root,state,edge_ready)
 
 
@@ -11594,12 +11609,56 @@ def activate_external_nfs_capture_libraries(deps,*,channel=None):
     finally:release_operation_locks(descriptors)
 
 
+def test_capture_bridge_operator(deps, expected_installed):
+    """One-time TEST operator migration. Executed independently from a
+    separately verified TEST bundle; never changes the installed signed code
+    or impersonates its permanent launcher. The old runtime stays authority.
+    Caller must authenticate this file against the TEST signature before exec.
+    """
+    require(os.geteuid()==0 and sys.platform=='linux' and not globals().get('__homecloud_ssd_launcher_protocol__')
+            and expected_installed=='593542e1b7c8f113f636f2092726e0cc5bb396f8f6c9cfe4d536e7bacab707bc',
+            'one-time TEST capture bridge authority required')
+    config=load_config();require(active_channel(config)=='test','capture bridge is TEST only')
+    check_ssd_setup(config,'test');key=load_public_key();here=Path(__file__)
+    require(here.is_absolute() and here.name=='update-worker.py' and here.resolve(strict=True)==here
+            and here!=Path(config['compose_project_dir'])/'deploy/user/update-worker.py','separate signed operator bundle required')
+    verify_deployment_parents(here);verify_deployment_directory(here.parent,evidence=True)
+    raw=read_deployment_file(here.parent/'test-bundle.json',0o600);sig=read_deployment_file(here.parent/'test-bundle.json.sig',0o600)
+    verify_signature(raw,sig,key,deps);candidate=json.loads(raw,object_pairs_hook=unique_upload_json)
+    validate_test_bundle(candidate,required_sources=('deploy/user/update-worker.py','scripts/recovery_config.py'))
+    require(candidate['source_files']['deploy/user/update-worker.py']==_nfs_sha(read_deployment_file(here,0o644)), 'operator code differs from signed TEST manifest')
+    descriptors=acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors);installed,payload=read_installed_lock()
+        require(installed['manifest_sha256']==expected_installed and verify_local_deployment(config,deps,key)==(installed,payload)
+                and candidate['schema_migrations']==installed['schema_migrations'] and candidate['manifest_sha256']!=expected_installed,
+                'bridge requires exact old signed installation and unchanged schema')
+        verify_ssd_update_source_protocol(config,installed);require_append_tmpfiles()
+        project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+        ssd=read_upload_lifecycle_contract(config,installed);inventory=read_upload_lifecycle_inventory()[2]
+        root=CONFIG_PATH.parent/'maintenance';state=read_capture_cutover(root)
+        require(state is None or state['format']==CAPTURE_REVERSE_FORMAT,'different capture operation already owns the host')
+        capture_verify_host_authority(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state)
+        require(qualified_active_site_edge(config,deps=deps) is not None,'capture bridge requires signed site edge')
+        if state is None and not _nfs_profile_present(root.parent/EXTERNAL_NFS_CAPTURE_PROFILE_NAME):
+            binding=qualified_external_compose(config,installed)
+            require(external_binding_has_append(binding) and not _nfs_profile_present(root.parent/EXTERNAL_NFS_CAPTURE_PENDING_NAME), 'capture bridge terminal projection incomplete')
+            proof=qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
+            generation=inspect_qualified_append_writer(config,deps,installed,project,binding)['receipt']
+            require(append_ledger_read(append_ledger_directory(),'active.json')==generation,'capture bridge terminal writer differs')
+            require(open_active_site_edge(config,deps,descriptors),'capture bridge terminal edge not ready')
+            print('NFS_CAPTURE_BRIDGE_ALREADY_DEACTIVATED');return
+        drive_capture_cutover(config,deps,descriptors,installed,payload,project,ssd,inventory,runtime_hash,root,state,reverse=True)
+        print('NFS_CAPTURE_BRIDGE_DEACTIVATED')
+    finally:release_operation_locks(descriptors)
+
+
 def capture_activation_snapshot(root):
     return {'local':_nfs_read_optional(root/EXTERNAL_PROFILE_NAME,16384),
             'nfs':_nfs_read_optional(root/EXTERNAL_NFS_PROFILE_NAME,16384),
             'append':read_upload_config_bytes(root/EXTERNAL_NFS_APPEND_PROFILE_NAME,0o600,16384),
             'active':_nfs_read_optional(root/EXTERNAL_NFS_CAPTURE_PROFILE_NAME,4096),
-            'pending':read_upload_config_bytes(root/EXTERNAL_NFS_CAPTURE_PENDING_NAME,0o600,4096),
+            'pending':_nfs_read_optional(root/EXTERNAL_NFS_CAPTURE_PENDING_NAME,4096),
             'overlay':read_upload_config_bytes(root/EXTERNAL_OVERLAY_NAME,0o600,32768)}
 
 def reconstruct_capture_previous_binding(snapshot,new):
@@ -11715,6 +11774,119 @@ def publish_capture_activation(root,old,new,manifest,inventory,retired):
         snap,state=recheck()
     require(state=='complete','NFS capture activation incomplete')
     return receipt
+
+
+def reverse_pending_archive(base,digest):
+    require(type(digest) is str and HASH.fullmatch(digest),'invalid archived capture proof digest')
+    return base/('external-libraries-nfs-capture.disabled-'+digest+'.json')
+
+
+def archive_reverse_pending(root,state):
+    require(state['format']==CAPTURE_REVERSE_FORMAT and state['phase']=='committing','reverse archive requires committing cutover')
+    capture_verify_fence(root,state);capture_verify_publication(root,state)
+    base=root.parent;pending=base/EXTERNAL_NFS_CAPTURE_PENDING_NAME
+    digest=state['publication']['capability_sha256'];archive=reverse_pending_archive(base,digest)
+    raw=_nfs_read_optional(pending,4096);previous=_nfs_read_optional(archive,4096)
+    require(raw is not None or previous is not None,'reverse capability archive missing')
+    if raw is not None:
+        require(_nfs_sha(raw)==digest and previous in (None,raw),'reverse archive bytes differ')
+        if previous is None:write_private_file(archive,raw,gid=ROOT_GID)
+        require(_nfs_read_optional(archive,4096)==raw and _nfs_read_optional(pending,4096)==raw,'reverse archive publication differs')
+        pending.unlink();fsync_dir(base)
+    capture_verify_publication(root,state)
+
+
+def require_no_resumable_history(config,deps,db):
+    require(type(db) is str and HASH.fullmatch(db),'reverse capture database identity missing')
+    # The caller owns the stock upload-admission drain. Never reverse a mode
+    # which has ever admitted resumable files, even if they are now complete.
+    sql="SELECT count(*) FROM nfs_append_operations WHERE protocol IS DISTINCT FROM 'append-v3'"
+    result=check_output(config,deps,docker_prefix(config)+['exec',db,'/bin/sh','-ec',
+        'exec psql -X -Atqw -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','sh',sql],timeout=10)
+    require(result=='0','NFS capture reversal requires zero resumable history')
+
+
+def reverse_capture_receipt(snapshot,old,new,manifest,inventory,retired):
+    require(type(snapshot) is dict and set(snapshot)=={'local','nfs','append','active','pending','overlay'} and all(type(snapshot[k]) is bytes for k in ('append','pending','overlay'))
+            and all(snapshot[k] is None or type(snapshot[k]) is bytes for k in ('local','nfs','active'))
+            and type(manifest) is str and HASH.fullmatch(manifest) and type(inventory) is bytes,'reverse capture profile authority missing')
+    retired=validate_append_generation_receipt(retired)
+    require(snapshot['active'] in (None,snapshot['pending']) and snapshot['pending']==(canonical({'format':'homecloud-nfs-capture-capability-v1',
+        'profileSha256':_nfs_sha(snapshot['append']),'sourceIdentity':retired['sourceIdentity'],'allocation':'native-fallocate-statx-v1'})+'\n').encode('ascii'),
+        'reverse capture source proof differs')
+    require(all(type(b) is dict and type(b.get('payload')) is bytes and _nfs_sha(b['payload'])==b.get('sha256') for b in (old,new))
+            and old.get('ssd')==new.get('ssd') and old['ssd'].get('mode')=='on' and old['sha256']!=new['sha256'],'reverse capture binding differs')
+    authority={'format':'external-libraries-parity-v3','local_profile_sha256':_nfs_sha(snapshot['local']),
+               'nfs_profile_sha256':_nfs_sha(snapshot['nfs']),'nfs_append_profile_sha256':_nfs_sha(snapshot['append']),'overlay_sha256':new['sha256']}
+    require(_nfs_sha(canonical(authority).encode('ascii'))==new['authority_sha256'],'reverse capture v3 authority differs')
+    authority.update(format='external-libraries-parity-v3-capture-v1',nfs_capture_capability_sha256=_nfs_sha(snapshot['pending']),overlay_sha256=old['sha256'])
+    require(_nfs_sha(canonical(authority).encode('ascii'))==old['authority_sha256'] and retired['phase']=='retired' and retired['authoritySha256']==old['authority_sha256'],
+            'reverse capture retired writer authority differs')
+    return {'format':CAPTURE_REVERSE_FORMAT,'manifest_sha256':manifest,'inventory_sha256':_nfs_sha(inventory),
+             'ssd_contract_sha256':_nfs_sha(canonical(old['ssd']).encode('ascii')),
+             'local_profile_sha256':_nfs_sha(snapshot['local']),'nfs_profile_sha256':_nfs_sha(snapshot['nfs']),
+             'append_profile_sha256':_nfs_sha(snapshot['append']),'capability_sha256':_nfs_sha(snapshot['pending']),
+             'old_overlay_sha256':old['sha256'],'old_authority_sha256':old['authority_sha256'],
+             'new_overlay_sha256':new['sha256'],'new_authority_sha256':new['authority_sha256'],
+             'retired_generation_id':retired['generationId'],'retired_generation_sha256':_nfs_sha(canonical(retired).encode('ascii'))}
+
+
+def publish_capture_deactivation(root,old,new,manifest,inventory,retired):
+    """Only a stopped/retired exact projection can reach this publication.
+    The outer durable coordinator separately owns the admission/stop fence."""
+    journal=root/EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME
+    snap=capture_activation_snapshot(root);receipt=reverse_capture_receipt(snap,old,new,manifest,inventory,retired)
+    expected=(canonical(receipt)+'\n').encode('ascii');prior=_nfs_read_optional(journal,8192)
+    require(prior is None or prior==expected,'reverse capture foreign journal')
+    require((snap['active']==snap['pending'] and snap['overlay']==old['payload']) or
+            (prior==expected and snap['active'] is None and snap['overlay'] in (old['payload'],new['payload'])), 'reverse capture unowned partial state')
+    if prior is None:write_private_file(journal,expected,gid=ROOT_GID)
+    def recheck():
+        value=capture_activation_snapshot(root)
+        require(_nfs_read_optional(journal,8192)==expected and reverse_capture_receipt(value,old,new,manifest,inventory,retired)==receipt,
+                'reverse capture exact proof changed')
+        require((value['active']==value['pending'] and value['overlay']==old['payload']) or
+                (value['active'] is None and value['overlay'] in (old['payload'],new['payload'])),'reverse capture overlay changed')
+        return value
+    snap=recheck()
+    if snap['active'] is not None:
+        (root/EXTERNAL_NFS_CAPTURE_PROFILE_NAME).unlink();fsync_dir(root);snap=recheck()
+    if snap['overlay']==old['payload']:
+        write_private_file(root/EXTERNAL_OVERLAY_NAME,new['payload'],gid=ROOT_GID);snap=recheck()
+    require(snap['active'] is None and snap['overlay']==new['payload'],'reverse capture publication incomplete')
+    return receipt
+
+
+def publish_stopped_capture_deactivation(config,deps,descriptors,installed,payload,project,state,confirm_stopped):
+    require(state['format']==CAPTURE_REVERSE_FORMAT and state['phase']=='stopped','reverse capture requires exact stopped journal')
+    root=CONFIG_PATH.parent;key=load_public_key();retired=dict(state['oldGeneration'],phase='retired')
+    inventory=read_upload_lifecycle_inventory()[2];ssd=read_upload_lifecycle_contract(config,installed)
+    def stopped():
+        verify_ssd_rollback_locks(descriptors);confirm_stopped()
+        require(verify_local_deployment(config,deps,key)==(installed,payload) and read_installed_lock()==(installed,payload)
+                and read_upload_lifecycle_inventory()[2]==inventory and read_upload_lifecycle_contract(config,installed)==ssd,'reverse capture runtime differs')
+    stopped()
+    # Derive the enhanced pair freshly from the signed old preflight and its
+    # immutable approved source. The pending proof is preserved during replay.
+    if not _nfs_profile_present(root/EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME):
+        old=qualified_external_compose(config,installed)
+    else:
+        old=qualified_external_compose(config,installed,capture_enrollment=True)
+    new=reconstruct_capture_previous_binding(capture_activation_snapshot(root),old)
+    require(old['authority_sha256']==state['oldAuthoritySha256'] and old['sha256']==state['oldOverlaySha256'] and old['ssd']==ssd,'reverse capture old signed projection differs')
+    helper=load_signed_module(config,installed,'recovery_config.py',directory='scripts')
+    try:reference=helper['ordinary_ssd_append_reference_inventory'](new)['reference']
+    except (helper['ConfigError'],TypeError,KeyError) as error:raise Refusal('reverse capture old checkpoint helper refuses v3') from error
+    require(reference.get('nfs_authority_sha256')==new['authority_sha256'] and len(reference.get('nfs_append_sources',[]))==1
+            and reference['nfs_append_sources'][0]['source_identity']==retired['sourceIdentity'],'reverse capture reference-only source differs')
+    stopped();receipt=publish_capture_deactivation(root,old,new,installed['manifest_sha256'],inventory,retired)
+    command=qualified_compose_command(config,new,upload_receipt=ssd)
+    rendered=json.loads(check_output(config,deps,command+['config','--format','json']))
+    compat=load_signed_module(config,installed,'update-compatibility.py')
+    edge=qualified_active_site_edge(config);base=base_compose_command(config,upload_receipt=ssd)
+    baseline=json.loads(check_output(config,deps,base+(['-f',edge['path']] if edge is not None else [])+['config','--format','json']))
+    require(normalize_external_compose(compat,rendered,new)==baseline and rendered.get('name')==project,'reverse capture changed signed base project')
+    stopped();return new,receipt
 
 
 def publish_stopped_capture_binding(config,deps,descriptors,installed,payload,project,retired_generation_id,confirm_stopped):
@@ -18963,7 +19135,7 @@ def main(argv=None, deps=None):
                                         'activate-external-nfs-capture-libraries', 'activate-external-nfs-capture-libraries-test',
                                         'retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer','refresh-nas-policy','recover-nas-enrollment',
                                         'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore',
-                                        'recovery-replace'))
+                                        'recovery-replace','deactivate-test-capture-bridge'))
     parser.add_argument('generation', nargs='?')
     parser.add_argument('source_key', nargs='?')
     parser.add_argument('--acknowledge-access-restore', action='store_true',
@@ -18992,6 +19164,10 @@ def main(argv=None, deps=None):
             sys.exit('STOP: replacement ' + error.stage)
         return
     require(args.source_key is None, 'unexpected additional operation selector')
+
+    if args.mode == 'deactivate-test-capture-bridge':
+        test_capture_bridge_operator(deps,args.generation)
+        return
 
     if args.mode == 'repair-launcher':
         repair_bound_runtime_launcher(deps, args.generation)
