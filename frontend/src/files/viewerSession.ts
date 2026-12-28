@@ -61,6 +61,8 @@ export interface ViewerSession {
   readonly name: string
   readonly size: number
   readonly expiresInSeconds: number
+  readonly previewKind?: 'native'|'text'|'office'
+  readonly truncated?: boolean
   close(): Promise<void>
 }
 
@@ -92,6 +94,7 @@ export async function openViewerSession(
   fileId: number,
   signal?: AbortSignal,
   onInvalidated?: () => void,
+  privateGrantId?: string,
 ): Promise<ViewerSession> {
   if (
     !Number.isSafeInteger(fileId) ||
@@ -104,7 +107,9 @@ export async function openViewerSession(
   if (signal?.aborted) throw aborted()
 
   const ownerGeneration = tokenStorage.getOwnerGeneration()
-  const preparePath = `/viewer/${fileId}/prepare`
+  if(privateGrantId!==undefined&&!SESSION_ID.test(privateGrantId))throw new TypeError('Invalid private grant id')
+  const scope = privateGrantId===undefined ? `/viewer/${fileId}` : `/private-shares/${privateGrantId}/files/${fileId}`
+  const preparePath = `${scope}/prepare`
 
   // Validate the same-origin API before issuing a capability.
   viewerUrl(preparePath)
@@ -121,8 +126,9 @@ export async function openViewerSession(
   const response = await apiRequest<unknown>({
     method: 'POST',
     url: preparePath,
+    ...(privateGrantId===undefined?{}:{data:{purpose:'preview'}}),
     withCredentials: true,
-    timeout: REQUEST_TIMEOUT_MS,
+    timeout: privateGrantId===undefined?REQUEST_TIMEOUT_MS:58_000,
     ownerGenerationUsed: ownerGeneration,
   })
 
@@ -141,7 +147,7 @@ export async function openViewerSession(
     throw new TypeError('Invalid viewer session id')
   }
 
-  const root = `/viewer/${fileId}/${sessionId}`
+  const root = `${scope}/${sessionId}`
   const contentPath = `${root}/content`
   const endPath = `${root}/session`
 
@@ -150,11 +156,12 @@ export async function openViewerSession(
   function release(): Promise<void> {
     // Cleanup is intentionally cookie-only. Never attach the
     // credentials of a subsequently authenticated account.
+    if(privateGrantId!==undefined && tokenStorage.getOwnerGeneration()!==ownerGeneration)return Promise.resolve()
     releasePromise ??= apiClient.request({
       method: 'DELETE',
       url: viewerUrl(endPath),
       withCredentials: true,
-      skipAuth: true,
+      ...(privateGrantId===undefined?{skipAuth:true}:{ownerGenerationUsed:ownerGeneration}),
       skipRefresh: true,
       timeout: REQUEST_TIMEOUT_MS,
     }).then(
@@ -170,15 +177,13 @@ export async function openViewerSession(
     throw aborted()
   }
 
-  const { mimeType, name, size, expiresInSeconds } = metadata
+  const { mimeType, name, size, expiresInSeconds, previewKind, truncated } = metadata
+  const nativeMime = isViewerImageMime(mimeType)||mimeType==='application/pdf'||isViewerMediaMime(mimeType)
+  const supported = privateGrantId===undefined ? nativeMime : (previewKind==='native'&&nativeMime)||(previewKind==='office'&&mimeType==='application/pdf')||(previewKind==='text'&&mimeType==='text/plain'&&typeof truncated==='boolean')
 
   if (
     metadata.contentPath !== contentPath ||
-    !(
-      isViewerImageMime(mimeType) ||
-      mimeType === 'application/pdf' ||
-      isViewerMediaMime(mimeType)
-    ) ||
+    !supported || typeof mimeType!=='string' ||
     typeof name !== 'string' ||
     typeof size !== 'number' ||
     !Number.isSafeInteger(size) ||
@@ -257,7 +262,7 @@ export async function openViewerSession(
     }
 
     const delay = Math.max(
-      1, Math.min(RENEW_INTERVAL_MS, Math.floor(left / 2)),
+      1, Math.min(privateGrantId===undefined?RENEW_INTERVAL_MS:30_000, Math.floor(left / 2)),
     )
 
     renewAt = Date.now() + delay
@@ -384,6 +389,7 @@ export async function openViewerSession(
     name,
     size,
     expiresInSeconds,
+    ...(privateGrantId!==undefined?{previewKind:previewKind as ViewerSession['previewKind'], truncated:truncated===true}:{}),
     close,
   }
 }

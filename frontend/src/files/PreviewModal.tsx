@@ -57,6 +57,8 @@ export function PreviewModal({
   siblings,
   latestFiles,
   onClose,
+  privateGrantId,
+  privateDownload,
 }: {
   file: PreviewFile
   /** Упорядоченный список файлов для листания стрелками (обычно содержимое папки). */
@@ -64,6 +66,8 @@ export function PreviewModal({
   /** Актуальные метаданные независимо от фильтра и списка листания. */
   latestFiles?: PreviewFile[]
   onClose(): void
+  privateGrantId?: string
+  privateDownload?(signal:AbortSignal):Promise<void>
 }) {
   const [state, setState] = useState<PreviewState>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
@@ -238,7 +242,8 @@ export function PreviewModal({
     setDownloadBusy(true)
     setDownloadError('')
     try {
-      await downloadOriginalFile({ ...current, size: current.size ?? 0 }, controller.signal)
+      if(privateGrantId!==undefined){if(!privateDownload)throw new Error('Missing scoped download');await privateDownload(controller.signal)}
+      else await downloadOriginalFile({ ...current, size: current.size ?? 0 }, controller.signal)
     } catch (error) {
       if (!controller.signal.aborted) setDownloadError(safeOperationError(error, 'Не удалось скачать оригинал. Попробуйте ещё раз.'))
     } finally {
@@ -643,7 +648,32 @@ export function PreviewModal({
       })
     }
 
-    if (isOfficeCandidate(current.name)) {
+    async function loadPrivatePreview() {
+      const session=await openViewerSession(current.id,controller.signal,()=>{
+        if(stale())return
+        controller.abort()
+        setState({status:'error',action:'retry',message:'Сеанс просмотра завершён. Откройте файл повторно.'})
+      },privateGrantId)
+      if(stale()){void session.close();return}
+      if(session.previewKind==='text'){
+        const content=await readPrivateText(session,controller.signal)
+        if(!stale())setState({status:'ready',preview:{type:'text',mimeType:'text/plain',content,truncated:session.truncated}})
+      }else if(session.mimeType==='application/pdf'){
+        const runtime=await import('./pdfRuntime')
+        if(stale()){void session.close();return}
+        const handle=runtime.createPdfDocument(session,controller.signal,failPdf)
+        const pdf=await handle.ready
+        if(stale()){handle.close();return}
+        setState({status:'ready',preview:{type:'original-pdf',mimeType:session.mimeType},pdf,onPdfError:failPdf})
+      } else if(isViewerImageMime(session.mimeType)){
+        setState({status:'ready',preview:{type:'original-image',mimeType:session.mimeType},imageUrl:session.contentUrl,closeOriginal:session.close})
+      }else if(viewerMediaKind(session.mimeType)){
+        setState({status:'ready',preview:{type:'original-media',mimeType:session.mimeType},media:{session,signal:controller.signal,onError:failMedia}})
+      }else{void session.close();throw new ApiError('Unsupported private preview','unknown',415)}
+    }
+    if(privateGrantId!==undefined){
+      void loadPrivatePreview().catch(error=>{if(stale())return;controller.abort();setState(previewFailure(error))})
+    } else if (isOfficeCandidate(current.name)) {
       void loadOfficePdf().catch(failOffice)
     } else if (isPdfCandidate(current)) {
       void loadOriginalPdf().catch(failPdf)
@@ -689,6 +719,7 @@ export function PreviewModal({
     current.previewVersion,
     current.updatedAt,
     attempt,
+    privateGrantId,
   ])
 
   return (
@@ -1038,4 +1069,19 @@ function previewErrorMessage(error: unknown): string {
   if (error.status === 400) return 'Предпросмотр этого файла недоступен.'
   if (error.kind === 'server') return 'Сервер не смог подготовить предпросмотр. Попробуйте ещё раз.'
   return 'Не удалось загрузить предпросмотр. Попробуйте ещё раз.'
+}
+
+
+// A private text view is a bounded literal prefix, never executable markup.
+async function readPrivateText(session:ViewerSession,signal:AbortSignal):Promise<string>{
+  const max=5*1024*1024
+  if(session.size>max)throw new Error('Private text preview limit exceeded')
+  const url=new URL(session.contentUrl)
+  if(url.origin!==window.location.origin||url.search||url.hash)throw new Error('Invalid text preview URL')
+  const response=await fetch(url.href,{signal,credentials:'same-origin',cache:'no-store',redirect:'error'})
+  if(!response.ok)throw new ApiError('Private text unavailable','unknown',response.status)
+  if(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()!=='text/plain'||!response.body)throw new Error('Invalid private text type')
+  const reader=response.body.getReader(),decoder=new TextDecoder('utf-8',{fatal:true})
+  let received=0,content=''
+  try{for(;;){const {done,value}=await reader.read();if(done)break;received+=value.byteLength;if(received>max||received>session.size)throw new Error('Private text preview limit exceeded');content+=decoder.decode(value,{stream:true})}if(received!==session.size)throw new Error('Incomplete private text preview');return content+decoder.decode()}finally{await reader.cancel().catch(()=>undefined);reader.releaseLock()}
 }

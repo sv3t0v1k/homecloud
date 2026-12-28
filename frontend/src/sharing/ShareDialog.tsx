@@ -1,7 +1,10 @@
 import { getFolderContents } from '../files/api'
 import { supportsThumbnail } from '../files/previewPng'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 
+import { tokenStorage } from '../auth/tokenStorage'
+import { PrivateAccessPanel } from '../private-sharing/PrivateAccessPanel'
+import '../private-sharing/private-sharing.css'
 import { ApiError } from '../api/errors'
 import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
@@ -21,10 +24,19 @@ const SHOWCASE_INTRO_MAX = 280
 
 type CoverDraft = { kind: 'idle' | 'encoding' } | { kind: 'ready'; image: string } | { kind: 'failed'; message: string }
 
-export function ShareDialog({ target, onClose }: {
+export function ShareDialog(props: { target: ShareDialogTarget; onClose(): void }) {
+  const initial = useRef(tokenStorage.getOwnerGeneration()).current
+  const generation = useSyncExternalStore(tokenStorage.onOwnerChange,tokenStorage.getOwnerGeneration)
+  return generation===initial ? <ShareDialogContent key={props.target.fileId} {...props}/> : <p role="alert" className="sr-only">Сеанс завершён. Войдите снова.</p>
+}
+
+function ShareDialogContent({ target, onClose }: {
   target: ShareDialogTarget
   onClose(): void
 }) {
+  const [tab,setTab]=useState<'public'|'private'>('public')
+  const [privateVisited,setPrivateVisited]=useState(false)
+  function selectTab(mode:'public'|'private'){if(mode==='private')setPrivateVisited(true);setTab(mode)}
   const [shares, setShares] = useState<OwnerShare[]>([])
   const [createdId, setCreatedId] = useState<number | null>(null)
   const copyRef = useRef<HTMLButtonElement>(null)
@@ -292,6 +304,11 @@ export function ShareDialog({ target, onClose }: {
             </div>
           </div>
 
+          <div className="private-share-tabs" role="tablist" aria-label="Тип доступа">
+            {(['private','public'] as const).map(mode=><button key={mode} type="button" role="tab" id={`share-tab-${mode}`} aria-controls={`share-panel-${mode}`} aria-selected={tab===mode} tabIndex={tab===mode?0:-1} disabled={busy} onClick={()=>selectTab(mode)} onKeyDown={event=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();const next=event.key==='Home'?'private':event.key==='End'?'public':mode==='public'?'private':'public';selectTab(next);document.getElementById(`share-tab-${next}`)?.focus()}}}>{mode==='private'?'Личный доступ':'Публичная ссылка'}</button>)}
+          </div>
+          {privateVisited&&<div role="tabpanel" hidden={tab!=='private'} id="share-panel-private" aria-labelledby="share-tab-private"><PrivateAccessPanel fileId={target.fileId}/></div>}
+          <div className="private-share-public-panel" role="tabpanel" hidden={tab!=='public'} id="share-panel-public" aria-labelledby="share-tab-public">
           {created ? <section className="share-links" aria-label="Новая ссылка">
             <h4>Новая ссылка</h4>
             <ul className="share-list">{shareCard(created, true)}</ul>
@@ -366,6 +383,7 @@ export function ShareDialog({ target, onClose }: {
               {otherShares.map((share) => shareCard(share, false))}
             </ul>
           </section>
+          </div>
         </div>
       </div>
     </div>
