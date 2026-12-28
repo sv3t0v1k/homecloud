@@ -2962,6 +2962,11 @@ def qualify_upload_compose_pair(config, deps, installed_lock, staged, candidate_
             require(next_worker.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL')==EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL
                     and next_worker.get('NFS_APPEND_RUNTIME_ENABLED') is True,
                     'candidate signed worker cannot resume NFS append profiles')
+            if 'HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES' in before['append_writer'].get('environment',{}):
+                require(next_worker.get('EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL')==EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL
+                        and callable(next_worker.get('drive_capture_cutover'))
+                        and 'AddNfsResumableCapture1792834500000' in candidate_lock.get('schema_migrations',[]),
+                        'candidate signed worker cannot resume NFS capture profile')
         require_external_checkpoint_helper(load_signed_module(config, installed_lock, 'update-backup.py'),
                                            nfs=external_binding_has_nfs(before), **({'append':True} if external_binding_has_append(before) else {}))
         require_external_checkpoint_helper(load_signed_module(staged, candidate_lock, 'update-backup.py'),

@@ -755,6 +755,17 @@ class CaptureActivationStateTests(unittest.TestCase):
             state.update(Health={'Status':'unhealthy'})
             with self.assertRaises(w.Refusal):w.verify_ssd_forward_service_state({},object(),['docker'],cid,'db',capture_restart='unless-stopped')
 
+    def test_future_signed_update_requires_capture_capable_worker(self):
+        binding={'append_writer':{'environment':{'HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES':'fixture'}},
+                 'backend':{'environment':{}},'ssd':{'mode':'on'}}
+        old={'manifest_sha256':self.manifest};candidate={'schema_migrations':['AddNfsResumableCapture1792834500000']}
+        module={'EXTERNAL_PROFILE_PROTOCOL':w.EXTERNAL_PROFILE_PROTOCOL,'EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL':w.EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,
+                'NFS_APPEND_RUNTIME_ENABLED':True}
+        with mock.patch.object(w,'render_upload_compose_pair',return_value=({}, {}, binding['ssd'])),mock.patch.object(w,'external_compose_pair',return_value=binding),mock.patch.object(w,'load_signed_module',return_value=module),mock.patch.object(w,'normalize_external_compose'),mock.patch.object(w,'require_external_checkpoint_helper') as backup:
+            with self.assertRaisesRegex(w.Refusal,'candidate signed worker cannot resume NFS capture'):
+                w.qualify_upload_compose_pair({'runtime_env':'fixture'},object(),old,{'external_binding':binding},candidate)
+            backup.assert_not_called()
+
     def test_partial_never_accepts_foreign_receipt_or_unjournaled_overlay(self):
         self.active.write_bytes(self.capability);self.overlay.write_bytes(self.new['payload'])
         with mock.patch.object(w,'write_private_file') as write:
