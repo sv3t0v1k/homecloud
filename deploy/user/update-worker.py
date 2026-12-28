@@ -865,20 +865,22 @@ def release_operation_locks(descriptors):
         os.close(shared)
 
 
-def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_activation=False, allow_capture_activation=False, site_edge_receipt=None, checkpoint_capture=None, nas_state=None):
+def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_activation=False, site_edge_receipt=None, checkpoint_capture=None, nas_state=None, capture_state=None):
     """Reject unfinished maintenance while holding both locks.
 
     Specialized recovery may bypass only its own exact intent; never both.
     All existing operations use the default and remain fenced.
     """
-    require(sum((bool(allow_nfs_activation),bool(allow_append_activation),bool(allow_capture_activation),site_edge_receipt is not None,checkpoint_capture is not None))<=1,
+    require(sum((bool(allow_nfs_activation),bool(allow_append_activation),site_edge_receipt is not None,checkpoint_capture is not None,capture_state is not None))<=1
+            and (capture_state is None or nas_state is None),
             'maintenance recovery cannot bypass two operation intents')
     require(allow_nfs_activation or not _nfs_profile_present(
         CONFIG_PATH.parent / EXTERNAL_NFS_ACTIVATION_NAME),
         'unfinished NFS activation requires exact signed replay')
     require(allow_append_activation or not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
             'unfinished NFS append activation requires the signed v3 coordinator')
-    require(allow_capture_activation or not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME),
+    require((capture_state is not None and type(capture_state) is dict and capture_state.get('phase') in ('stopped','published'))
+            or not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME),
             'unfinished NFS capture activation requires exact signed coordinator replay')
 
     if nas_state is None:
@@ -922,6 +924,12 @@ def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_acti
         verify_ssd_restart_inhibitor(root/'maintenance.inhibit',checkpoint_capture['marker_identity'],
                                      operation_id=checkpoint_capture['operation_id'],running=False)
         blocked.remove('maintenance.inhibit')
+
+    if capture_state is not None:
+        capture_verify_fence(root,capture_state)
+        blocked.remove(CAPTURE_CUTOVER_NAME)
+        if capture_state['phase'] in ('drained','stopped','published','starting'):
+            blocked.remove('maintenance.inhibit')
 
     if nas_state is not None and nas_state.get('phase') in ('activating','starting','committing'):
         nas_verify_activation_fence(nas_state)
@@ -10907,8 +10915,12 @@ def capture_cutover_root(root):
 def validate_capture_cutover(value):
     keys={'format','phase','operationId','manifestSha256','inventorySha256','project','oldOverlaySha256',
           'oldAuthoritySha256','oldGeneration','roleIds','inhibitorIdentity'}
+    phase=value.get('phase') if type(value) is dict else None
+    require(phase in ('drained','stopped','published','starting','committing'),'invalid NFS capture cutover phase')
+    if phase in ('published','starting','committing'):keys.add('publication')
+    if phase=='committing':keys.update(('newGeneration','newRoleIds'))
     require(type(value) is dict and set(value)==keys and value['format']==CAPTURE_CUTOVER_FORMAT
-            and value['phase']=='drained' and all(type(value[k]) is str and HASH.fullmatch(value[k])
+            and all(type(value[k]) is str and HASH.fullmatch(value[k])
                 for k in ('operationId','manifestSha256','inventorySha256','oldOverlaySha256','oldAuthoritySha256'))
             and type(value['project']) is str and re.fullmatch(r'[a-z0-9][a-z0-9_-]*',value['project']),
             'invalid NFS capture drain intent')
@@ -10920,6 +10932,36 @@ def validate_capture_cutover(value):
             and len(set(roles.values()))==len(roles) and g['containerId'] not in roles.values()
             and type(identity) is list and len(identity)==2 and all(type(n) is int and n>0 for n in identity),
             'invalid NFS capture drain identity')
+    if phase in ('published','starting','committing'):
+        receipt=value['publication']
+        receipt_keys={'format','manifest_sha256','inventory_sha256','ssd_contract_sha256','local_profile_sha256',
+                      'nfs_profile_sha256','append_profile_sha256','capability_sha256','old_overlay_sha256',
+                      'old_authority_sha256','new_overlay_sha256','new_authority_sha256',
+                      'retired_generation_id','retired_generation_sha256'}
+        require(type(receipt) is dict and set(receipt)==receipt_keys and receipt['format']==CAPTURE_ACTIVATION_FORMAT
+                and all(_nfs_valid_sha(receipt[k]) for k in receipt_keys-{'format','local_profile_sha256','nfs_profile_sha256','retired_generation_id'})
+                and all(receipt[k] is None or _nfs_valid_sha(receipt[k]) for k in ('local_profile_sha256','nfs_profile_sha256'))
+                and receipt['manifest_sha256']==value['manifestSha256'] and receipt['inventory_sha256']==value['inventorySha256']
+                and receipt['old_overlay_sha256']==value['oldOverlaySha256'] and receipt['old_authority_sha256']==value['oldAuthoritySha256']
+                and receipt['new_overlay_sha256']!=value['oldOverlaySha256'] and receipt['new_authority_sha256']!=value['oldAuthoritySha256']
+                and receipt['retired_generation_id']==g['generationId']
+                and receipt['retired_generation_sha256']==_nfs_sha(canonical(dict(g,phase='retired')).encode('ascii')),
+                'invalid NFS capture cutover publication receipt')
+        authority={'format':'external-libraries-parity-v3','local_profile_sha256':receipt['local_profile_sha256'],
+                   'nfs_profile_sha256':receipt['nfs_profile_sha256'],'nfs_append_profile_sha256':receipt['append_profile_sha256'],
+                   'overlay_sha256':receipt['old_overlay_sha256']}
+        require(_nfs_sha(canonical(authority).encode('ascii'))==receipt['old_authority_sha256'],'NFS capture old receipt authority differs')
+        authority.update(format='external-libraries-parity-v3-capture-v1',nfs_capture_capability_sha256=receipt['capability_sha256'],
+                         overlay_sha256=receipt['new_overlay_sha256'])
+        require(_nfs_sha(canonical(authority).encode('ascii'))==receipt['new_authority_sha256'],'NFS capture new receipt authority differs')
+    if phase=='committing':
+        new=validate_append_generation_receipt(value['newGeneration']);new_roles=value['newRoleIds']
+        require(new['phase']=='active' and new['generationId']!=g['generationId'] and new['containerId']!=g['containerId']
+                and new['sourceIdentity']==g['sourceIdentity'] and new['authoritySha256']==value['publication']['new_authority_sha256']
+                and type(new_roles) is dict and set(new_roles)==set(roles) and new_roles.get('backend')!=roles['backend']
+                and all(_nfs_valid_sha(cid) for cid in new_roles.values())
+                and len(set(new_roles.values()))==len(new_roles) and new['containerId'] not in new_roles.values()
+                and g['containerId'] not in new_roles.values(),'invalid NFS capture new runtime identity')
     return dict(value)
 
 def read_capture_cutover(root):
@@ -10937,7 +10979,7 @@ def capture_inhibitor_stage(root,operation):
 def finish_capture_inhibitor_publication(root,state):
     """Replay publication only for the exact root-owned predeclared inode."""
     root=capture_cutover_root(root);state=validate_capture_cutover(state)
-    require(read_capture_cutover(root)==state,'NFS capture drain intent changed')
+    require(state['phase']=='drained' and read_capture_cutover(root)==state,'NFS capture drain intent changed')
     operation=state['operationId'];identity=state['inhibitorIdentity']
     stage=capture_inhibitor_stage(root,operation);marker=root/'maintenance.inhibit'
     body=b'homecloud-maintenance-v1\n'
@@ -10983,6 +11025,156 @@ def begin_capture_cutover(root,old,manifest,inventory,project,active,role_ids,co
     write_private_file(root/CAPTURE_CUTOVER_NAME,(canonical(state)+'\n').encode('ascii'),gid=ROOT_GID)
     finish_capture_inhibitor_publication(root,state)
     return state
+
+
+def capture_verify_fence(root,state):
+    """Read-only validation of the exact enclosing intent and inhibitor ownership.
+    Only drained can have a pre-link stage; starting can have an interrupted
+    removal. All other phases require their exact durable fence state.
+    """
+    root=capture_cutover_root(root);state=validate_capture_cutover(state)
+    require(read_capture_cutover(root)==state,'NFS capture cutover intent changed')
+    marker=root/'maintenance.inhibit';stage=capture_inhibitor_stage(root,state['operationId'])
+    body=b'homecloud-maintenance-v1\n';identity=state['inhibitorIdentity'];phase=state['phase']
+    if _nfs_profile_present(marker):
+        require(phase!='committing','NFS capture committing inhibitor must be absent')
+        found,links=nas_stage_file_identity(marker,body,operation=state['operationId'])
+        require(found==identity,'NFS capture inhibitor belongs to another operation')
+        if _nfs_profile_present(stage):
+            require(phase=='drained' and links==2 and nas_stage_file_identity(stage,body,operation=state['operationId'])==(identity,2),
+                    'NFS capture staged inhibitor differs')
+        else:
+            require(links==1,'NFS capture inhibitor has foreign links')
+            nas_verify_fence_file(marker,body,identity,operation=state['operationId'])
+    else:
+        if phase=='drained':
+            require(nas_stage_file_identity(stage,body,operation=state['operationId'])==(identity,1),
+                    'NFS capture drain inhibitor not proved')
+        else:
+            require(phase in ('starting','committing') and not _nfs_profile_present(stage),
+                    'NFS capture inhibitor disappeared during cutover')
+    return state
+
+
+def capture_persist_phase(root,state,next_state):
+    expected={'drained':'stopped','stopped':'published','published':'starting','starting':'committing'}
+    require(expected.get(state['phase'])==next_state['phase']
+            and all(next_state[k]==v for k,v in state.items() if k!='phase'),
+            'NFS capture cutover phase or immutable proof changed')
+    validate_capture_cutover(next_state);capture_verify_fence(root,state)
+    write_private_file(root/CAPTURE_CUTOVER_NAME,(canonical(next_state)+'\n').encode('ascii'),gid=ROOT_GID)
+    require(read_capture_cutover(root)==next_state,'NFS capture cutover phase not durable')
+    return next_state
+
+
+def capture_mark_stopped(root,state,retired,confirm_stopped):
+    require(state.get('phase')=='drained' and callable(confirm_stopped)
+            and validate_append_generation_receipt(retired)==dict(state['oldGeneration'],phase='retired'),
+            'NFS capture exact old retirement missing')
+    capture_verify_fence(root,state)
+    require(_nfs_profile_present(root/'maintenance.inhibit') and not _nfs_profile_present(capture_inhibitor_stage(root,state['operationId'])),
+            'NFS capture drain marker not fully published')
+    confirm_stopped()
+    return capture_persist_phase(root,state,dict(state,phase='stopped'))
+
+
+def capture_verify_publication(root,state,*,inner_required=False):
+    """Compare the complete inner receipt with the outer durable copy and
+    physical root-owned profile files. Never adopt an edited inner receipt.
+    """
+    validate_capture_cutover(state);receipt=state['publication'];base=root.parent
+    journal=base/EXTERNAL_NFS_CAPTURE_ACTIVATION_NAME
+    raw=_nfs_read_optional(journal,8192)
+    require((raw is None and not inner_required) or raw==(canonical(receipt)+'\n').encode('ascii'),
+            'NFS capture inner publication receipt changed')
+    snapshot=capture_activation_snapshot(base)
+    require(snapshot['active']==snapshot['pending'] and snapshot['active'] is not None
+            and _nfs_sha(snapshot['active'])==receipt['capability_sha256']
+            and _nfs_sha(snapshot['append'])==receipt['append_profile_sha256']
+            and _nfs_sha(snapshot['local'])==receipt['local_profile_sha256']
+            and _nfs_sha(snapshot['nfs'])==receipt['nfs_profile_sha256']
+            and _nfs_sha(snapshot['overlay'])==receipt['new_overlay_sha256'],
+            'NFS capture committed profile or overlay changed')
+    return journal,raw
+
+
+def capture_mark_published(root,state,receipt,confirm_stopped):
+    require(state.get('phase')=='stopped' and callable(confirm_stopped),'NFS capture publication requires stopped cutover')
+    next_state=dict(state,phase='published',publication=receipt)
+    capture_verify_fence(root,state);capture_verify_publication(root,next_state,inner_required=True)
+    confirm_stopped();capture_verify_publication(root,next_state,inner_required=True)
+    return capture_persist_phase(root,state,next_state)
+
+
+def capture_finish_publication(root,state):
+    require(state.get('phase')=='published','NFS capture journal retirement requires durable publication')
+    capture_verify_fence(root,state)
+    journal,raw=capture_verify_publication(root,state)
+    if raw is not None:journal.unlink();fsync_dir(journal.parent)
+    require(not _nfs_profile_present(journal),'NFS capture inner journal retirement incomplete')
+    capture_verify_fence(root,state);capture_verify_publication(root,state)
+
+
+def capture_complete_start_handoff(root,state):
+    require(state.get('phase')=='starting','NFS capture startup handoff requires exact starting phase')
+    capture_verify_fence(root,state);journal,_=capture_verify_publication(root,state)
+    require(not _nfs_profile_present(journal),'NFS capture inner journal must retire before start')
+    marker=root/'maintenance.inhibit'
+    if _nfs_profile_present(marker):
+        nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'],operation=state['operationId'])
+        marker.unlink();fsync_dir(root)
+    require(not _nfs_profile_present(marker),'NFS capture startup inhibitor remains')
+    capture_verify_fence(root,state)
+
+
+def capture_begin_start(root,state,confirm_stopped):
+    require(state.get('phase')=='published' and callable(confirm_stopped),'NFS capture startup requires published cutover')
+    capture_verify_fence(root,state);journal,_=capture_verify_publication(root,state)
+    require(not _nfs_profile_present(journal),'NFS capture inner journal must retire before start')
+    confirm_stopped()
+    starting=capture_persist_phase(root,state,dict(state,phase='starting'))
+    capture_complete_start_handoff(root,starting)
+    return starting
+
+
+def capture_mark_committing(root,state,generation,role_ids,confirm_ready):
+    require(state.get('phase')=='starting' and callable(confirm_ready),'NFS capture committing requires startup')
+    capture_verify_fence(root,state);journal,_=capture_verify_publication(root,state)
+    require(not _nfs_profile_present(journal) and not _nfs_profile_present(root/'maintenance.inhibit'),
+            'NFS capture startup handoff incomplete')
+    next_state=dict(state,phase='committing',newGeneration=generation,newRoleIds=role_ids)
+    validate_capture_cutover(next_state);confirm_ready()
+    return capture_persist_phase(root,state,next_state)
+
+
+def capture_verify_ready_runtime(config,deps,installed,project,proof,state):
+    root=CONFIG_PATH.parent/'maintenance';capture_verify_fence(root,state)
+    require(state['phase']=='committing' and installed['manifest_sha256']==state['manifestSha256']
+            and proof['manifest_sha256']==state['manifestSha256'] and project==state['project']==proof['project'],
+            'NFS capture ready generation differs from committing intent')
+    journal,_=capture_verify_publication(root,state)
+    require(not _nfs_profile_present(journal),'NFS capture inner journal remains at readiness')
+    binding=qualified_external_compose(config,installed);publication=state['publication']
+    require(external_binding_has_append(binding) and binding['authority_sha256']==publication['new_authority_sha256']
+            and binding['sha256']==publication['new_overlay_sha256'] and binding['ssd']==proof['upload']
+            and _nfs_sha(canonical(binding['ssd']).encode('ascii'))==publication['ssd_contract_sha256']
+            and {role:value['container_id'] for role,value in proof['containers'].items()}==state['newRoleIds'],
+            'NFS capture signed application projection or role identity differs')
+    ledger=append_ledger_directory();registered=append_ledger_read(ledger,'active.json')
+    observed=inspect_qualified_append_writer(config,deps,installed,project,binding)
+    require(registered==observed['receipt']==state['newGeneration'] and observed['stopped'] is False
+            and not _nfs_profile_present(ledger/'retirement.pending.json'),
+            'NFS capture new registered writer changed')
+    capture_verify_fence(root,state)
+
+
+def capture_retire_cutover(root,state,confirm_ready_edge):
+    require(state.get('phase')=='committing' and callable(confirm_ready_edge),'NFS capture cutover cannot retire before readiness')
+    capture_verify_fence(root,state);journal,_=capture_verify_publication(root,state)
+    require(not _nfs_profile_present(journal),'NFS capture inner journal remains')
+    confirm_ready_edge();capture_verify_fence(root,state);capture_verify_publication(root,state)
+    (root/CAPTURE_CUTOVER_NAME).unlink();fsync_dir(root)
+    require(read_capture_cutover(root) is None,'NFS capture cutover intent retirement incomplete')
 
 
 def capture_activation_snapshot(root):
@@ -14624,8 +14816,15 @@ def close_active_site_edge(config,deps,*,lock_fds=None):
     return True
 
 
-def require_site_edge_host_idle(lock_fds, *, nas_state=None):
-    verify_ssd_rollback_locks(lock_fds);assert_no_foreign_operation(**({"nas_state":nas_state} if nas_state is not None else {}))
+def require_site_edge_host_idle(lock_fds, *, nas_state=None, capture_state=None):
+    require(capture_state is None or (nas_state is None and type(capture_state) is dict and capture_state.get('phase')=='committing'),
+            'site edge NFS capture readiness requires exact committing intent')
+    verify_ssd_rollback_locks(lock_fds)
+    assert_no_foreign_operation(**({"nas_state":nas_state} if nas_state is not None else
+                                 {"capture_state":capture_state} if capture_state is not None else {}))
+    if capture_state is not None:
+        journal,_=capture_verify_publication(CONFIG_PATH.parent/'maintenance',capture_state)
+        require(not _nfs_profile_present(journal),'site edge NFS capture inner journal remains')
     require(not journal_exists() and not any(os.path.lexists(path) for path in (
         checkpoint_intent(),BASE_DIR/'status'/'archiving.json',site_edge_pending_path(),
     )), 'site edge host maintenance remains active')
@@ -14657,7 +14856,7 @@ def site_edge_verify_public_after_open(config,deps,edge):
 
 
 
-def open_active_site_edge(config,deps,lock_fds,*,nas_state=None):
+def open_active_site_edge(config,deps,lock_fds,*,nas_state=None,capture_state=None):
     """Open the host READY gate only for exact signed, healthy current boot.
 
     Manual closure is independent at the outer request gate; the host never
@@ -14665,7 +14864,8 @@ def open_active_site_edge(config,deps,lock_fds,*,nas_state=None):
     """
     edge=qualified_active_site_edge(config,deps=deps)
     if edge is None: return False
-    require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state} if nas_state is not None else {}))
+    require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state,"capture_state":capture_state} if capture_state is not None else
+                                           {"nas_state":nas_state} if nas_state is not None else {}))
     installed,payload=read_installed_lock()
     require(edge['installed']==installed and verify_local_deployment(config,deps,load_public_key())==(installed,payload),
             'site edge installed authority differs from active application')
@@ -14678,13 +14878,16 @@ def open_active_site_edge(config,deps,lock_fds,*,nas_state=None):
     proof=qualify_upload_runtime(config,deps,installed,project)
     require(proof['manifest_sha256']==manifest and proof['runtime_sha256']==runtime_hash,
             'site edge application health differs from generation')
+    if capture_state is not None:capture_verify_ready_runtime(config,deps,installed,project,proof,capture_state)
     verify_database_migrations(config,deps,installed)
     site_edge_private_probe(edge['private'],config['public_host'])
     require(qualify_upload_runtime(config,deps,installed,project)==proof
             and read_installed_lock()==(installed,payload)
             and qualified_active_site_edge(config,deps=deps)==edge,
             'site edge signed application authority changed during health check')
-    require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state} if nas_state is not None else {}))
+    if capture_state is not None:capture_verify_ready_runtime(config,deps,installed,project,proof,capture_state)
+    require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state,"capture_state":capture_state} if capture_state is not None else
+                                           {"nas_state":nas_state} if nas_state is not None else {}))
     require(handler.outer_if_present(intent,edge)['Id']==identity
             and handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
             'site edge active boot changed during private smoke')
@@ -14702,7 +14905,11 @@ def open_active_site_edge(config,deps,lock_fds,*,nas_state=None):
                 and handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
                 'site edge READY generation or boot differs')
         site_edge_verify_public_after_open(config,deps,edge)
-        require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state} if nas_state is not None else {}))
+        if capture_state is not None:
+            require(qualify_upload_runtime(config,deps,installed,project)==proof,'NFS capture ready application changed after edge open')
+            capture_verify_ready_runtime(config,deps,installed,project,proof,capture_state)
+        require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state,"capture_state":capture_state} if capture_state is not None else
+                                           {"nas_state":nas_state} if nas_state is not None else {}))
     except (Refusal,OSError,subprocess.SubprocessError):
         # If the boot already changed, its independent startup closes READY.
         # Never pass a fresh unverified nonce in a failed readiness operation.

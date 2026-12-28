@@ -463,6 +463,114 @@ class CaptureActivationStateTests(unittest.TestCase):
         self.assertEqual(marker.read_bytes(),b'foreign');self.assertEqual(w.read_capture_cutover(root),state)
         self.assertGreaterEqual(confirm.call_count,2)
 
+    def begin_cutover_fixture(self):
+        root=self.root/'maintenance';root.mkdir(mode=0o711);root.chmod(0o711)
+        roles={name:digit*64 for name,digit in (('db','1'),('backend','2'),('frontend','3'),('ingress','4'))}
+        state=w.begin_capture_cutover(root,self.old,self.manifest,self.inventory,'fixture',dict(self.proof,phase='active'),roles,lambda:None)
+        return root,state
+
+    def test_cutover_durable_stopped_publish_start_and_commit_recovery(self):
+        root,state=self.begin_cutover_fixture()
+        stopped=mock.Mock()
+        with self.assertRaises(w.Refusal):w.capture_mark_stopped(root,state,dict(self.proof,containerId='f'*64),stopped)
+        self.assertEqual(w.read_capture_cutover(root),state)
+        state=w.capture_mark_stopped(root,state,self.proof,stopped)
+        self.assertEqual(state['phase'],'stopped')
+        receipt=self.publish()
+        with self.assertRaises(w.Refusal):w.capture_mark_published(root,state,dict(receipt,new_authority_sha256='e'*64),stopped)
+        state=w.capture_mark_published(root,state,receipt,stopped)
+        self.assertEqual(state['phase'],'published')
+        self.assertTrue(self.journal.exists())
+        # Power loss after removal has an exact outer copy of the receipt.
+        w.capture_finish_publication(root,state)
+        self.assertFalse(self.journal.exists());w.capture_finish_publication(root,state)
+        marker=root/'maintenance.inhibit'
+        with mock.patch.object(w.Path,'unlink',side_effect=OSError('synthetic crash before inhibitor unlink')):
+            with self.assertRaises(OSError):w.capture_begin_start(root,state,stopped)
+        state=w.read_capture_cutover(root)
+        self.assertEqual(state['phase'],'starting');self.assertTrue(marker.exists())
+        w.capture_complete_start_handoff(root,state);w.capture_complete_start_handoff(root,state)
+        self.assertFalse(marker.exists());self.assertEqual(w.read_capture_cutover(root),state)
+        new=dict(self.proof,phase='active',generationId='33333333-3333-4333-8333-333333333333',
+                 containerId='e'*64,cgroup='/docker/'+'e'*64,authoritySha256=self.new['authority_sha256'])
+        roles=dict(state['roleIds'],backend='5'*64)
+        with self.assertRaises(w.Refusal):w.capture_mark_committing(root,state,dict(new,authoritySha256='f'*64),roles,stopped)
+        state=w.capture_mark_committing(root,state,new,roles,stopped)
+        self.assertEqual(state['phase'],'committing')
+        edge=mock.Mock(side_effect=w.Refusal('edge is closed'))
+        with self.assertRaises(w.Refusal):w.capture_retire_cutover(root,state,edge)
+        self.assertEqual(w.read_capture_cutover(root),state)
+        edge.side_effect=None
+        w.capture_retire_cutover(root,state,edge)
+        self.assertIsNone(w.read_capture_cutover(root))
+
+    def test_capture_fence_bypass_is_exact_and_foreign_marker_refused(self):
+        root,state=self.begin_cutover_fixture();marker=root/'maintenance.inhibit'
+        with mock.patch.object(w,'CONFIG_PATH',self.root/'update-config.json'),mock.patch.object(w,'verify_deployment_parents'),mock.patch.object(w,'verify_deployment_directory'),mock.patch.object(w,'nas_read_state',return_value=None):
+            with self.assertRaises(w.Refusal):w.assert_no_foreign_operation()
+            w.assert_no_foreign_operation(capture_state=state)
+            with self.assertRaises(w.Refusal):w.assert_no_foreign_operation(capture_state=dict(state,manifestSha256='e'*64))
+            with self.assertRaises(w.Refusal):w.assert_no_foreign_operation(capture_state=state,allow_nfs_activation=True)
+            with self.assertRaises(w.Refusal):w.assert_no_foreign_operation(capture_state=state,nas_state={})
+            marker.unlink();marker.write_bytes(b'foreign');marker.chmod(0o600)
+            with self.assertRaises(w.Refusal):w.assert_no_foreign_operation(capture_state=state)
+            self.assertEqual(marker.read_bytes(),b'foreign')
+
+    def test_outer_publication_refuses_edited_receipt_or_profile_and_start_has_own_marker(self):
+        root,state=self.begin_cutover_fixture()
+        state=w.capture_mark_stopped(root,state,self.proof,lambda:None)
+        receipt=self.publish()
+        state=w.capture_mark_published(root,state,receipt,lambda:None)
+        self.journal.write_bytes(b'foreign')
+        with self.assertRaises(w.Refusal):w.capture_finish_publication(root,state)
+        self.assertTrue(self.journal.exists())
+        self.journal.write_bytes((w.canonical(receipt)+'\n').encode('ascii'))
+        w.capture_finish_publication(root,state)
+        self.overlay.write_bytes(b'foreign')
+        with self.assertRaises(w.Refusal):w.capture_begin_start(root,state,lambda:None)
+        self.assertEqual(w.read_capture_cutover(root),state)
+        self.overlay.write_bytes(self.new['payload'])
+        marker=root/'maintenance.inhibit';marker.unlink();marker.write_bytes(b'foreign');marker.chmod(0o600)
+        with self.assertRaises(w.Refusal):w.capture_begin_start(root,state,lambda:None)
+        self.assertEqual(marker.read_bytes(),b'foreign')
+        self.assertEqual(w.read_capture_cutover(root),state)
+
+    def test_capture_site_edge_allows_only_committing_exact_runtime(self):
+        root,state=self.begin_cutover_fixture()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(w,'CONFIG_PATH',self.root/'update-config.json'))
+            stack.enter_context(mock.patch.object(w,'verify_deployment_parents'))
+            stack.enter_context(mock.patch.object(w,'verify_deployment_directory'))
+            stack.enter_context(mock.patch.object(w,'verify_ssd_rollback_locks'))
+            stack.enter_context(mock.patch.object(w,'journal_exists',return_value=False))
+            stack.enter_context(mock.patch.object(w,'BASE_DIR',self.root/'base'))
+            stack.enter_context(mock.patch.object(w,'checkpoint_intent',return_value=self.root/'absent'))
+            with self.assertRaises(w.Refusal):w.require_site_edge_host_idle((1,2),capture_state=state)
+            state=w.capture_mark_stopped(root,state,self.proof,lambda:None)
+            state=w.capture_mark_published(root,state,self.publish(),lambda:None)
+            w.capture_finish_publication(root,state)
+            state=w.capture_begin_start(root,state,lambda:None)
+            with self.assertRaises(w.Refusal):w.require_site_edge_host_idle((1,2),capture_state=state)
+            new=dict(self.proof,phase='active',generationId='33333333-3333-4333-8333-333333333333',
+                     containerId='e'*64,cgroup='/docker/'+'e'*64,authoritySha256=self.new['authority_sha256'])
+            roles=dict(state['roleIds'],backend='5'*64)
+            state=w.capture_mark_committing(root,state,new,roles,lambda:None)
+            w.require_site_edge_host_idle((1,2),capture_state=state)
+            proof={'manifest_sha256':self.manifest,'project':'fixture','containers':{r:{'container_id':cid} for r,cid in roles.items()},'upload':self.new['ssd']}
+            stack.enter_context(mock.patch.object(w,'qualified_external_compose',return_value=self.new))
+            stack.enter_context(mock.patch.object(w,'append_ledger_directory',return_value=self.root/'ledger'))
+            ledger=stack.enter_context(mock.patch.object(w,'append_ledger_read',return_value=new))
+            inspect=stack.enter_context(mock.patch.object(w,'inspect_qualified_append_writer',return_value={'receipt':new,'stopped':False}))
+            installed={'manifest_sha256':self.manifest}
+            w.capture_verify_ready_runtime({},object(),installed,'fixture',proof,state)
+            wrong=dict(proof,containers={**proof['containers'],'backend':{'container_id':'f'*64}})
+            with self.assertRaises(w.Refusal):w.capture_verify_ready_runtime({},object(),installed,'fixture',wrong,state)
+            inspect.return_value={'receipt':dict(new,generationId='44444444-4444-4444-8444-444444444444'),'stopped':False}
+            with self.assertRaises(w.Refusal):w.capture_verify_ready_runtime({},object(),installed,'fixture',proof,state)
+            ledger.return_value=None
+            with self.assertRaises(w.Refusal):w.capture_verify_ready_runtime({},object(),installed,'fixture',proof,state)
+            with self.assertRaises(w.Refusal):w.require_site_edge_host_idle((1,2),capture_state=state,nas_state={})
+
     def test_partial_never_accepts_foreign_receipt_or_unjournaled_overlay(self):
         self.active.write_bytes(self.capability);self.overlay.write_bytes(self.new['payload'])
         with mock.patch.object(w,'write_private_file') as write:
