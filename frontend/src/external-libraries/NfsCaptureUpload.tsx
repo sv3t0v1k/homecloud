@@ -6,6 +6,7 @@ import { useExternalTransferStatus } from '../files/externalTransferStatus'
 import { formatUploadSpeed } from '../files/uploadSpeed'
 import { formatBytes } from '../ui/formatBytes'
 import { createNfsCaptureClient, captureTerminal, type NfsCaptureReceipt, type NfsCaptureState } from './nfsCaptureClient'
+import { rememberNfsCaptureTarget } from './nfsCaptureTargets'
 
 type Props={path:string;onUploaded():void;onBusyChange?(busy:boolean):void}
 const text:Record<NfsCaptureState,string>={
@@ -59,7 +60,7 @@ export function NfsCaptureUploadForm({ownerId,path,onUploaded,onBusyChange}:Prop
   function submit(e:FormEvent<HTMLFormElement>){
     e.preventDefault();if(!file||busy)return;const picked=file;const id=receipt?.operationId??crypto.randomUUID()
     void run(async(c,signal)=>{
-      remember(id);setPhase('Проверяем исходный файл…');const reserved=await c.reserve(id,picked);if(!isCurrent(signal))return;show(reserved)
+      rememberNfsCaptureTarget(ownerId,path);remember(id);setPhase('Проверяем исходный файл…');const reserved=await c.reserve(id,picked);if(!isCurrent(signal))return;show(reserved)
       const baseline=Number(reserved.confirmedBytes),start=performance.now();setPhase('Передаём части на NAS…')
       await c.continue(reserved,picked,next=>{if(!isCurrent(signal))return;const elapsed=performance.now()-start,bytes=Number(next.confirmedBytes)-baseline;if(elapsed>0&&bytes>0)setSpeed(bytes*1000/elapsed);show(next)})
     })

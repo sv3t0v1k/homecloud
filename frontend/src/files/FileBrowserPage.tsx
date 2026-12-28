@@ -1,3 +1,4 @@
+import { NfsCaptureCenter } from '../external-libraries/NfsCaptureCenter'
 import { externalTransfers } from './externalTransferStatus'
 import { CollectionDialog } from '../ui/CollectionDialog'
 import { downloadHandoffs } from './transferHandoffs'
@@ -1567,7 +1568,7 @@ export function TransferLauncher({ onOpen, compact = false }: { onOpen(): void; 
   </button>
 }
 
-export function TransferCenter({ onClose }: { onClose(): void }) {
+export function TransferCenter({ onClose, ownerId }: { onClose(): void; ownerId?: number }) {
   const queue = useContext(UploadQueueContext)
   if (!queue) throw new Error('Transfer center requires an upload queue')
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
@@ -1596,6 +1597,7 @@ export function TransferCenter({ onClose }: { onClose(): void }) {
         {handoffs.length > 0 && <><ul>{handoffs.map(item => <li key={item.id}><Icon name="download"/><strong>{item.name}</strong><span>Передано браузеру</span></li>)}</ul><button className="button button--ghost" type="button" onClick={() => downloadHandoffs.clear()}>Очистить список скачиваний</button></>}
       </section>
       {external.length > 0 && <section className="transfer-downloads" aria-label="Внешние операции"><h3>Внешние операции</h3><ul>{external.map((operation, index) => <li key={index}><Icon name="server"/><strong>{operation.label}</strong><span>В работе в открытом окне</span></li>)}</ul></section>}
+      {ownerId && <NfsCaptureCenter key={ownerId} ownerId={String(ownerId)} />}
       <p className="muted transfer-external-note">Операции внешних библиотек проверяются в их собственных окнах. Переход на другую страницу может прервать передачу.</p>
     </div>
   </CollectionDialog>

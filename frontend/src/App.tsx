@@ -160,7 +160,7 @@ function FileBrowserLayout() {
       {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}
       {collection === "activity" ? <ActivityPage onClose={() => setCollection(null)} /> : null}
       {collection === "favorites" ? <FavoritesPage onClose={() => setCollection(null)} /> : null}
-      {collection === "transfers" ? <TransferCenter onClose={() => setCollection(null)} /> : null}
+      {collection === "transfers" ? <TransferCenter ownerId={session.user?.id} onClose={() => setCollection(null)} /> : null}
       {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} onLibrariesChanged={() => setLibraryRevision(value => value + 1)} /> : null}
       <HolidayDecorAuto />
     </div>
