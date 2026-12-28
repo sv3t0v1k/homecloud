@@ -705,6 +705,57 @@ postgres("Admin users real PostgreSQL HTTP contract", () => {
     expect(deletePhysicalFile).not.toHaveBeenCalledWith(foreign.file.storagePath);
   });
 
+  it.each([
+    ["GET", false], ["POST", false], ["GET", true], ["POST", true],
+  ] as const)("rechecks admin %s private grants after family logout (legacy=%s)", async (method, legacy) => {
+    const { user, file } = await alternativeAccessFixture(`private-family-${method.toLowerCase()}-${legacy}@example.test`);
+    const id = await grant(user.id, ordinary.id, file.id);
+    // Keep the main admin family's credentials unaffected.
+    const extra = await login(administrator.email);
+    const jwt = app.get(JwtService);
+    const family = (jwt.decode(extra.accessToken) as { sid: string }).sid;
+    const token = legacy ? jwt.sign({ sub:administrator.id,email:administrator.email,sv:"1",tokenUse:"access" },{expiresIn:60}) : extra.accessToken;
+    const runner = db.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    let pending: Promise<request.Response> | undefined;
+    deletePhysicalFile.mockClear();
+    try {
+      await runner.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [administrator.id]);
+      const endpoint = `${ENDPOINT}/${user.id}/private-shares`;
+      const auth = { Authorization: `Bearer ${token}` };
+      pending = (method === "GET" ? request(app.getHttpServer()).get(endpoint).set(auth) :
+        request(app.getHttpServer()).post(`${endpoint}/revoke-all`).set(auth).send({ confirmationEmail:user.email }))
+        .then(response => response);
+      const deadline = Date.now()+10000;
+      let waiting = false;
+      while (Date.now() < deadline) {
+        const [row] = await adminConnection.query(`SELECT count(*)::int AS count FROM pg_stat_activity
+          WHERE application_name=$1 AND wait_event_type='Lock' AND query ILIKE $2`,
+          [schema,method === "GET" ? "%FOR SHARE%" : "%FOR UPDATE%"]);
+        if (row.count > 0) { waiting=true; break; }
+        await new Promise(resolve => setTimeout(resolve,25));
+      }
+      // The JWT guard already succeeded; the service is at admission lock.
+      expect(waiting).toBe(true);
+      if (legacy) await runner.manager.update(UserEntity, { id:administrator.id }, { legacyAccessRevoked:true });
+      else await runner.manager.update(RefreshTokenEntity, { userId:administrator.id, authFamilyId:family, revoked:false }, { revoked:true, revokedAt:new Date() });
+      await runner.commitTransaction();
+      const response = await pending;
+      expect(response.status).toBe(401);
+      expect(response.body.code).toBe("UNAUTHORIZED");
+      expect((await db.query('SELECT "revokedAt" FROM private_share_grants WHERE id=$1',[id]))[0].revokedAt).toBeNull();
+      expect(await db.getRepository(UserEntity).findOneByOrFail({id:administrator.id})).toMatchObject({sessionVersion:"1"});
+      expect(deletePhysicalFile).not.toHaveBeenCalled();
+      await get(endpoint,adminToken).then(response => expect(response.status).toBe(200));
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      if (pending) await pending;
+      await runner.release();
+      if (legacy) await db.getRepository(UserEntity).update(administrator.id,{legacyAccessRevoked:false});
+    }
+  },30000);
+
   it("waits behind grant creation and observes its commit before cleanup", async () => {
     const { user, file } = await alternativeAccessFixture("private-race-owner@example.test");
     const runner = db.createQueryRunner();

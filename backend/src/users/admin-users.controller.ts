@@ -104,7 +104,7 @@ export class AdminUsersController {
   @Header("Cache-Control", "private, no-store")
   async privateShareSummary(@Req() request: AuthenticatedRequest) {
     return this.deletion.privateShareSummary(
-      { userId: request.user.userId, sessionVersion: request.user.sessionVersion },
+      { userId: request.user.userId, sessionVersion: request.user.sessionVersion, authFamilyId:request.user.authFamilyId },
       request.params.id,
     );
   }
@@ -113,7 +113,7 @@ export class AdminUsersController {
   @Header("Cache-Control", "private, no-store")
   async revokeOutgoingPrivateShares(@Req() request: AuthenticatedRequest) {
     return this.deletion.revokeOutgoingPrivateShares(
-      { userId: request.user.userId, sessionVersion: request.user.sessionVersion },
+      { userId: request.user.userId, sessionVersion: request.user.sessionVersion, authFamilyId:request.user.authFamilyId },
       request.params.id,
       request.body,
     );

@@ -8,6 +8,7 @@ import {
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { DataSource, EntityManager } from "typeorm";
 
@@ -25,12 +26,16 @@ import {
   UploadWorkspaceResolver,
 } from "../uploads/upload-workspace";
 import { StorageService } from "../storage/storage.service";
+import { hasActiveAuthFamily } from "../auth/auth-family";
 import { lockSessionUser, revokeLockedUserSessions } from "../auth/session-revocation";
 import { lockAdminTransactions } from "./admin-transaction-lock";
-import { assertAdminActor, AdminActor, authorizeAdminAccess, validateActorIdentity } from "./admin-users-read.service";
+import { assertAdminActor, AdminActor, validateActorIdentity } from "./admin-users-read.service";
 import { parseAdminUserId, parseAdminPrivateShareRevocation } from "./dtos/admin-user.dto";
 import { normalizeUserEmail } from "./user-email";
 import { revokeAlternativeUserAccess } from "./account-access-revocation";
+
+// New private-access admin actions use the current verified JWT family.
+type AdminPrivateShareActor = AdminActor & { authFamilyId?: string };
 
 export interface AdminUserDeletionResult {
   deleted: true;
@@ -60,9 +65,19 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
 
   // Count includes every unrevoked outgoing grant, including temporarily
   // hidden or inactive targets. The administrator receives no file metadata.
-  async privateShareSummary(actor: AdminActor, rawId: unknown): Promise<{ activeOutgoing: number }> {
+  async privateShareSummary(actor: AdminPrivateShareActor, rawId: unknown): Promise<{ activeOutgoing: number }> {
     return this.database.transaction("READ COMMITTED", async manager => {
-      await authorizeAdminAccess(manager, actor);
+      validateActorIdentity(actor);
+      // The JWT guard precedes transaction admission. Hold the same shared
+      // user lock that logout/session revocation takes exclusively; recheck
+      // both the current role/version and the particular access family.
+      const current = await manager.findOne(UserEntity, {
+        select: { id:true, role:true, isActive:true, sessionVersion:true, legacyAccessRevoked:true },
+        where: { id:actor.userId },
+        lock: { mode:"pessimistic_read" },
+      });
+      assertAdminActor(actor,current);
+      await this.assertPrivateShareFamily(manager,actor,current!);
       const id = parseAdminUserId(rawId);
       const [row] = await manager.query(
         `SELECT (SELECT count(*)::int FROM private_share_grants
@@ -74,7 +89,7 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
   }
 
   // This is an independent, explicitly confirmed revocation, never deletion.
-  async revokeOutgoingPrivateShares(actor: AdminActor, rawId: unknown, rawBody: unknown): Promise<{ revokedCount: number }> {
+  async revokeOutgoingPrivateShares(actor: AdminPrivateShareActor, rawId: unknown, rawBody: unknown): Promise<{ revokedCount: number }> {
     validateActorIdentity(actor);
     // Reject ordinary users before acquiring the global administrative lock.
     const current = await this.database.manager.findOne(UserEntity, {
@@ -87,6 +102,7 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
     return this.database.transaction("READ COMMITTED", async manager => {
       await lockAdminTransactions(manager);
       const locked = await this.lockUsers(manager, actor, id);
+      await this.assertPrivateShareFamily(manager, actor, locked.get(actor.userId)!);
       const target = locked.get(id);
       if (!target) throw new NotFoundException({ code: "USER_NOT_FOUND", message: "User not found" });
       if (await normalizeUserEmail(manager, confirmation) !== target.email) {
@@ -102,6 +118,16 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
          ) SELECT count(*)::int AS "revokedCount" FROM revoked`, [id]);
       return { revokedCount: result.revokedCount };
     });
+  }
+
+  // Caller already revalidated the admin account under the user-row lock.
+  // Never authorize a revoked individual auth family just because account
+  // sessionVersion has not changed; legacy JWTs have their own cutoff flag.
+  private async assertPrivateShareFamily(manager: EntityManager, actor: AdminPrivateShareActor, user: Pick<UserEntity,"legacyAccessRevoked">): Promise<void> {
+    const active = actor.authFamilyId === undefined
+      ? user.legacyAccessRevoked === false
+      : await hasActiveAuthFamily(manager, actor.userId, actor.authFamilyId);
+    if (!active) throw new UnauthorizedException({ code: "UNAUTHORIZED", message: "Unauthorized" });
   }
 
   private async lockUsers(manager: EntityManager, actor: AdminActor, id: number): Promise<Map<number, UserEntity>> {
