@@ -74,12 +74,14 @@ pg("Private read grants — HTTP + PG16 + secure original FD",()=>{
   const read=(route:string,cookie?:string)=>{const req=request(app.getHttpServer()).get(route);return cookie?req.set("Cookie",cookie):req};
   async function session(purpose="download"){
     const response=await prepare(purpose).expect(200);
-    expect(response.body.contentPath).toBe(prefix().replace('/api/v1','')+"/"+response.body.sessionId+"/content");
+    const alias=`/uploads/session/hc-private-v1-${grantId}.1.${response.body.sessionId}`;
+    expect(response.body.contentPath).toBe(alias+"/complete");
     const cookies=response.headers["set-cookie"] as unknown as string[];
     expect(cookies[0]).toContain("HttpOnly");expect(cookies[0]).toContain("SameSite=Strict");
+    expect(cookies[0]).toContain("Path=/api/v1"+alias+";");
     const cookie=cookies[0].split(";")[0];
     expect(JSON.stringify(response.body)).not.toContain(cookie.split("=")[1]);
-    return {route:"/api/v1"+response.body.contentPath,cookie};
+    return {route:prefix()+"/"+response.body.sessionId+"/content",cookie,alias:"/api/v1"+alias};
   }
   it("uses native attachment and private cookies, exact SHA, HEAD/range and no copied-URL access",async()=>{
     const s=await session();
@@ -121,9 +123,11 @@ pg("Private read grants — HTTP + PG16 + secure original FD",()=>{
     const result=await read(text.route,text.cookie).expect(200);
     expect(result.headers["content-type"]).toMatch(/^text\/plain/);
     expect(result.text).toBe("<b>literal</b>\n");
-    await request(app.getHttpServer()).post(text.route.replace("/content","/renew")).set("Authorization","2").set("Cookie",text.cookie).expect(200);
+    const renewed=await request(app.getHttpServer()).post(text.route.replace("/content","/renew")).set("Authorization","2").set("Cookie",text.cookie).expect(200);
+    expect(renewed.headers["set-cookie"][0]).toContain("Path="+text.alias+";");
     await request(app.getHttpServer()).post(text.route.replace("/content","/renew")).set("Authorization","3").set("Cookie",text.cookie).expect(404);
-    await request(app.getHttpServer()).delete(text.route.replace("/content","/session")).set("Authorization","2").set("Cookie",text.cookie).expect(204);
+    const closed=await request(app.getHttpServer()).delete(text.route.replace("/content","/session")).set("Authorization","2").set("Cookie",text.cookie).expect(204);
+    expect(closed.headers["set-cookie"][0]).toContain("Path="+text.alias+";");
     await read(text.route,text.cookie).expect(404);
     const pdf="%PDF-1.7\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\nstartxref\n9\n%%EOF\n";
     fs.writeFileSync(filename,pdf);

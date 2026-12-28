@@ -17,7 +17,7 @@ export type PrivateReadSession={id:string;grantId:string;fileId:number;actor:Use
 const missing=()=>new NotFoundException("Private read unavailable");
 const tooMany=()=>new HttpException("Too many private read sessions",429);
 const digest=(token:string)=>createHash("sha256").update(token).digest();
-export const privateSessionPath=(grantId:string,fileId:number,id:string)=>`/private-shares/${grantId}/files/${fileId}/${id}`;
+export const privateSessionPath=(grantId:string,fileId:number,id:string)=>`/uploads/session/hc-private-v1-${grantId}.${fileId}.${id}`;
 
 @Injectable()
 export class PrivateReadService implements OnModuleDestroy {
@@ -151,7 +151,7 @@ export class PrivateReadService implements OnModuleDestroy {
         const id=randomUUID(),token=randomBytes(32).toString("hex"),ttl=purpose==="preview"?PREVIEW_TTL:DOWNLOAD_TTL;
         const session:PrivateReadSession={id,grantId,fileId,actor:{userId:actor.userId,email:"",sessionVersion:actor.sessionVersion,authFamilyId:actor.authFamilyId},purpose,tokenHash:digest(token),identity:before.identity,name:file.name,mimeType,size,previewKind,truncated,derivative,expires:performance.now()+ttl,published:false,activeReads:0,activeNativeGets:0,nativeGetFailed:false};
         reservedId=id;this.sessions.set(id,session);this.derivativeBytes+=derivative?.length??0;
-        return {id,token,ttl,metadata:{sessionId:id,name:file.name,mimeType,size,contentPath:privateSessionPath(grantId,fileId,id)+"/content",expiresInSeconds:ttl/1000,...(purpose==="preview"?{previewKind,truncated}:{})}};
+        return {id,token,ttl,metadata:{sessionId:id,name:file.name,mimeType,size,contentPath:privateSessionPath(grantId,fileId,id)+"/complete",expiresInSeconds:ttl/1000,...(purpose==="preview"?{previewKind,truncated}:{})}};
       });
       // A reservation counts toward all limits, but credentials are usable
       // only once the database admission transaction really committed.

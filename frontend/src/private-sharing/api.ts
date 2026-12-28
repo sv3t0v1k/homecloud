@@ -1,3 +1,4 @@
+import { privateReadTransportPath } from "../files/privateReadTransportPath"
 import { apiRequest } from '../api/client'
 import { tokenStorage } from '../auth/tokenStorage'
 import { nativeDownloadUrl } from '../files/download'
@@ -34,7 +35,7 @@ export async function downloadPrivate(item:PrivateShareItem,signal:AbortSignal){
   nativeDownloadUrl(root+'/prepare')
   const result=await apiRequest<{sessionId:string;contentPath:string}>({method:'POST',url:root+'/prepare',data:{purpose:'download'},withCredentials:true,signal,ownerGenerationUsed:owner,timeout:15_000})
   if(signal.aborted||owner!==tokenStorage.getOwnerGeneration())throw new DOMException('Download aborted','AbortError')
-  if(!isGrantId(result.sessionId)||result.contentPath!==`${root}/${result.sessionId}/content`)throw new Error('Invalid download path')
+  if(!isGrantId(result.sessionId)||result.contentPath!==`${privateReadTransportPath(item.id,item.fileId,result.sessionId)}/complete`)throw new Error('Invalid download path')
   const anchor=document.createElement('a');anchor.href=nativeDownloadUrl(result.contentPath);anchor.rel='noreferrer';anchor.style.display='none';document.body.append(anchor)
   try{anchor.click()}finally{anchor.remove()}
   downloadHandoffs.record(item.name,owner)

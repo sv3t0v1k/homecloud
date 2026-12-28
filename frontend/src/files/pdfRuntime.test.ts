@@ -177,7 +177,7 @@ describe('PDF viewer runtime', () => {
 
   it('accepts a grant-bound PDF range path only for the exact private scope', async () => {
     const grantId='c0d0e0f0-1234-4abc-8def-123456789abc'
-    const contentUrl=new URL(`/api/v1/private-shares/${grantId}/files/42/${SESSION}/content`,window.location.origin).href
+    const contentUrl=new URL(`/api/v1/uploads/session/hc-private-v1-${grantId}.42.${SESSION}/complete`,window.location.origin).href
     const scoped={...fixture({contentUrl}),privateGrantId:grantId,privateFileId:42,previewKind:'office' as const}
     const handle=createPdfDocument(scoped);await handle.ready;handle.close();await flush()
     expect(()=>createPdfDocument({...scoped,privateFileId:43})).toThrow(TypeError)
