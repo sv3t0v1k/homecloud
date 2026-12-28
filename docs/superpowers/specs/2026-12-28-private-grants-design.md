@@ -20,6 +20,22 @@
 - API namespace /private-shares, owner scoped list/create/revoke; recipient incoming + children вводит grantId и folderId (не произвольный путь). Бounded pagination/filter, cross-account 404, no raw storage paths/content tokens. Exact recipient lookup использует normalizeUserEmail authoritative DB; no general directory. Grant id не bearer secret. API contracts описаны ниже в implementation plan.
 - Изоляция frontend: все запросы owner-generation scoped; отмена и очистка списка/preview при logout/session switch, никакого owner-scoped recent/favorites/share history для recipient. Caching no-store. Длинные имена, empty/error/revoked/expired, no overflow 320/390/620/1360; фокус и reduced motion.
 
+## Полное ручное восстановление архивной БД
+
+Владелец 28.12.2026 12:44 UTC+10 выбрал восстановление полного состояния
+прав как в копии, с обязательным предупреждением и без автоматического
+отзыва личных доступов. Предупреждение: «Восстановление вернёт состояние прав и публичных ссылок на момент копии. Доступы и ссылки, отозванные после создания копии, могут снова стать действующими. После восстановления проверьте выданные права.».
+Подписанный CLI требует `--acknowledge-access-restore` исключительно
+перед фактическим `recovery-restore`, иначе отказывает до admission;
+stderr не изменяет машинный JSON stdout. Изолированные проверки,
+резервная копия, штатное обновление и связанные с ними данные неизменны.
+Активные в снимке и отозванные в снимке grant rows восстанавливаются
+буквально, в пределах существующего точного совместимого signed schema
+gate; права, отозванные после этого снимка, могут вернуться. Не расширять
+политику публичных ссылок, сессий или независимого внешнего гостевого
+журнала. После восстановления оператор проверяет права и явно отзывает
+ненужные.
+
 ## Приёмка
 
 TDD RED/GREEN для migration + access/grant/revoke/folder boundaries/direct navigation/stream+session/revocation/disable/account-delete, exact-email and rate limits on PG16/ext4. Удаление аккаунта с грантами даёт явный конфликт. Сверка schema restore old/current/actual dump-replay и tamper refusal. Full backend and frontend lint/build/test, независимый security+functional review; browser with synthetic owner/recipient/third account at 4 widths, native download/preview and denied cross-account observed. Обычная signed TEST qualification только после отдельного согласования выкладки; не трогать PROD.

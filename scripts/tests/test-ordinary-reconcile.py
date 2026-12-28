@@ -152,6 +152,24 @@ class NativeQuarantine(unittest.TestCase):
             read_users integer[]);
           CREATE TABLE external_library_links(id integer primary key, can_deposit boolean, revoked_at timestamptz,
             expires_at timestamptz, deposit_resume_at timestamptz NOT NULL);
+          CREATE TABLE users(id integer primary key);
+          CREATE TABLE files(id integer primary key,"userId" integer REFERENCES users(id));
+          CREATE TABLE private_share_grants(id uuid PRIMARY KEY,
+            "ownerUserId" integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            "recipientUserId" integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            "targetFileId" integer NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+            "createdAt" timestamptz NOT NULL DEFAULT clock_timestamp(), "revokedAt" timestamptz,
+            CHECK ("ownerUserId" <> "recipientUserId"),
+            CHECK ("revokedAt" IS NULL OR "revokedAt" >= "createdAt"));
+          CREATE UNIQUE INDEX private_share_grants_active_unique ON private_share_grants
+            ("ownerUserId","recipientUserId","targetFileId") WHERE "revokedAt" IS NULL;
+          CREATE TABLE share_links(id integer primary key,"isActive" boolean);
+          INSERT INTO users VALUES (1),(2);
+          INSERT INTO files VALUES (17,1);
+          INSERT INTO private_share_grants VALUES
+            ('11111111-2222-4333-8444-666666666661',1,2,17,'2026-01-01 00:00:00+00',NULL),
+            ('11111111-2222-4333-8444-666666666662',1,2,17,'2026-01-01 00:00:00+00','2026-01-02 00:00:00+00');
+          INSERT INTO share_links VALUES (1,true),(2,false);
           CREATE TABLE guest_registry_fixture(id integer primary key, journal text);
           INSERT INTO refresh_tokens VALUES (1,'old-family'),(2,NULL);
           INSERT INTO external_libraries VALUES
@@ -186,6 +204,25 @@ class NativeQuarantine(unittest.TestCase):
 
     def proves(self, expression):
         self.sql("DO $$ BEGIN IF NOT ("+expression+") THEN RAISE EXCEPTION 'fixture mismatch'; END IF; END $$")
+
+    def test_manual_restore_safety_quarantine_preserves_archived_private_grants_and_public_links(self):
+        # The operator explicitly accepts the full historical access state.
+        # Existing external delivery/auth-family quarantine is a separate policy.
+        for _ in range(2):
+            self.sql(reconcile.ORDINARY_RESTORE_QUARANTINE_SQL)
+            self.proves("""(SELECT count(*) FROM private_share_grants)=2
+              AND EXISTS(SELECT 1 FROM private_share_grants WHERE id='11111111-2222-4333-8444-666666666661'
+                AND "ownerUserId"=1 AND "recipientUserId"=2 AND "targetFileId"=17
+                AND "createdAt"='2026-01-01 00:00:00+00' AND "revokedAt" IS NULL)
+              AND EXISTS(SELECT 1 FROM private_share_grants WHERE id='11111111-2222-4333-8444-666666666662'
+                AND "ownerUserId"=1 AND "recipientUserId"=2 AND "targetFileId"=17
+                AND "createdAt"='2026-01-01 00:00:00+00' AND "revokedAt"='2026-01-02 00:00:00+00')
+              AND (SELECT count(*) FROM share_links)=2
+              AND EXISTS(SELECT 1 FROM share_links WHERE id=1 AND "isActive")
+              AND EXISTS(SELECT 1 FROM share_links WHERE id=2 AND NOT "isActive")
+              AND EXISTS(SELECT 1 FROM files WHERE id=17 AND "userId"=1)""")
+        self.proves('NOT EXISTS (SELECT 1 FROM refresh_tokens WHERE "authFamilyId" IS NOT NULL)')
+        self.proves("EXISTS (SELECT 1 FROM external_libraries WHERE id=1 AND generation IS NULL AND revision=6)")
 
     def test_native_quarantine_and_atomic_guard_rollback(self):
         # A trigger silently suppressing one row must roll back *all* changes.
