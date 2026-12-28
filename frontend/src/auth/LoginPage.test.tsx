@@ -38,10 +38,11 @@ describe('completed login rendering preserves the same return destination as sub
   it.each([
     ['/files/search?q=report&offset=20', '/files/search?q=report&offset=20'],
     ['/files/folders/7', '/files/folders/7'],
-    ['https://outside.example', '/files'],
-    ['//outside.example', '/files'],
-    ['/\\outside.example', '/files'],
-    ['/\t/outside.example', '/files'],
+    [undefined, '/files/home'],
+    ['https://outside.example', '/files/home'],
+    ['//outside.example', '/files/home'],
+    ['/\\outside.example', '/files/home'],
+    ['/\t/outside.example', '/files/home'],
   ])('keeps destination %s through an authenticated render', async (from, expected) => {
     render(<MemoryRouter initialEntries={[{ pathname: '/login', state: { from } }]}><Routes>
       <Route path="/login" element={<LoginPage />} />

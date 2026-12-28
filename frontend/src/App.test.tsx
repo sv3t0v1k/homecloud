@@ -22,15 +22,22 @@ describe('authentication UX', () => {
     apiClient.defaults.adapter = async config => config.url === '/private-shares/incoming' ? response(config,{success:true,data:{items:[],nextCursor:null}}) : config.url === '/external-libraries' ? response(config,{success:true,data:[{id:'dev-library',name:'Архив',available:true}]}) : config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
     renderApp('/files/home')
     const user = userEvent.setup()
-    expect(await screen.findByRole('heading', { name: 'Хранилище' })).toBeVisible()
+    expect(await screen.findByRole('region', { name: 'Хранилище' })).toBeVisible()
+    expect(screen.queryByText('Выберите раздел')).not.toBeInTheDocument()
+    expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('data-active', 'true')
+    expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('aria-hidden', 'true')
+    expect(document.querySelector('.workspace')).toHaveClass('workspace--hub')
     for (const [label, section] of [['Мои файлы','mine'],['Доступно мне','received'],['Библиотеки','libraries']]) {
       await user.click(screen.getByRole('link', {name:new RegExp(label)}))
       expect(document.querySelector(`[data-workspace-panel="${section}"]`)).toBeInTheDocument()
       expect(document.querySelector('.workspace-glass-grid')).not.toBeInTheDocument()
+      expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('data-active', 'false')
+      expect(document.querySelector('.workspace')).not.toHaveClass('workspace--hub')
       if(section==='mine')expect(document.querySelector('.external-library-shelf')).not.toBeInTheDocument()
       if(section==='libraries')expect(await screen.findByRole('link', {name:'Архив'})).toBeVisible()
       await user.click(screen.getByRole('link', {name:'Хранилище'}))
-      expect(await screen.findByRole('heading', {name:'Хранилище'})).toBeVisible()
+      expect(await screen.findByRole('region', {name:'Хранилище'})).toBeVisible()
+      expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('data-active', 'true')
     }
   })
 
@@ -398,6 +405,8 @@ describe('authentication UX', () => {
     await user.type(screen.getByLabelText('Пароль'), 'correct-password')
     await user.click(screen.getByRole('button', { name: 'Войти' }))
 
+    expect(await screen.findByRole('region', { name: 'Хранилище' })).toBeVisible()
+    await user.click(screen.getByRole('link', {name:/Мои файлы/}))
     expect(await screen.findByRole('heading', { name: 'Мои файлы' })).toBeInTheDocument()
     expect(tokenStorage.getRefreshToken()).toBe('refresh')
   })

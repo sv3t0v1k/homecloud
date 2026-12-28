@@ -17,7 +17,7 @@ import { AccountDialog } from './account/AccountDialog'
 import { QuotaBadge } from './account/QuotaBadge'
 import { InitialsAvatar } from './ui/InitialsAvatar'
 import { LibraryGuestPage } from './external-libraries/LibraryGuestPage'
-import { ExternalLibrariesPage, LibraryShelf } from './external-libraries/ExternalLibrariesPage'
+import { ExternalLibrariesPage, LibraryShelf, LibrariesOverviewPage } from './external-libraries/ExternalLibrariesPage'
 import { PublicSharePage } from './sharing/PublicSharePage'
 import { ReceivedFilesPage, ReceivedShelf } from './private-sharing/ReceivedFilesPage'
 import { GlobalSearchPage } from './files/GlobalSearchPage'
@@ -27,6 +27,7 @@ import { FavoritesProvider } from "./favorites/FavoritesContext"
 import { FavoritesPage } from "./favorites/FavoritesPage"
 import { HolidayPreviewPage } from './holidays/HolidayPreviewPage'
 import { WorkspaceHub, WorkspacePanel, HUB_PATH, type HubSection } from './workspace/WorkspaceHub'
+import { WorkspaceAtmosphere } from './workspace/WorkspaceAtmosphere'
 
 function App() {
   return (
@@ -52,7 +53,7 @@ function App() {
             <Route path="preview/holidays" element={<HolidayPreviewPage />} />
           </Route>
         </Route>
-        <Route path="/" element={<Navigate to="/files" replace />} />
+        <Route path="/" element={<Navigate to={HUB_PATH} replace />} />
         <Route path="*" element={<NotFoundPage />} />
       </Routes>
     </div>
@@ -91,7 +92,7 @@ function DirectoryRoute({ root = false, personal = false }: { root?: boolean; pe
 
 function LibrariesOverview() {
   const { libraryRevision } = useOutletContext<{ libraryRevision: number }>()
-  return <section className="files-page"><header className="files-page-header"><div className="page-heading"><h2>Библиотеки</h2></div></header><LibraryShelf key={libraryRevision} showEmpty /></section>
+  return <LibrariesOverviewPage key={libraryRevision} />
 }
 
 function useOffline(): boolean {
@@ -113,6 +114,7 @@ function FileBrowserLayout() {
   const session = useSession()
   const navigate = useNavigate()
   const location = useLocation()
+  const home = location.pathname === HUB_PATH
   const trash = location.pathname === '/files/trash'
   const [hubVisited, setHubVisited] = useState(location.pathname === HUB_PATH || location.pathname === '/files/personal' || Boolean(location.state?.workspaceHub))
   const hubMode = hubVisited || location.pathname === HUB_PATH || location.pathname === '/files/personal' || Boolean(location.state?.workspaceHub)
@@ -167,7 +169,7 @@ function FileBrowserLayout() {
       <div className="app-frame" ref={backgroundRef}>
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
         <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} compactTransfers={compactTransfers} accountOpen={accountOpen} collection={collection} />
-        <main className="workspace" id="workspace" tabIndex={-1}>{panelSection ? <WorkspacePanel section={panelSection}><Outlet context={{ revision, libraryRevision, openCollection, hubMode }} /></WorkspacePanel> : <Outlet context={{ revision, libraryRevision, openCollection, hubMode }} />}</main>
+        <main className={home ? "workspace workspace--hub" : "workspace"} id="workspace" tabIndex={-1}><WorkspaceAtmosphere active={home} />{panelSection ? <WorkspacePanel section={panelSection}><Outlet context={{ revision, libraryRevision, openCollection, hubMode }} /></WorkspacePanel> : <Outlet context={{ revision, libraryRevision, openCollection, hubMode }} />}</main>
         <div className="workspace-dock" ref={setDockHost}>
           {compactTransfers && <TransferLauncher compact expanded={collection === "transfers"} onOpen={() => openCollection("transfers")} />}
           {!received&&<button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>}

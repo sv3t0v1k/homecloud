@@ -35,8 +35,7 @@ function GlassTile({ section }: { section: typeof sections[number] }) {
 }
 
 export function WorkspaceHub() {
-  return <section className="workspace-hub" aria-labelledby="workspace-hub-title">
-    <div className="workspace-hub-heading"><h1 id="workspace-hub-title">Хранилище</h1><p>Выберите раздел</p></div>
+  return <section className="workspace-hub" aria-label="Хранилище">
     <div className="workspace-glass-grid">{sections.map(section => <GlassTile key={section.id} section={section}/>)}</div>
   </section>
 }
