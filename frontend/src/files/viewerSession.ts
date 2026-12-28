@@ -63,7 +63,19 @@ export interface ViewerSession {
   readonly expiresInSeconds: number
   readonly previewKind?: 'native'|'text'|'office'
   readonly truncated?: boolean
+  readonly privateGrantId?: string
+  readonly privateFileId?: number
   close(): Promise<void>
+}
+
+/** Restrict both canonical PDF and native media renderers to the exact issued scope. */
+export function isViewerContentPath(path:string,sessionId:string,privateGrantId?:string,privateFileId?:number):boolean {
+  if(!SESSION_ID.test(sessionId))return false
+  if(privateGrantId!==undefined||privateFileId!==undefined){
+    return typeof privateGrantId==='string'&&SESSION_ID.test(privateGrantId)&&typeof privateFileId==='number'&&Number.isSafeInteger(privateFileId)&&privateFileId>0&&privateFileId<=2147483647&&path===`/api/v1/private-shares/${privateGrantId}/files/${privateFileId}/${sessionId}/content`
+  }
+  const match=/^\/api\/v1\/viewer\/([1-9][0-9]{0,9})\/([^/]+)\/content$/.exec(path)
+  return Boolean(match&&Number(match[1])<=2147483647&&match[2]===sessionId)
 }
 
 function viewerUrl(path: string): string {
@@ -389,7 +401,7 @@ export async function openViewerSession(
     name,
     size,
     expiresInSeconds,
-    ...(privateGrantId!==undefined?{previewKind:previewKind as ViewerSession['previewKind'], truncated:truncated===true}:{}),
+    ...(privateGrantId!==undefined?{previewKind:previewKind as ViewerSession['previewKind'], truncated:truncated===true,privateGrantId,privateFileId:fileId}:{}),
     close,
   }
 }

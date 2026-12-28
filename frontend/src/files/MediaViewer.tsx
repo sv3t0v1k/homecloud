@@ -6,6 +6,7 @@ import {
 
 import {
   viewerMediaKind,
+  isViewerContentPath,
   type ViewerSession,
 } from './viewerSession'
 
@@ -32,17 +33,15 @@ interface MediaViewerProps {
   onError: (error: MediaViewerError) => void
 }
 
-const CONTENT_PATH =
-  /^\/api\/v1\/viewer\/([1-9][0-9]{0,9})\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/content$/
-
 function validatedSource(
   contentUrl: string,
   sessionId: string,
   size: number,
+  privateGrantId?:string,
+  privateFileId?:number,
 ): string | null {
   try {
     const url = new URL(contentUrl)
-    const match = CONTENT_PATH.exec(url.pathname)
 
     if (
       url.origin !== window.location.origin ||
@@ -51,9 +50,7 @@ function validatedSource(
       url.password ||
       url.search ||
       url.hash ||
-      !match ||
-      Number(match[1]) > 2147483647 ||
-      match[2] !== sessionId ||
+      !isViewerContentPath(url.pathname,sessionId,privateGrantId,privateFileId) ||
       !Number.isSafeInteger(size) ||
       size <= 0
     ) {
@@ -100,6 +97,8 @@ export function MediaViewer({
     mimeType,
     size,
     name,
+    privateGrantId,
+    privateFileId,
   } = session
 
   const kind = viewerMediaKind(mimeType)
@@ -127,6 +126,8 @@ export function MediaViewer({
       contentUrl,
       sessionId,
       size,
+      privateGrantId,
+      privateFileId,
     )
 
     if (!media || !kind || !source) {
@@ -199,6 +200,8 @@ export function MediaViewer({
     kind,
     size,
     signal,
+    privateGrantId,
+    privateFileId,
   ])
 
   if (!kind) return null
