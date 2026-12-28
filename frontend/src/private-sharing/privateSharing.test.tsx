@@ -150,3 +150,28 @@ it('accepts Office derivative PDF session with extended prepare deadline and rej
   await viewer.close();mimeType='text/html'
   await expect(openViewerSession(13,undefined,undefined,grantId)).rejects.toThrow('Invalid viewer metadata')
 })
+
+describe('Private sharing bounded page truth',()=>{
+  it.each([false,true])('does not claim the received list is empty before the bounded scan is exhausted (folder=%s)',async(folder)=>{
+    const cursor=folder?'13':grantId
+    apiClient.defaults.adapter=async config=>reply(config,{items:config.params.cursor?[folder?child:base]:[],nextCursor:config.params.cursor?null:cursor,...(folder?{currentFolder:base,parentFolderId:null}:{})})
+    const route=folder?`/files/received/${grantId}/34`:'/files/received'
+    render(<MemoryRouter initialEntries={[route]}><Routes><Route path="/files/received" element={<ReceivedFilesPage/>}/><Route path="/files/received/:grantId/:folderId" element={<ReceivedFilesPage/>}/></Routes></MemoryRouter>)
+    const more=await screen.findByRole('button',{name:'Показать ещё'})
+    expect(screen.queryByText(folder?'В папке нет доступных файлов.':'Вам пока не предоставлен личный доступ.')).not.toBeInTheDocument()
+    expect(screen.getByText('На этой странице нет доступных объектов.')).toBeVisible()
+    await userEvent.click(more)
+    if(folder)await screen.findByText('Отчёт.pdf');else await screen.findByRole('button',{name:'Открыть папку: Проект'})
+    expect(screen.queryByRole('button',{name:'Показать ещё'})).not.toBeInTheDocument()
+  })
+  it('does not claim no personal grants when a revoked page has a next cursor',async()=>{
+    apiClient.defaults.adapter=async config=>config.url==='/private-shares/outgoing'?reply(config,{items:config.params.cursor?[outgoing]:[{...outgoing,revokedAt:base.createdAt}],nextCursor:config.params.cursor?null:grantId}):reply(config,[])
+    render(<ShareDialog target={{fileId:12,name:'Проект',isFolder:true,folderId:34}} onClose={vi.fn()}/>)
+    await userEvent.click(screen.getByRole('tab',{name:'Личный доступ'}))
+    const more=await screen.findByRole('button',{name:'Показать ещё'})
+    expect(screen.queryByText('Личный доступ пока никому не предоставлен.')).not.toBeInTheDocument()
+    expect(screen.getByText('На этой странице нет активных доступов.')).toBeVisible()
+    await userEvent.click(more);await screen.findByText('person@example.test')
+    expect(screen.queryByRole('button',{name:'Показать ещё'})).not.toBeInTheDocument()
+  })
+})

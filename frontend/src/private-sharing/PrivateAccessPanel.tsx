@@ -54,7 +54,7 @@ export function PrivateAccessPanel({fileId}:{fileId:number}){
     {error&&<p role="alert" className="alert alert--danger">{error}</p>}
     <div className="section-heading"><h4>Кому предоставлен доступ</h4></div>
     {loading&&<p role="status">Загружаем доступы…</p>}
-    {!loading&&!error&&!active.length&&<p className="empty-state">Личный доступ пока никому не предоставлен.</p>}
+    {!loading&&!error&&!active.length&&<p className="empty-state">{cursor?'На этой странице нет активных доступов.':'Личный доступ пока никому не предоставлен.'}</p>}
     <ul className="private-access-list">{active.map(item=><li key={item.id} className="private-access-row"><InitialsAvatar name={item.recipientName??item.recipientEmail??'Пользователь'}/><div className="private-access-person"><strong>{item.recipientName??'Пользователь'}</strong><small>{item.recipientEmail}</small><small className="muted">Только чтение</small></div><button type="button" className="button button--danger" disabled={busy||loading} aria-label={`Отозвать доступ: ${item.recipientName??'Пользователь'}`} onClick={()=>void mutate('revoke',item.id)}>Отозвать</button></li>)}</ul>
     {cursor&&<button type="button" disabled={loading||busy} className="button button--ghost" onClick={()=>{if(lifetime.current)void load(lifetime.current,cursor)}}>Показать ещё</button>}
     {error&&!loading&&<button type="button" className="text-link" onClick={()=>{if(lifetime.current)void load(lifetime.current)}}>Повторить</button>}

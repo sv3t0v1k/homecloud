@@ -87,6 +87,26 @@ describe('authentication UX', () => {
     expect(opener).toHaveFocus()
   })
 
+  it('hides the own trash launcher only within the received read-only workspace and restores it on return', async()=>{
+    tokenStorage.set({accessToken:'stale',refreshToken:'refresh'})
+    sessionClient.defaults.adapter=async config=>response(config,{success:true,data:{accessToken:'access',refreshToken:'rotated'}})
+    const grantId='c0d0e0f0-1234-4abc-8def-123456789abc',stamp='2026-12-28T00:00:00Z'
+    const row={id:grantId,ownerName:'Владелец',fileId:12,folderId:34,name:'Проект',isFolder:true,mimeType:null,size:'0',createdAt:stamp,updatedAt:stamp,revokedAt:null,canPreview:false}
+    apiClient.defaults.adapter=async config=>config.url==='/private-shares/incoming'?response(config,{success:true,data:{items:[row],nextCursor:null}}):config.url===`/private-shares/${grantId}/children`?response(config,{success:true,data:{items:[],nextCursor:null,currentFolder:row,parentFolderId:null}}):isDirectoryRequest(config.url)?emptyDirectoryResponse(config):userResponse(config)
+    renderApp('/files')
+    const user=userEvent.setup()
+    expect(await screen.findByRole('button',{name:'Открыть корзину'})).toBeVisible()
+    await user.click(screen.getByRole('link',{name:/Доступно мне/}))
+    await screen.findByRole('button',{name:'Открыть папку: Проект'})
+    expect(screen.queryByRole('button',{name:'Открыть корзину'})).not.toBeInTheDocument()
+    expect(screen.getByRole('button',{name:'Передачи'})).toBeVisible()
+    await user.click(screen.getByRole('button',{name:'Открыть папку: Проект'}))
+    await screen.findByText('В папке нет доступных файлов.')
+    expect(screen.queryByRole('button',{name:'Открыть корзину'})).not.toBeInTheDocument()
+    await user.click(screen.getByRole('link',{name:'Мои файлы'}))
+    expect(await screen.findByRole('button',{name:'Открыть корзину'})).toBeVisible()
+  })
+
   it('opens trash as a modal without a sidebar and restores focus on Escape', async () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })

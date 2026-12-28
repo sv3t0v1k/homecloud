@@ -106,6 +106,7 @@ function FileBrowserLayout() {
   const navigate = useNavigate()
   const location = useLocation()
   const trash = location.pathname === '/files/trash'
+  const received = location.pathname === '/files/received' || location.pathname.startsWith('/files/received/')
   const [accountOpen, setAccountOpen] = useState(false)
   const [collection, setCollection] = useState<CollectionKind | null>(null)
   const [trashOpen, setTrashOpen] = useState(trash)
@@ -153,7 +154,7 @@ function FileBrowserLayout() {
         <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision, libraryRevision, openCollection }} /></main>
         <div className="workspace-dock" ref={setDockHost}>
           {compactTransfers && <TransferLauncher compact onOpen={() => openCollection("transfers")} />}
-          <button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>
+          {!received&&<button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>}
         </div>
       </div>
       {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}
