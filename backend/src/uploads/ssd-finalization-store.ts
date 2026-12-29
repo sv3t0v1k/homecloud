@@ -428,8 +428,12 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
       const [journal]=await manager.query(`SELECT id,state FROM ssd_finalization_operations WHERE "sessionId"=$1 AND "userId"=$2 AND "cleanupState"='pending' FOR UPDATE`,[sessionId,userId]);
       if(!journal || journal.state==="committed") return undefined;
       const [session]=await manager.query(`SELECT "expiresAt"<=clock_timestamp() AS expired FROM upload_sessions WHERE id=$1 AND "userId"=$2 AND origin='owner' AND status IN ('pending','uploading') FOR UPDATE`,[sessionId,userId]);
-      const [intent]=await manager.query(`SELECT id,"cancelRequested" FROM file_version_operations WHERE "sessionId"=$1 AND "userId"=$2 AND kind='replace' AND state='reserved' FOR UPDATE`,[sessionId,userId]);
       if(!session || (expiredOnly && !session.expired)) return undefined;
+      // Use the journal -> session -> owner lock order of publication. A
+      // receipt may authorize expiry only for this exact, still-pending owner.
+      const [owner] = await manager.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [userId]);
+      if (!owner) return undefined;
+      const [intent]=await manager.query(`SELECT id,"cancelRequested" FROM file_version_operations WHERE "sessionId"=$1 AND "userId"=$2 AND kind='replace' AND state='reserved' FOR UPDATE`,[sessionId,userId]);
       if (intent) {
         if(!intent.cancelRequested) await manager.query(`UPDATE file_version_operations SET "cancelRequested"=true,"updatedAt"=now() WHERE id=$1`,[intent.id]);
       } else {
@@ -446,13 +450,29 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
 
   async versionCancellationCandidate(): Promise<string | undefined> {
     if(!this.versioningEnabled) return undefined;
-    const [row]=await this.db.query(`SELECT j.id FROM ssd_finalization_operations j JOIN upload_sessions s ON s.id=j."sessionId"
-      LEFT JOIN file_version_operations v ON v."sessionId"=s.id AND v."userId"=s."userId" JOIN users u ON u.id=s."userId"
-      WHERE j."cleanupState"='pending' AND j.state<>'committed' AND s.origin='owner'
+    // The global journal is a single writer barrier. Prioritize its exact
+    // expired ordinary owner session, independently of the bounded generic
+    // cleanup page. Selection itself never removes data or releases quota.
+    const [row] = await this.db.query(`SELECT j.id,j."sessionId",j."userId",
+      (v.id IS NULL AND c."operationId" IS NULL AND s."expiresAt"<=clock_timestamp()) AS "requestExpiry"
+      FROM ssd_finalization_operations j JOIN upload_sessions s ON s.id=j."sessionId"
+      LEFT JOIN file_version_operations v ON v."sessionId"=s.id AND v."userId"=s."userId"
+      LEFT JOIN ssd_owner_cancellation_requests c ON c."operationId"=j.id
+        AND c."sessionId"=s.id AND c."userId"=s."userId"
+      JOIN users u ON u.id=s."userId"
+      WHERE j."cleanupState"='pending' AND j.state IN ('assembling','verified','publishing','published','cancelling')
+        AND j."fileId" IS NULL AND s.origin='owner' AND s."workspaceId"=$1
+        AND s.status IN ('pending','uploading') AND s."userId"=j."userId" AND s."uploadId"=j."uploadId"
         AND ((v.kind='replace' AND v.state='reserved' AND
           (j.state='cancelling' OR v."cancelRequested" OR s."expiresAt"<=clock_timestamp() OR NOT u."isActive"))
-          OR (v.id IS NULL AND EXISTS (SELECT 1 FROM ssd_owner_cancellation_requests c
-            WHERE c."operationId"=j.id AND c."sessionId"=s.id AND c."userId"=s."userId"))) LIMIT 1`);
+          OR (v.id IS NULL AND (c."operationId" IS NOT NULL OR s."expiresAt"<=clock_timestamp())))
+      LIMIT 1`, [SSD_UPLOAD_WORKSPACE_ID]);
+    if (row?.requestExpiry === true) {
+      // Re-read expiry and ownership after locks; the immutable request's DB
+      // trigger compares the exact operation/session/source before admission.
+      const requested = await this.requestVersionCancellation(row.userId,row.sessionId,true);
+      if (requested !== row.id) return undefined;
+    }
     return row?.id;
   }
 
@@ -839,7 +859,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         throw new Error("SSD commit requires durable MIME checkpoint");
       await this.outcome(manager, row);
       const [session] = await manager.query(
-        `SELECT ${this.selectedSessionColumns} FROM upload_sessions WHERE id=$1 FOR UPDATE`,
+        `SELECT ${this.selectedSessionColumns}, "expiresAt"<=clock_timestamp() AS "expired" FROM upload_sessions WHERE id=$1 FOR UPDATE`,
         [row.sessionId],
       );
       const operation = this.operation(row);
@@ -860,6 +880,10 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         !this.matchesSessionBinding(session, row.expectedSha256, row.binding)
       )
         throw new Error("Finalization session changed");
+      // A stale ordinary-owner recovery must not publish after authoritative
+      // expiry, even if maintenance has not yet written a cancellation receipt.
+      if (this.versioningEnabled && session.expired === true)
+        throw new ConflictException("Upload session expired");
       await this.validateOwnerAndParent(
         manager,
         row.userId,

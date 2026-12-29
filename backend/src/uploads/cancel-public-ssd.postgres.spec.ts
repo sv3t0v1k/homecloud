@@ -1,3 +1,5 @@
+import { ConfigService } from "@nestjs/config";
+import { SsdUploadsService } from "./ssd-uploads.service";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -60,7 +62,7 @@ postgres("Public SSD cancellation guards", () => {
     if (ssd) fs.rmSync(ssd, { recursive: true, force: true });
   });
 
-  async function reserve(state = "assembling", owner = false, expired = false, parentId = 1, versioning = false, actualBytes?: Buffer) {
+  async function reserve(state = "assembling", owner = false, expired = false, parentId = 1, versioning = false, actualBytes?: Buffer, expiryInterval?: string) {
     operation = randomUUID();
     upload = randomUUID();
     const sessionDigest = actualBytes ? createHash("sha256").update(actualBytes).digest("hex") : digest;
@@ -69,7 +71,7 @@ postgres("Public SSD cancellation guards", () => {
         "uploadedCount","accountingInitialized","tempPath","workspaceId",status,"expiresAt","userId",
         "expectedSha256",origin,"shareLinkId","shareRootFolderId","parentId")
        VALUES ($1,'test.bin',6,6,6,1,1,true,$2,$3,'uploading',clock_timestamp()+$7::interval,1,$4,$5,$6,$6,$8) RETURNING id`,
-      [upload, path.join(ssd,upload), SSD_UPLOAD_WORKSPACE_ID, sessionDigest, owner ? "owner" : "public", owner ? null : 1, expired ? "-1 hour" : "1 hour", parentId],
+      [upload, path.join(ssd,upload), SSD_UPLOAD_WORKSPACE_ID, sessionDigest, owner ? "owner" : "public", owner ? null : 1, expiryInterval ?? (expired ? "-1 hour" : "1 hour"), parentId],
     );
     session = row.id;
     await db.query(`INSERT INTO upload_chunks ("sessionId","chunkIndex","byteSize",sha256) VALUES ($1,0,6,$2)`, [session, sessionDigest]);
@@ -167,9 +169,60 @@ postgres("Public SSD cancellation guards", () => {
     await reserve("assembling",true);
   });
 
+
+  async function addBlockedExpiryBacklog() {
+    await db.query(`INSERT INTO upload_sessions ("uploadId", filename, "totalSize","uploadedSize","chunkSize","totalChunks",
+        "uploadedCount","accountingInitialized","tempPath","workspaceId",status,"expiresAt","userId",
+        "expectedSha256",origin)
+       SELECT t.id::text, 'blocked.bin', 1,1,1,1,1,true,$1 || '/' || t.id::text,$2,'uploading',
+        clock_timestamp()-interval '1 hour',1,$3,'owner'
+       FROM (SELECT gen_random_uuid() AS id FROM generate_series(1,128)) t`, [ssd,SSD_UPLOAD_WORKSPACE_ID,digest]);
+  }
+
+  async function waitForExactExpiry() {
+    // The operation's session is immutable once reserved. Test a genuine
+    // observed wall-clock expiry rather than rewriting the guarded row.
+    await db.query(`SELECT pg_sleep(GREATEST(0,extract(epoch FROM ("expiresAt"-clock_timestamp())))+0.02)
+      FROM upload_sessions WHERE id=$1`, [session]);
+  }
+
+  it("prioritizes the globally reserved expired ordinary journal ahead of an unrelated blocked backlog", async () => {
+    await addBlockedExpiryBacklog();
+    const store = await reserve("published", true, false, 1, true, undefined, "3 seconds");
+    await waitForExactExpiry();
+    expect((await db.query(`SELECT count(*)::int AS count FROM upload_sessions WHERE status='uploading' AND "expiresAt"<=clock_timestamp()`))[0].count).toBe(129);
+    const restarted = new PostgresSsdFinalizationStore(db,"ssd",undefined,true);
+    expect(await restarted.versionCancellationCandidate()).toBe(operation);
+    expect(await db.query(`SELECT "operationId","sessionId","userId" FROM ssd_owner_cancellation_requests`)).toEqual([{operationId:operation,sessionId:session,userId:1}]);
+    expect(await restarted.versionCancellationCandidate()).toBe(operation);
+    // Selection commits only the exact immutable intent. It cannot itself
+    // delete bytes or release quota; the trusted physical recovery must run.
+    expect(await db.query(`SELECT state,"cleanupState","fileId" FROM ssd_finalization_operations WHERE id=$1`,[operation])).toEqual([{state:"published",cleanupState:"pending",fileId:null}]);
+    expect(await db.query(`SELECT status FROM upload_sessions WHERE id=$1`,[session])).toEqual([{status:"uploading"}]);
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"0"}]);
+    await expect(store.commit(operation)).rejects.toThrow();
+  }, 15000);
+
+  it("refuses publication of a genuinely expired ordinary journal before any maintenance receipt", async () => {
+    const store = await reserve("published", true, false, 1, true, undefined, "3 seconds");
+    await waitForExactExpiry();
+    expect(await db.query("SELECT * FROM ssd_owner_cancellation_requests")).toEqual([]);
+    await expect(store.commit(operation)).rejects.toThrow("expired");
+    expect(await db.query(`SELECT status FROM upload_sessions WHERE id=$1`,[session])).toEqual([{status:"uploading"}]);
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"0"}]);
+  }, 10000);
+
+  it("does not reserve cancellation or interrupt an unexpired ordinary session", async () => {
+    const store = await reserve("published", true, false, 1, true);
+    expect(await store.versionCancellationCandidate()).toBeUndefined();
+    expect(await db.query("SELECT * FROM ssd_owner_cancellation_requests")).toEqual([]);
+    expect(await store.commit(operation)).toMatchObject({checksum:digest,size:6});
+  });
   // Native descriptor/rename/hash/remove operations on two distinct Linux
   // filesystems. Mount enrollment itself is supplied by the isolated fixture;
   // this is not physical hardware qualification.
+  // Both branches register Jest tests; the alias is conditional on native filesystem support.
+  /* eslint-disable jest/no-standalone-expect */
   const nativeCase = process.platform === "linux" && fs.existsSync("/dev/shm") ? it : it.skip;
   nativeCase.each(["restore and resume","explicit cancel"] as const)("retains actual native SSD/HDD bytes after ancestor deletion: %s", async (action) => {
     await nestedDestination();
@@ -236,6 +289,53 @@ postgres("Public SSD cancellation guards", () => {
     } finally { prepared.close(); }
   });
 
+
+  nativeCase("startup clears exact expired ordinary target and chunk bytes before unrelated expired sessions", async () => {
+    await addBlockedExpiryBacklog();
+    const bytes=Buffer.from("abcdef");
+    const store=await reserve("assembling",true,false,1,true,bytes,"5 seconds");
+    const assertWithin=(base:string,target:string)=>{
+      if (!(target===base || target.startsWith(base+path.sep))) throw new Error("Fixture path escaped");
+      return target;
+    };
+    const storage={
+      getPreparedSsdRoot:()=>ssd, getStoragePath:()=>root,
+      assertPreparedSsdPath:(target:string)=>assertWithin(ssd,target),
+      assertTrustedPath:(target:string)=>assertWithin(root,target),
+      placementForPath:(target:string)=>({
+        storageLocationId:LEGACY_STORAGE_ID,storagePath:assertWithin(root,target),relativeObjectKey:path.relative(root,target),
+      }),
+    } as unknown as StorageService;
+    const prepared=new PreparedSsdWorkspace(storage);
+    const interrupted=jest.spyOn(store,"commit").mockRejectedValueOnce(new Error("Fixture process stopped before metadata commit"));
+    try {
+      await expect(new SsdCrossFsFinalizer(store,new IsolatedSsdFinalizationFilesystem(storage,prepared,SSD_UPLOAD_WORKSPACE),
+        async(_fd,journal)=>store.recordMimeType(journal.id,"text/plain"))
+        .finalize({userId:1,uploadId:upload,expectedSha256:createHash("sha256").update(bytes).digest("hex")}))
+        .rejects.toThrow("Fixture process stopped before metadata commit");
+    } finally { interrupted.mockRestore(); prepared.close(); }
+    const [journal]=await db.query('SELECT id,binding,state FROM ssd_finalization_operations WHERE "uploadId"=$1',[upload]);
+    expect(journal.state).toBe("published");
+    expect(fs.readFileSync(journal.binding.storagePath)).toEqual(bytes);
+    expect(fs.readFileSync(path.join(ssd,upload,"0"))).toEqual(bytes);
+    const unrelated = path.join(root,"1","unrelated.bin"); fs.writeFileSync(unrelated,"keep");
+    await waitForExactExpiry();
+    const restartedStore=new PostgresSsdFinalizationStore(db,"ssd",undefined,true);
+    const restarted=new SsdUploadsService(db,storage,new ConfigService({UPLOAD_SSD_ENABLED:"true",UPLOAD_SSD_RECOVERY_MODE:"once"}),restartedStore);
+    try {
+      await restarted.onModuleInit();
+      expect(await db.query('SELECT state,"cleanupState","fileId" FROM ssd_finalization_operations WHERE id=$1',[journal.id]))
+        .toEqual([{state:"cancelled",cleanupState:"cleaned",fileId:null}]);
+      expect(await db.query('SELECT status FROM upload_sessions WHERE id=$1',[session])).toEqual([{status:"aborted"}]);
+      expect(await db.query(`SELECT count(*)::int AS count FROM upload_sessions WHERE status='uploading'`)).toEqual([{count:128}]);
+      expect(await db.query('SELECT "storageUsed" FROM users WHERE id=1')).toEqual([{storageUsed:"0"}]);
+      expect(fs.existsSync(journal.binding.storagePath)).toBe(false);
+      expect(fs.existsSync(path.join(ssd,upload,"0"))).toBe(false);
+      expect(fs.readFileSync(unrelated,"utf8")).toBe("keep");
+      expect(await restartedStore.versionCancellationCandidate()).toBeUndefined();
+    } finally { restarted.onModuleDestroy(); }
+  },15000);
+  /* eslint-enable jest/no-standalone-expect */
   it("chooses one durable owner SSD filename even when an existing file takes the name after publication", async () => {
     const store = await reserve("published", true);
     const requested = "test.bin";

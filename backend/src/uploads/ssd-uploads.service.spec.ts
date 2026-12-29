@@ -708,6 +708,49 @@ describe("SSD upload service portable API orchestration", () => {
     expect(fs.readFileSync(path.join(session.tempPath, "0"), "utf8")).toBe("wrong");
     expect(chunks).toHaveLength(1);
   });
+
+  it("prioritizes an exact owner cancellation before the unrelated bounded expiry page", async () => {
+    store.versioningEnabled = true;
+    store.versionCancellationCandidate = jest.fn(async () => "exact-global-journal");
+    const cancellation = jest.spyOn(SsdFinalizationRecovery,"cancelPublic").mockResolvedValue(undefined);
+    const attempts: string[] = [];
+    for (let index=0; index<128; index++) sessions.push({
+      id:index+1, userId:7, uploadId:`unrelated-${index}`, status:"uploading", expiresAt:new Date(0),
+    } as UploadSessionEntity);
+    const abort = jest.spyOn(service,"abortUpload").mockImplementation(async (_owner,uploadId) => {
+      attempts.push(uploadId);
+      assert.equal(cancellation.mock.calls.length,1);
+      throw new Error("Unrelated blocked session");
+    });
+    expect(await service.cleanupExpiredSessions()).toBe(1);
+    expect(cancellation).toHaveBeenCalledWith("exact-global-journal",store,expect.anything());
+    expect(abort).toHaveBeenCalledTimes(128);
+    expect(attempts).toEqual(sessions.map(session=>session.uploadId));
+  });
+
+  it("does not send an exact outstanding cancellation through ordinary startup recovery", async () => {
+    store.versioningEnabled = true;
+    store.versionCancellationCandidate = jest.fn(async () => "existing-reservation");
+    reserved = true;
+    service = new SsdUploadsService(db, storage, configuration({UPLOAD_SSD_RECOVERY_MODE:"once"}) as any,store);
+    const cancellation = jest.spyOn(SsdFinalizationRecovery,"cancelPublic").mockRejectedValue(new Error("Native lock busy"));
+    const recover = jest.spyOn(service as any,"recovery").mockResolvedValue(null);
+    await service.onModuleInit();
+    expect(cancellation).toHaveBeenCalledWith("existing-reservation",store,expect.anything());
+    expect(recover).not.toHaveBeenCalled();
+  });
+
+  it("allows valid ordinary pending startup recovery when no cancellation is due", async () => {
+    store.versioningEnabled = true;
+    store.versionCancellationCandidate = jest.fn(async () => undefined);
+    reserved = true;
+    service = new SsdUploadsService(db, storage, configuration({UPLOAD_SSD_RECOVERY_MODE:"once"}) as any,store);
+    const cancellation = jest.spyOn(SsdFinalizationRecovery,"cancelPublic").mockResolvedValue(undefined);
+    const recover = jest.spyOn(service as any,"recovery").mockResolvedValue(null);
+    await service.onModuleInit();
+    expect(cancellation).not.toHaveBeenCalled();
+    expect(recover).toHaveBeenCalledWith("existing-reservation");
+  });
   it("startup recovery is explicit and makes one bounded pass without retries", async () => {
     await service.onModuleInit();
     expect(db.query).not.toHaveBeenCalled();
