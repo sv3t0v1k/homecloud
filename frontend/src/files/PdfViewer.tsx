@@ -41,6 +41,7 @@ interface PageProps extends PdfViewerProps {
   zoom: number | null
   automatic: boolean
   availableWidth: number
+  availableHeight?: number
   maxPixels: number
   onMeasure(page: number, size: PdfPageSize): void
 }
@@ -51,6 +52,7 @@ function PdfPageCanvas({
   zoom,
   automatic,
   availableWidth,
+  availableHeight = Infinity,
   maxPixels,
   onMeasure,
   onError,
@@ -124,7 +126,7 @@ function PdfPageCanvas({
         const geometry = pdfCanvasGeometry(
           base.width,
           base.height,
-          zoom ?? Math.min(automatic ? 1 : Infinity, availableWidth / base.width),
+          zoom ?? Math.min(automatic ? Math.min(1, availableHeight / base.height) : Infinity, availableWidth / base.width),
           window.devicePixelRatio || 1,
           maxPixels,
         )
@@ -202,6 +204,7 @@ function PdfPageCanvas({
     zoom,
     automatic,
     availableWidth,
+    availableHeight,
     maxPixels,
     onMeasure,
     onError,
@@ -232,6 +235,7 @@ export function PdfViewer({
   const [zoom, setZoom] = useState<number | null>(null)
   const [automatic, setAutomatic] = useState(true)
   const [availableWidth, setAvailableWidth] = useState(720)
+  const [availableHeight, setAvailableHeight] = useState(Infinity)
   const [continuous, setContinuous] = useState(false)
   const [sizes, setSizes] = useState(
     () => new Map<number, PdfPageSize>(),
@@ -275,8 +279,9 @@ export function PdfViewer({
       ).scale
     : 1
 
-  const effectiveZoom = zoom ?? Math.min(automatic ? 1 : Infinity, fitScale)
-  const minZoom = Math.min(MIN_ZOOM, fitScale)
+  const autoScale = !continuous && currentSize ? availableHeight / currentSize.height : Infinity
+  const effectiveZoom = zoom ?? Math.min(automatic ? Math.min(1, autoScale) : Infinity, fitScale)
+  const minZoom = Math.min(MIN_ZOOM, fitScale, automatic ? autoScale : Infinity)
 
   function goToPage(value: number) {
     if (
@@ -304,6 +309,7 @@ export function PdfViewer({
       if (surface.clientWidth > 0) {
         setAvailableWidth(Math.max(1, surface.clientWidth - 24))
       }
+      if (surface.clientHeight > 0) setAvailableHeight(Math.max(1, surface.clientHeight - 24))
     }
 
     measure()
@@ -443,6 +449,7 @@ export function PdfViewer({
             pageNumber={pageNumber}
             zoom={zoom} automatic={automatic}
             availableWidth={availableWidth}
+            availableHeight={availableHeight}
             maxPixels={maxPixels}
             onMeasure={onMeasure}
             onError={onError}

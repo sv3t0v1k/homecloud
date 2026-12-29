@@ -1,27 +1,32 @@
+.preview-layer { display: contents; }
+
 /* Quick Look: a single window material, an uninterrupted paper well, and
    controls at the edge they affect. Only the optional view menu floats. */
 .ux-v2 .preview-overlay:has(> .ql-window) {
   align-items: center;
   justify-content: center;
-  padding: clamp(12px, 3.2vw, 48px);
+  --ql-inset: clamp(12px, 3.2vw, 48px);
+  padding: var(--ql-inset);
+  z-index: 140;
+  overflow: hidden;
   overscroll-behavior: contain;
 }
-.ux-v2 .ql-window.preview-dialog:not(.library-preview):not([data-cinema-expanded='true']),
-.ux-v2 .ql-window.preview-dialog[data-cinema-expanded='true'] {
+.ux-v2 .ql-window.preview-dialog {
   display: flex;
   flex-direction: column;
   position: relative;
   box-sizing: border-box;
   width: 100%;
   max-width: 1184px;
-  height: min(91dvh, 1032px);
+  height: min(1032px, calc(100dvh - 2 * var(--ql-inset, 12px)));
   max-height: 100%;
   min-width: 0;
   overflow: hidden;
   padding: 0;
   border: 1px solid color-mix(in srgb, var(--text-primary) 19%, transparent);
   border-radius: 20px;
-  background: var(--surface-primary);
+  gap: 0;
+  background: var(--lg-sheen, none), var(--surface-primary);
   box-shadow: 0 22px 76px rgb(0 0 0 / 46%), inset 0 1px rgb(255 255 255 / 5%);
 }
 .ux-v2 .ql-window.preview-dialog[data-viewer-expanded='true']:not(.library-preview) {
@@ -126,6 +131,7 @@
   align-items: center; justify-content: center; gap: 12px; overflow: auto; padding: 16px;
 }
 .ux-v2 .ql-window.preview-dialog .preview-content > .alert { flex: none; margin: 5px 12px; }
+.ux-v2 .ql-window.preview-dialog.library-preview .pdf-viewer,
 .ux-v2 .ql-window.preview-dialog[data-original-pdf=true] .pdf-viewer,
 .ux-v2 .ql-window.preview-dialog[data-viewer-expanded=true] .pdf-viewer {
   flex: 1 1 0; min-height: 0; height: auto; max-height: none; gap: 0;
@@ -156,6 +162,7 @@
   position: relative; display: flex; align-items: center; justify-content: space-between;
   min-width: 0; min-height: 50px; padding: 2px 14px;
   color: var(--text-primary); border-top: 1px solid var(--border-subtle);
+  background: linear-gradient(160deg, rgb(255 255 255 / 5%), transparent 70%), var(--surface-primary);
 }
 .ql-pages { gap: 1px; min-width: 0; }
 .ql-page-form { gap: 2px; white-space: nowrap; color: var(--text-secondary); }
@@ -201,8 +208,7 @@
 }
 @media (max-width: 600px) {
   .ux-v2 .preview-overlay:has(> .ql-window) { padding: 0; align-items: stretch; }
-  .ux-v2 .ql-window.preview-dialog:not(.library-preview):not([data-cinema-expanded=true]),
-  .ux-v2 .ql-window.preview-dialog[data-cinema-expanded=true] {
+  .ux-v2 .ql-window.preview-dialog {
     width: 100%; height: 100dvh; max-height: 100dvh; max-width: none; border: 0; border-radius: 0;
   }
   .ql-titlebar { min-height: 54px; padding: max(4px, env(safe-area-inset-top)) max(4px, env(safe-area-inset-right)) 4px max(5px, env(safe-area-inset-left)); gap: 0; }
@@ -242,3 +248,21 @@
 }
 .ux-v2 .ql-window .ql-titlebar .liquid-icon-control:not(:disabled):is(:hover,:focus-visible) {background:var(--control-neutral-hover);border-color:transparent;}
 .ux-v2 .ql-window .ql-titlebar .liquid-icon-control > svg {width:var(--control-icon-size);height:var(--control-icon-size);}
+
+/* External files use the same titlebar and bounded Quick Look viewport.
+   The scrollable paper/text wells own overflow, never the outer window. */
+.ux-v2 .ql-window.library-preview .library-preview__header { flex-wrap: nowrap; gap: 5px; }
+.ux-v2 .ql-window.library-preview .library-preview__header h2 { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ux-v2 .ql-window.library-preview .library-preview__header .ql-filename { display: block; }
+.ux-v2 .ql-window.library-preview .library-preview__controls { gap: 5px; }
+.ux-v2 .ql-window.library-preview .library-preview__surface {
+  flex: 1 1 0; min-height: 0; min-width: 0; display: flex; flex-direction: column;
+  overflow: auto; background: var(--bg-app);
+}
+.ux-v2 .ql-window.library-preview .library-preview__surface:has(.pdf-viewer, img:not([hidden])) { overflow: hidden; }
+.ux-v2 .ql-window.library-preview .library-preview__surface > img:not([hidden]) {
+  flex: 1 1 0; min-height: 0; width: 100%; height: 100%; object-fit: contain;
+}
+.ux-v2 .ql-window.library-preview .library-preview__surface > pre { padding: clamp(16px, 3vw, 40px); }
+.ux-v2 .ql-window.library-preview .library-preview__surface > p { margin: auto; padding: 16px; text-align: center; }
+.ux-v2 .ql-window.library-preview .library-preview__footer { flex: none; padding: 8px 14px; border-top: 1px solid var(--border-subtle); }

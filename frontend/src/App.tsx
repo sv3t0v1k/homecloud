@@ -12,6 +12,7 @@ import { TrashPage } from './files/TrashPage'
 import { ProtectedRoute } from './routing/ProtectedRoute'
 import { Icon } from './ui/Icon'
 import { WorkspaceDockProvider } from './ui/WorkspaceDock'
+import { PreviewLayerProvider } from './ui/PreviewLayer'
 import { LiquidCloseButton } from './ui/LiquidCloseButton'
 import { AccountDialog } from './account/AccountDialog'
 import { QuotaBadge } from './account/QuotaBadge'
@@ -129,6 +130,7 @@ function FileBrowserLayout() {
   const [libraryRevision, setLibraryRevision] = useState(0)
   const backgroundRef = useRef<HTMLDivElement>(null)
   const [dockHost, setDockHost] = useState<HTMLDivElement | null>(null)
+  const [previewHost, setPreviewHost] = useState<HTMLDivElement | null>(null)
   const offline = useOffline()
   const [compactTransfers, setCompactTransfers] = useState(() => Boolean(window.matchMedia?.('(max-width: 900px)').matches))
   useEffect(() => {
@@ -158,7 +160,7 @@ function FileBrowserLayout() {
   }, [modalOpen])
 
   const closeTrash = useCallback(() => { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }, [navigate, trash])
-  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider centerMode ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider>
+  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider centerMode ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider><PreviewLayerProvider host={previewHost}>
     <div className="app-shell ux-v2">
       {offline ? (
         <div className="offline-banner" role="status">
@@ -181,8 +183,9 @@ function FileBrowserLayout() {
       {transferVisited ? <TransferCenter ownerId={session.user?.id} open={collection === "transfers"} onClose={() => setCollection(null)} /> : null}
       {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} onLibrariesChanged={() => setLibraryRevision(value => value + 1)} /> : null}
       <HolidayDecorAuto />
+      <div className="preview-layer" ref={setPreviewHost} />
     </div>
-  </FavoritesProvider></FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
+  </PreviewLayerProvider></FavoritesProvider></FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
 }
 
 function TrashDialog({ onClose }: { onClose(): void }) {

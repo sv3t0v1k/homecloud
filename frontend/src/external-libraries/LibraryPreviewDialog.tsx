@@ -5,6 +5,7 @@ import { tokenStorage } from '../auth/tokenStorage'
 import { isOfficeCandidate, OFFICE_PREVIEW_LIMIT_TEXT } from '../files/officePreview'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { Icon } from '../ui/Icon'
+import { PreviewLayer } from '../ui/PreviewLayer'
 import type { PdfDocumentHandle } from '../files/pdfRuntime'
 import { downloadLibraryFile, fetchLibraryPreview, type LibraryPreview, type LibraryPreviewNode } from './libraryContent'
 import './library-preview.css'
@@ -65,13 +66,13 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVers
     }
   }
 
-  return <div className="dialog-overlay">
-    <div ref={dialog} className="dialog-surface preview-dialog library-preview" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
-      <header className="library-preview__header">
-        <h2 id={titleId}>{name}</h2>
+  return <PreviewLayer><div className="dialog-overlay preview-overlay">
+    <div ref={dialog} className="dialog-surface preview-dialog ql-window library-preview" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
+      <header className="ql-titlebar library-preview__header">
+        <h2 id={titleId} className="ql-heading" title={name}><span className="ql-filename">{name}</span></h2>
         <div className="library-preview__controls">
-          <button className="icon-button liquid-icon-control library-preview__download" type="button" aria-label="Скачать оригинал" title="Скачать оригинал" aria-busy={downloading} disabled={downloading} onClick={() => void download()}><Icon name="download" /></button>
-          <LiquidCloseButton ref={closeButton} aria-label="Закрыть просмотр" title="Закрыть просмотр" onClick={onClose} />
+          <button className="ql-command liquid-icon-control library-preview__download" type="button" aria-label="Скачать оригинал" title="Скачать оригинал" aria-busy={downloading} disabled={downloading} onClick={() => void download()}><Icon name="download" /></button>
+          <LiquidCloseButton className="ql-command ql-close" ref={closeButton} aria-label="Закрыть просмотр" title="Закрыть просмотр" onClick={onClose} />
         </div>
       </header>
       <div className="library-preview__surface">
@@ -84,7 +85,7 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVers
         {downloading&&<p role="status">Готовим файл…</p>}
       </footer>}
     </div>
-  </div>
+  </div></PreviewLayer>
 }
 
 function LibraryContent({ content, name }: { content: LibraryPreview; name: string }) {
