@@ -362,6 +362,45 @@ class CaptureActivationStateTests(unittest.TestCase):
         modified['append_writer']['environment'][writer]='foreign'
         with self.assertRaises(w.Refusal):w.reconstruct_capture_previous_binding(snapshot,{**new,**modified})
         with self.assertRaises(w.Refusal):w.reconstruct_capture_previous_binding(snapshot,{**new,'payload':b'foreign'})
+    def test_reverse_publication_replays_only_exact_capability_and_overlay(self):
+        self.active.write_bytes(self.capability);self.overlay.write_bytes(self.new['payload'])
+        retired=dict(self.proof,authoritySha256=self.new['authority_sha256'])
+        def interrupted(path,data,**kw):
+            if path==self.overlay:raise OSError('fixture power loss')
+            path.write_bytes(data)
+        with mock.patch.object(w,'write_private_file',side_effect=interrupted):
+            with self.assertRaises(OSError):w.publish_capture_deactivation(self.root,self.new,self.old,self.manifest,self.inventory,retired)
+        self.assertFalse(self.active.exists());self.assertEqual(self.pending.read_bytes(),self.capability)
+        self.assertEqual(self.overlay.read_bytes(),self.new['payload']);self.assertTrue(self.journal.exists())
+        self.overlay.write_bytes(b'foreign')
+        with self.assertRaises(w.Refusal):w.publish_capture_deactivation(self.root,self.new,self.old,self.manifest,self.inventory,retired)
+        self.overlay.write_bytes(self.new['payload'])
+        result=w.publish_capture_deactivation(self.root,self.new,self.old,self.manifest,self.inventory,retired)
+        self.assertEqual(result['old_authority_sha256'],self.new['authority_sha256'])
+        self.assertEqual(result['new_authority_sha256'],self.old['authority_sha256'])
+        self.assertEqual(self.overlay.read_bytes(),self.old['payload']);self.assertFalse(self.active.exists())
+        self.assertEqual(w.publish_capture_deactivation(self.root,self.new,self.old,self.manifest,self.inventory,retired),result)
+        self.assertEqual(self.profile.read_bytes(),b'v3-profile')
+
+    def test_reverse_cutover_preserves_exact_direction_and_archives_proof(self):
+        self.active.write_bytes(self.capability);self.overlay.write_bytes(self.new['payload'])
+        root=self.root/'maintenance';root.mkdir(mode=0o711);root.chmod(0o711)
+        active=dict(self.proof,phase='active',authoritySha256=self.new['authority_sha256'])
+        roles={'backend':'1'*64,'db':'2'*64,'frontend':'3'*64,'ingress':'4'*64}
+        state=w.begin_capture_cutover(root,self.new,self.manifest,self.inventory,'fixture',active,roles,lambda:None,runtime_sha256='9'*64,reverse=True)
+        self.assertEqual(state['format'],w.CAPTURE_REVERSE_FORMAT)
+        retired=dict(active,phase='retired');state=w.capture_mark_stopped(root,state,retired,lambda:None)
+        receipt=w.publish_capture_deactivation(self.root,self.new,self.old,self.manifest,self.inventory,retired)
+        with self.assertRaises(w.Refusal):w.validate_capture_cutover(dict(state,format=w.CAPTURE_CUTOVER_FORMAT,phase='published',publication=receipt))
+        state=w.capture_mark_published(root,state,receipt,lambda:None)
+        w.capture_finish_publication(root,state);state=w.capture_begin_start(root,state,lambda:None)
+        current=dict(active,generationId='44444444-4444-4444-8444-444444444444',containerId='5'*64,cgroup='/docker/'+'5'*64,authoritySha256=self.old['authority_sha256'])
+        state=w.capture_mark_committing(root,state,current,dict(roles,backend='6'*64),lambda:None)
+        w.archive_reverse_pending(root,state);self.assertFalse(self.pending.exists())
+        self.assertEqual(w.reverse_pending_archive(self.root,receipt['capability_sha256']).read_bytes(),self.capability)
+        w.archive_reverse_pending(root,state);w.capture_retire_cutover(root,state,lambda:None)
+        self.assertIsNone(w.read_capture_cutover(root));self.assertEqual(self.overlay.read_bytes(),self.old['payload'])
+
     def test_exact_retired_prior_and_interrupted_publication(self):
         writes=[]
         def interrupted(path,data,**kw):
