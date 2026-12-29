@@ -76,6 +76,12 @@ export class FileEntity {
   @Column({ type: "timestamp", nullable: true, name: "deletedAt" })
   deletedAt!: Date | null;
 
+  @Column({ type: "uuid", nullable: true })
+  trashGeneration!: string | null;
+
+  @Column({ type: "jsonb", nullable: true })
+  originalParentPath!: string[] | null;
+
   @Column({ nullable: true, name: "parentId" })
   parentId!: number | null;
 

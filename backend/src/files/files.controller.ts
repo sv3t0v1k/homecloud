@@ -232,10 +232,12 @@ export class FilesController {
   async deleteFolderPermanently(
     @NestRequest() req: ExpressRequest & { user: { userId: number } },
     @Param("id") id: string,
+    @Query("trashGeneration") trashGeneration: unknown,
   ) {
     return this.filesService.deleteFolderPermanently(
       req.user.userId,
       parseInt(id, 10),
+      trashGeneration,
     );
   }
 
@@ -251,9 +253,10 @@ export class FilesController {
   @HttpCode(HttpStatus.OK)
   async emptyTrash(
     @NestRequest() req: ExpressRequest & { user: { userId: number } },
+    @Body("snapshotToken") snapshotToken: unknown,
   ) {
     const userId = req.user.userId;
-    return this.filesService.emptyTrash(userId);
+    return this.filesService.emptyTrash(userId, snapshotToken);
   }
 
   @Get("search")
@@ -350,9 +353,10 @@ export class FilesController {
   async deletePermanently(
     @NestRequest() req: ExpressRequest & { user: { userId: number } },
     @Param("id") id: string,
+    @Query("trashGeneration") trashGeneration: unknown,
   ) {
     const userId = req.user.userId;
-    return this.filesService.deleteFilePermanently(userId, parseInt(id, 10));
+    return this.filesService.deleteFilePermanently(userId, parseInt(id, 10), trashGeneration);
   }
 
   @Post(":id/copy")

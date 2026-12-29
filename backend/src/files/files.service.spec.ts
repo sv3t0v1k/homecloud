@@ -846,6 +846,10 @@ describe("FilesService - Authorization Boundary", () => {
         Promise.resolve(entity),
       );
 
+      const originalQuery = qr.manager.query.getMockImplementation();
+      qr.manager.query.mockImplementation(async (sql: string, params: unknown[]) =>
+        sql.includes("ancestor_chain") ? [{visible: true}] : originalQuery(sql, params),
+      );
       const result = await service.updateFolder(1, 7, {
         name: "New",
         parentId: 12,

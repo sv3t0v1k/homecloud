@@ -245,6 +245,7 @@ describeDatabase(
       expect(await files.getTrash(attacker.id)).toEqual({
         files: [],
         folders: [],
+        snapshotToken: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
       expect(await shares.listUserShares(attacker.id)).toEqual([]);
       await expect(

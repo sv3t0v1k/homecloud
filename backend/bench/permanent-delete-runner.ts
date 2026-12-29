@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -169,6 +170,8 @@ export async function measurePermanentDeleteScale(
           isDeleted: true,
           isStarred: false,
           deletedAt: new Date(),
+          trashGeneration: randomUUID(),
+          originalParentPath: [],
           parentId: null,
           folderId: null,
           version: 1,
@@ -192,11 +195,12 @@ export async function measurePermanentDeleteScale(
     )
       throw new Error("Fixture verification failed.");
 
+    const snapshotToken = (await files.getTrash(userId)).snapshotToken;
     const instrument = createPermanentDeleteInstrument();
     instrument.start();
     const started = process.hrtime.bigint();
     try {
-      await files.emptyTrash(userId);
+      await files.emptyTrash(userId, snapshotToken);
       instrument.markServiceReturned();
     } finally {
       instrument.restore();

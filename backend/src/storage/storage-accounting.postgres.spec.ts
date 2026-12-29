@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { FilesService } from "../files/files.service";
 import { DataSource } from "typeorm";
 
 import { ConfigService } from "@nestjs/config";
@@ -114,11 +115,11 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
     // Fail setup if the complete migration inventory is not
     // installed. Do not use Jest assertions outside test blocks.
     if (
-      applied.length !== 64 ||
-      applied.at(-1)?.name !== "AddNfsResumableCapture1792834500000"
+      applied.length !== 65 ||
+      applied.at(-1)?.name !== "AddTrashGeneration1792834600000"
     ) {
       throw new Error(
-        `Expected 64 migrations ending in AddNfsResumableCapture, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
+        `Expected 65 migrations ending in AddTrashGeneration, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
       );
     }
 
@@ -204,6 +205,43 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
     return row.id;
   }
 
+
+  it("keeps historical placements and quota after restoring a nested versioned file then emptying its old tree", async () => {
+    const userId = await owner("1000", "17");
+    const configuredSsd = process.env.UPLOAD_SSD_PATH;
+    let storage: StorageService;
+    delete process.env.UPLOAD_SSD_PATH;
+    try {
+      // This ordinary-file test uses the real permanent storage boundary,
+      // not the SSD mount emulated by other accounting scenarios.
+      storage = new StorageService(new ConfigService({ STORAGE_PATH: root }));
+    } finally {
+      if (configuredSsd !== undefined) process.env.UPLOAD_SSD_PATH = configuredSsd;
+    }
+    const users = new UsersService(db.getRepository(UserEntity));
+    const files = new FilesService(db.getRepository(FileEntity), db.getRepository(FolderEntity), storage, users, copies, true);
+    const outer = await files.createFolder(userId, "A");
+    const child = await files.createFolder(userId, "B", outer.folderId!);
+    const currentKey = `${userId}/current.bin`, historyKey = `${userId}/history.bin`;
+    const currentId = await ordinaryFile(userId, 12, false, currentKey);
+    await db.getRepository(FileEntity).update(currentId, { parentId: child.folderId });
+    fs.mkdirSync(path.join(root,String(userId)),{recursive:true});
+    const current = Buffer.from("twelve bytes"), historical = Buffer.from("older");
+    fs.writeFileSync(path.join(root,currentKey),current);
+    fs.writeFileSync(path.join(root,historyKey),historical);
+    const versionId = randomUUID();
+    await db.query(`INSERT INTO file_versions(id,"fileId","storageLocationId","relativeObjectKey","storagePath",size,"contentGeneration","contentSha256","contentSize")
+      VALUES($1,$2,$3,$4,$5,5,$6,$7,5)`, [versionId,currentId,LEGACY_STORAGE_ID,historyKey,path.join(root,historyKey),randomUUID(),createHash("sha256").update(historical).digest("hex")]);
+    await files.removeFile(userId,currentId);
+    await files.removeFolder(userId,outer.folderId!);
+    expect(await files.restoreFile(userId,currentId)).toMatchObject({parentId:null,parentPath:[]});
+    await files.emptyTrash(userId,(await files.getTrash(userId)).snapshotToken);
+    expect(await files.withVisibleContentFile(userId,currentId,file=>fs.readFileSync(file.storagePath))).toEqual(current);
+    expect(fs.readFileSync(path.join(root,historyKey))).toEqual(historical);
+    expect(await db.query('SELECT id FROM file_versions WHERE "fileId"=$1',[currentId])).toEqual([{id:versionId}]);
+    expect(await db.query('SELECT count(*)::int AS count FROM file_version_cleanup WHERE "userId"=$1',[userId])).toEqual([{count:0}]);
+    expect(await db.query('SELECT "storageUsed" FROM users WHERE id=$1',[userId])).toEqual([{storageUsed:"17"}]);
+  });
   async function publicBinding(userId: number) {
     const [folder] = await db.query(
       `INSERT INTO folders (name, "userId")
