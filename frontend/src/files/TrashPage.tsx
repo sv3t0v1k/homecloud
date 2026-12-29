@@ -127,15 +127,14 @@ export function TrashPage({
 
   function removeItems(items: TrashTarget[]) {
     const keys = new Set(items.map(selectionKey))
-    const selections = new Set(items.map(selectionKey))
-    setSelected((previous) => new Set([...previous].filter((key) => !selections.has(key))))
+    setSelected((previous) => new Set([...previous].filter((key) => !keys.has(key))))
     setState((previous) => previous.status !== 'ready' ? previous : {
       ...previous,
       warning: null,
       contents: {
         ...previous.contents,
-        files: previous.contents.files.filter((item) => !keys.has(`file:${item.id}`)),
-        folders: previous.contents.folders.filter((item) => !keys.has(`folder:${item.id}`)),
+        files: previous.contents.files.filter((item) => !keys.has(selectionKey({ ...item, kind: 'file' }))),
+        folders: previous.contents.folders.filter((item) => !keys.has(selectionKey({ ...item, kind: 'folder' }))),
       },
     })
   }

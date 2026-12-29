@@ -196,6 +196,27 @@ describe('TrashPage', () => {
     expect(calls).toBe(0)
   })
 
+  it('removes only the completed deletion generation while the next snapshot is still loading', async () => {
+    let reads = 0
+    let finish!: (response: AxiosResponse) => void
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/files/trash') {
+        if (++reads === 1) return ok(config, { files: [file(4, 'old.txt'), file(5, 'keep.txt')], folders: [], snapshotToken: 'snapshot' })
+        return await new Promise(resolve => { finish = resolve })
+      }
+      return ok(config, { message: 'restored', name: 'old.txt', parentId: null, parentPath: [] })
+    }
+    render(<TrashPage />)
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Восстановить old.txt' }))
+    await waitFor(() => expect(finish).toBeTypeOf('function'))
+    expect(screen.queryByRole('button', { name: 'Восстановить old.txt' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Восстановить keep.txt' })).toBeVisible()
+    await act(async () => finish(ok({} as InternalAxiosRequestConfig, { files: [{ ...file(4, 'old.txt'), trashGeneration: 'new-gen' }, file(5, 'keep.txt')], folders: [], snapshotToken: 'new-snapshot' })))
+    expect(await screen.findByRole('button', { name: 'Восстановить old.txt' })).toBeVisible()
+    expect(screen.getByRole('checkbox', { name: 'Выбрать old.txt' })).not.toBeChecked()
+  })
+
   it('uses compact accessible icon actions for individual trash items', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, { files: [file(4, 'one.txt')], folders: [], snapshotToken: 'snapshot' })
     render(<TrashPage />)
