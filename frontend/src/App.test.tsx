@@ -19,7 +19,7 @@ describe('authentication UX', () => {
   it('opens each workspace hub tile without merging sections or showing duplicate shelves', async () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
-    apiClient.defaults.adapter = async config => config.url === '/private-shares/incoming' ? response(config,{success:true,data:{items:[],nextCursor:null}}) : config.url === '/external-libraries' ? response(config,{success:true,data:[{id:'dev-library',name:'Архив',available:true}]}) : config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    apiClient.defaults.adapter = async config => config.url === '/private-shares/incoming' ? response(config,{success:true,data:{items:[{id:'c0d0e0f0-1234-4abc-8def-123456789abc',fileId:7,folderId:null,name:'Sample.txt',isFolder:false,ownerName:'Владелец',revokedAt:null,canPreview:false,size:'10',mimeType:'text/plain',createdAt:'2026-12-28T00:00:00Z',updatedAt:'2026-12-28T00:00:00Z'}],nextCursor:null}}) : config.url === '/external-libraries' ? response(config,{success:true,data:[{id:'dev-library',name:'Архив',available:true}]}) : config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
     renderApp('/files/home')
     const user = userEvent.setup()
     expect(await screen.findByRole('region', { name: 'Хранилище' })).toBeVisible()
@@ -28,7 +28,7 @@ describe('authentication UX', () => {
     expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('aria-hidden', 'true')
     expect(document.querySelector('.workspace')).toHaveClass('workspace--hub')
     for (const [label, section] of [['Мои файлы','mine'],['Доступно мне','received'],['Библиотеки','libraries']]) {
-      await user.click(screen.getByRole('link', {name:new RegExp(label)}))
+      await user.click(await screen.findByRole('link', {name:new RegExp(label)}))
       expect(document.querySelector(`[data-workspace-panel="${section}"]`)).toBeInTheDocument()
       expect(document.querySelector('.workspace-glass-grid')).not.toBeInTheDocument()
       expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('data-active', 'false')

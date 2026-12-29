@@ -1,8 +1,12 @@
-import { useRef, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useRef, useSyncExternalStore, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
+import { Link, useNavigate, useOutletContext } from 'react-router-dom'
 import { Icon } from '../ui/Icon'
+import { useSession } from '../auth/SessionContext'
+import { readNfsAppendTargets } from '../external-libraries/nfsAppendRecoveryTargets'
+import { listPendingManagement, managementEvent } from '../external-libraries/libraryManagement'
 import { morphWorkspace } from './workspace-motion'
 import './workspace-hub.css'
+import type { WorkspaceAvailability } from './useWorkspaceAvailability'
 
 export const HUB_PATH = '/files/home'
 export type HubSection = 'mine' | 'received' | 'libraries'
@@ -34,16 +38,31 @@ function GlassTile({ section }: { section: typeof sections[number] }) {
   </Link>
 }
 
+function subscribeRecovery(change: () => void) {
+  const events = ['focus', 'storage', 'homecloud:nfs-append-target', managementEvent]
+  for (const event of events) window.addEventListener(event, change)
+  return () => { for (const event of events) window.removeEventListener(event, change) }
+}
+
 export function WorkspaceHub() {
+  const { availability } = useOutletContext<{ availability: WorkspaceAvailability }>()
+  const { user } = useSession()
+  const recovery = useSyncExternalStore(subscribeRecovery, () => Boolean(user && (
+    readNfsAppendTargets(String(user.id)).length || listPendingManagement(String(user.id)).length
+  )))
+  const pending = availability.received === 'pending' || availability.libraries === 'pending'
+  const visible = sections.filter(section => section.id === 'mine' || (availability[section.id] !== 'empty' && availability[section.id] !== 'pending'))
   return <section className="workspace-hub" aria-label="Хранилище">
-    <div className="workspace-glass-grid">{sections.map(section => <GlassTile key={section.id} section={section}/>)}</div>
+    <div className="workspace-glass-grid" data-count={visible.length}>{visible.map(section => <GlassTile key={section.id} section={section}/>)}</div>
+    {pending && <p className="workspace-access-status" role="status">Проверяем доступ…</p>}
+    {availability.libraries === 'empty' && recovery && <div className="workspace-access-status"><Link className="text-link" to="/files/libraries" state={{workspaceHub:true}}>Проверить операции библиотек</Link></div>}
   </section>
 }
 
-export function WorkspacePanel({ section, children }: { section: HubSection; children: ReactNode }) {
+export function WorkspacePanel({ section, children, availability }: { section: HubSection; children: ReactNode; availability: WorkspaceAvailability }) {
   const navigate = useNavigate()
   return <div className="workspace-panel-shell">
-    <Link to={HUB_PATH} className="workspace-hub-back" onClick={event => { if (!plainClick(event)) return; event.preventDefault(); morphWorkspace(section, 'tile', () => navigate(HUB_PATH)) }}><Icon name="arrow-left"/>Хранилище</Link>
+    <Link to={HUB_PATH} className="workspace-hub-back" onClick={event => { if (!plainClick(event)) return; event.preventDefault(); if (section !== 'mine' && (availability[section] === 'pending' || availability[section] === 'empty')) navigate(HUB_PATH); else morphWorkspace(section, 'tile', () => navigate(HUB_PATH)) }}><Icon name="arrow-left"/>Хранилище</Link>
     <div className="workspace-glass-panel" data-workspace-panel={section}><div className="workspace-panel-content">{children}</div></div>
   </div>
 }

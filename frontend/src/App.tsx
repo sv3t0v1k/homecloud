@@ -29,6 +29,7 @@ import { FavoritesPage } from "./favorites/FavoritesPage"
 import { HolidayPreviewPage } from './holidays/HolidayPreviewPage'
 import { WorkspaceHub, WorkspacePanel, HUB_PATH, type HubSection } from './workspace/WorkspaceHub'
 import { WorkspaceAtmosphere } from './workspace/WorkspaceAtmosphere'
+import { useWorkspaceAvailability } from './workspace/useWorkspaceAvailability'
 
 function App() {
   return (
@@ -128,6 +129,7 @@ function FileBrowserLayout() {
   const [trashOpen, setTrashOpen] = useState(trash)
   const [revision, setRevision] = useState(0)
   const [libraryRevision, setLibraryRevision] = useState(0)
+  const availability = useWorkspaceAvailability(session.user?.id, home, libraryRevision)
   const backgroundRef = useRef<HTMLDivElement>(null)
   const [dockHost, setDockHost] = useState<HTMLDivElement | null>(null)
   const [previewHost, setPreviewHost] = useState<HTMLDivElement | null>(null)
@@ -163,7 +165,7 @@ function FileBrowserLayout() {
       <div className="app-frame" ref={backgroundRef}>
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
         <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} accountOpen={accountOpen} collection={collection} />
-        <main className={home ? "workspace workspace--hub" : "workspace"} id="workspace" tabIndex={-1}><WorkspaceAtmosphere active={home} />{panelSection ? <WorkspacePanel section={panelSection}><Outlet context={{ revision, libraryRevision, openCollection, hubMode }} /></WorkspacePanel> : <Outlet context={{ revision, libraryRevision, openCollection, hubMode }} />}</main>
+        <main className={home ? "workspace workspace--hub" : "workspace"} id="workspace" tabIndex={-1}><WorkspaceAtmosphere active={home} />{panelSection ? <WorkspacePanel section={panelSection} availability={availability}><Outlet context={{ revision, libraryRevision, openCollection, hubMode, availability }} /></WorkspacePanel> : <Outlet context={{ revision, libraryRevision, openCollection, hubMode, availability }} />}</main>
         <div className="workspace-dock" ref={setDockHost}>
           {!received&&<button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>}
         </div>

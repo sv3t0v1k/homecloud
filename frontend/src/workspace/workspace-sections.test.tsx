@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -6,6 +6,7 @@ import { MemoryRouter } from 'react-router-dom'
 import App from '../App'
 import { SessionProvider } from '../auth/SessionContext'
 import { tokenStorage } from '../auth/tokenStorage'
+import { rememberNfsAppendTarget } from '../external-libraries/nfsAppendRecoveryTargets'
 import { apiClient, sessionClient } from '../api/client'
 
 const now='2026-01-01T00:00:00.000Z'
@@ -34,8 +35,8 @@ beforeEach(()=>{
     return response(config,owner)
   }
 })
-afterEach(()=>{cleanup();tokenStorage.clear();apiClient.defaults.adapter=previousApi;sessionClient.defaults.adapter=previousSession})
-function start(){return render(<MemoryRouter initialEntries={['/files/home']}><SessionProvider><App/></SessionProvider></MemoryRouter>)}
+afterEach(()=>{cleanup();localStorage.clear();tokenStorage.clear();apiClient.defaults.adapter=previousApi;sessionClient.defaults.adapter=previousSession})
+function start(route='/files/home'){return render(<MemoryRouter initialEntries={[{pathname:route,state:{workspaceHub:true}}]}><SessionProvider><App/></SessionProvider></MemoryRouter>)}
 async function enter(label:string){
   const u=userEvent.setup()
   await u.click(await screen.findByRole('link',{name:new RegExp(label)}))
@@ -53,8 +54,8 @@ describe('workspace section chrome',()=>{
     expect(within(panel).getByRole('button',{name:'Добавить'})).toBeVisible()
   })
   it('uses the same filter and complete empty state in the received root without write controls',async()=>{
-    start()
-    const {panel,u}=await enter('Доступно мне')
+    start('/files/received')
+    const u=userEvent.setup(),panel=(await screen.findByRole('heading',{name:'Доступно мне'})).closest<HTMLElement>('[data-workspace-panel]')!
     expect(await within(panel).findByRole('heading',{name:'Доступно мне'})).toBeVisible()
     expect(within(panel).queryByRole('navigation',{name:'Путь к доступным файлам'})).toBeNull()
     expect(within(panel).getByRole('searchbox',{name:'Фильтр по имени'})).toHaveClass('directory-filter-input')
@@ -93,5 +94,82 @@ describe('workspace section chrome',()=>{
     await u.click(within(panel).getByRole('button',{name:'Обновить список'}))
     await waitFor(()=>expect(libraryCalls).toBeGreaterThan(requests))
     expect(within(panel).queryByRole('button',{name:'Добавить'})).toBeNull()
+  })
+})
+
+describe('authorized hub tiles',()=>{
+  const names=()=>[...document.querySelectorAll('[data-workspace-tile]')].map(e=>e.getAttribute('data-workspace-tile'))
+  const waitChecked=async()=>{await waitFor(()=>expect(receivedCalls).toBeGreaterThan(0));await waitFor(()=>expect(libraryCalls).toBeGreaterThan(0));await waitFor(()=>expect(screen.queryByText('Проверяем доступ…')).toBeNull())}
+  it('only shows personal storage after both authoritative lists are empty',async()=>{
+    start();await screen.findByRole('link',{name:/Мои файлы/});await waitChecked()
+    expect(names()).toEqual(['mine'])
+  })
+  it('keeps recovery reachable without an empty library tile',async()=>{
+    rememberNfsAppendTarget('1','/external-libraries/c0d0e0f0-1234-4abc-8def-123456789abc/folders/'+'a'.repeat(64)+'/nfs-append')
+    start();await screen.findByRole('link',{name:/Мои файлы/});await waitChecked()
+    expect(names()).toEqual(['mine'])
+    await userEvent.setup().click(screen.getByRole('link',{name:'Проверить операции библиотек'}))
+    expect(await screen.findByRole('button',{name:'Проверить загрузки NFS'})).toBeVisible()
+  })
+  it('never exposes a recovery link for another account',async()=>{
+    rememberNfsAppendTarget('2','/external-libraries/c0d0e0f0-1234-4abc-8def-123456789abc/folders/'+'a'.repeat(64)+'/nfs-append')
+    start();await screen.findByRole('link',{name:/Мои файлы/});await waitChecked()
+    expect(screen.queryByRole('link',{name:'Проверить операции библиотек'})).toBeNull()
+  })
+  it('keeps an authorized offline library visible',async()=>{
+    libraries=[{id:'one',name:'Архив',available:false}]
+    start();await screen.findByRole('link',{name:/Библиотеки/});await waitChecked()
+    expect(names()).toEqual(['mine','libraries'])
+  })
+  it('shows received only if a grant is actually available',async()=>{
+    received=[folder]
+    start();await screen.findByRole('link',{name:/Доступно мне/});await waitChecked()
+    expect(names()).toEqual(['mine','received'])
+  })
+  it('shows all three when both sections are available',async()=>{
+    received=[folder];libraries=[{id:'one',name:'Архив',available:true}]
+    start();await screen.findByRole('link',{name:/Библиотеки/});await waitChecked()
+    expect(names()).toEqual(['mine','received','libraries'])
+  })
+  it('does not interpret failed list access as empty',async()=>{
+    const orig=apiClient.defaults.adapter as (config:InternalAxiosRequestConfig)=>Promise<AxiosResponse>
+    apiClient.defaults.adapter=async config=>{if(config.url==='/external-libraries'){libraryCalls++;throw new Error('offline')}return orig(config)}
+    start();await screen.findByRole('link',{name:/Библиотеки/});await waitChecked()
+    expect(names()).toEqual(['mine','libraries'])
+  })
+  it('follows an empty incoming page with an authorized continuation',async()=>{
+    const orig=apiClient.defaults.adapter as (config:InternalAxiosRequestConfig)=>Promise<AxiosResponse>
+    apiClient.defaults.adapter=async config=>{
+      if(config.url==='/private-shares/incoming'){receivedCalls++;return response(config,config.params?.cursor?{items:[folder],nextCursor:null}:{items:[],nextCursor:grantId})}
+      return orig(config)
+    }
+    start();await screen.findByRole('link',{name:/Доступно мне/});await waitChecked()
+    expect(names()).toEqual(['mine','received']);expect(receivedCalls).toBe(2)
+  })
+  it('coalesces a focus refresh arriving while a previous check is in flight',async()=>{
+    start();await screen.findByRole('link',{name:/Мои файлы/});await waitChecked()
+    const orig=apiClient.defaults.adapter as (config:InternalAxiosRequestConfig)=>Promise<AxiosResponse>
+    let release:(()=>void)|undefined
+    apiClient.defaults.adapter=async config=>{
+      if(config.url==='/private-shares/incoming'&&!release){
+        await new Promise<void>(resolve=>{release=resolve})
+        return response(config,{items:[],nextCursor:null})
+      }
+      return orig(config)
+    }
+    fireEvent.focus(window)
+    await waitFor(()=>expect(release).toBeDefined())
+    received=[folder];fireEvent.focus(window);await act(async()=>release!())
+    expect(await screen.findByRole('link',{name:/Доступно мне/})).toBeVisible()
+  })
+  it('refreshes availability on focus and moves focus safely if access is revoked',async()=>{
+    start();await screen.findByRole('link',{name:/Мои файлы/});await waitChecked()
+    expect(names()).toEqual(['mine'])
+    received=[folder];fireEvent.focus(window)
+    const receivedTile=await screen.findByRole('link',{name:/Доступно мне/})
+    act(()=>receivedTile.focus())
+    received=[];fireEvent.focus(window)
+    await waitFor(()=>expect(names()).toEqual(['mine']))
+    expect(screen.getByRole('link',{name:/Мои файлы/})).toHaveFocus()
   })
 })
