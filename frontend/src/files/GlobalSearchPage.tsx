@@ -1,3 +1,4 @@
+import { PERSONAL_PATH, HUB_PATH } from '../workspace/workspacePaths'
 import { supportsThumbnail } from './previewPng'
 import { canPreviewOwnedFile } from './previewCapability'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
@@ -410,7 +411,7 @@ function SearchPageContent({
     else showInFolder(result)
   }
   function showInFolder(result: Result, crumbs?: SearchCrumb[]) {
-    navigateFromResult(result, result.item.parentId === null ? '/files' : `/files/folders/${result.item.parentId}`, {
+    navigateFromResult(result, result.item.parentId === null ? PERSONAL_PATH : `/files/folders/${result.item.parentId}`, {
       target: { kind: result.kind, id: result.item.id }, ...(crumbs ? { crumbs } : {}),
     })
   }
@@ -441,7 +442,7 @@ function SearchPageContent({
   }
 
   function locationPanel() {
-    return path && !busy ? <div className="search-location-panel" id="search-result-location" aria-label={`Расположение: ${path.result.item.name}`} role="region"><div className="search-location-header"><h3>Расположение</h3><button className="icon-button" aria-label="Закрыть расположение" type="button" onClick={closePath}><Icon name="close" /></button></div><p className="search-location-name">{path.result.item.name}</p>{path.status === 'loading' ? <p role="status">Загружаем путь…</p> : path.status === 'error' ? <><p role="alert">{path.error?.status === 429 ? 'Загрузка пути ограничена. Повторите позже.' : 'Расположение изменилось или недоступно. Обновите результаты.'}</p><button className="button button--ghost" type="button" disabled={(path.retryAt ?? 0) > now} onClick={() => setPathRevision(value => value + 1)}>Повторить загрузку пути</button></> : <><nav aria-label="Путь к найденному объекту"><ol className="search-path"><li><Link to="/files">Мои файлы</Link></li>{path.crumbs.map(crumb => <li key={crumb.id}><span aria-hidden="true">/</span><Link to={`/files/folders/${crumb.id}`}>{crumb.name}</Link></li>)}<li><span aria-hidden="true">/</span><span>{path.result.item.name}</span></li></ol></nav><button className="button button--ghost" type="button" onClick={() => showInFolder(path.result, path.crumbs)}>Показать в папке<Icon name="chevron" /></button></>}</div> : null
+    return path && !busy ? <div className="search-location-panel" id="search-result-location" aria-label={`Расположение: ${path.result.item.name}`} role="region"><div className="search-location-header"><h3>Расположение</h3><button className="icon-button" aria-label="Закрыть расположение" type="button" onClick={closePath}><Icon name="close" /></button></div><p className="search-location-name">{path.result.item.name}</p>{path.status === 'loading' ? <p role="status">Загружаем путь…</p> : path.status === 'error' ? <><p role="alert">{path.error?.status === 429 ? 'Загрузка пути ограничена. Повторите позже.' : 'Расположение изменилось или недоступно. Обновите результаты.'}</p><button className="button button--ghost" type="button" disabled={(path.retryAt ?? 0) > now} onClick={() => setPathRevision(value => value + 1)}>Повторить загрузку пути</button></> : <><nav aria-label="Путь к найденному объекту"><ol className="search-path"><li><Link to={PERSONAL_PATH}>Мои файлы</Link></li>{path.crumbs.map(crumb => <li key={crumb.id}><span aria-hidden="true">/</span><Link to={`/files/folders/${crumb.id}`}>{crumb.name}</Link></li>)}<li><span aria-hidden="true">/</span><span>{path.result.item.name}</span></li></ol></nav><button className="button button--ghost" type="button" onClick={() => showInFolder(path.result, path.crumbs)}>Показать в папке<Icon name="chevron" /></button></>}</div> : null
   }
 
   function rows(results: Result[], label: string) {
@@ -564,7 +565,7 @@ function SearchPageContent({
         type="button"
       ><Icon name="close" /></button>
     </div> : <>
-    <Link className="search-back text-link" to={returnTo}><Icon name="arrow-left" />{returnTo === '/files' ? 'К моим файлам' : 'К исходной папке'}</Link>
+    <Link className="search-back text-link" to={returnTo}><Icon name="arrow-left" />{returnTo === PERSONAL_PATH ? 'К моим файлам' : returnTo === HUB_PATH ? 'К хранилищу' : 'К исходной папке'}</Link>
     <header className="search-page-heading"><div><span className="search-eyebrow">Ваше облако</span><h1 id="global-search-title" ref={heading} tabIndex={-1}>Поиск</h1><p>Во всех моих файлах и папках</p></div><span className="search-scope"><Icon name="lock" />Только ваше пространство</span></header>
     </>}
     <form className="search-form" role="search" aria-label="Глобальный поиск" onSubmit={submit}>

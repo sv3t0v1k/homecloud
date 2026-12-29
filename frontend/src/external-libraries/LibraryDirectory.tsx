@@ -1,3 +1,4 @@
+import { PERSONAL_PATH } from '../workspace/workspacePaths'
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import { Link, useLocation, useNavigate, useOutletContext } from 'react-router-dom'
 import { WorkspaceDirectoryToolbar, WorkspaceEmptyState, WorkspacePageHeader, WorkspaceRefreshButton } from '../workspace/WorkspaceSectionChrome'
@@ -319,7 +320,7 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
   return <section className="files-page library-directory workspace-section-page" aria-labelledby="library-directory-heading">
     <nav className="breadcrumbs" aria-label="Путь библиотеки">
       <ol>
-        <li><Link className="text-link" to={workspaceMode?'/files/libraries':'/files'}>{workspaceMode?'Библиотеки':'Мои файлы'}</Link></li>
+        <li><Link className="text-link" to={workspaceMode?'/files/libraries':PERSONAL_PATH}>{workspaceMode?'Библиотеки':'Мои файлы'}</Link></li>
         {parent||!workspaceMode?<li><span aria-hidden="true">/</span>{parent
           ? <button className="text-link library-crumb" type="button" onClick={() => navigate(path)}>{library.name}</button>
           : <span aria-current="page">{library.name}</span>}</li>:null}

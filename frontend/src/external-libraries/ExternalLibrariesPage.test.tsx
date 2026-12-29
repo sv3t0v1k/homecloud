@@ -3,7 +3,7 @@ import { ApiError } from '../api/errors'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { apiRequest } from '../api/client'
-import { ExternalLibrariesPage, LibraryShelf, AdminLibraries } from './ExternalLibrariesPage'
+import { ExternalLibrariesPage, LibrariesOverviewPage, AdminLibraries } from './ExternalLibrariesPage'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
 vi.mock('../auth/SessionContext', () => ({ useSession: () => ({ user: { id: 8, role: 'USER' } }) }))
@@ -38,7 +38,7 @@ it('labels a prepared NFS resource as read-only and never exposes upload/publish
 
 it('shows offline libraries but does not open them', async () => {
   vi.mocked(apiRequest).mockResolvedValue([{ id: 'library', name: 'Семейный архив', available: false }])
-  render(<MemoryRouter><LibraryShelf /></MemoryRouter>)
+  render(<MemoryRouter><LibrariesOverviewPage /></MemoryRouter>)
   expect(await screen.findByText('Диск недоступен')).toBeVisible()
   expect(screen.queryByRole('link', { name: 'Семейный архив' })).toBeNull()
 })
@@ -50,12 +50,12 @@ it('does not request entries for a library omitted by the user API', async () =>
   expect(apiRequest).toHaveBeenCalledTimes(1)
 })
 
-it('recovers the library shelf independently of personal files', async () => {
+it('recovers the library overview independently of personal files', async () => {
   vi.mocked(apiRequest).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([])
-  render(<MemoryRouter><LibraryShelf /></MemoryRouter>)
+  render(<MemoryRouter><LibrariesOverviewPage /></MemoryRouter>)
   fireEvent.click(await screen.findByRole('button', { name: 'Повторить загрузку библиотек' }))
   expect(apiRequest).toHaveBeenCalledTimes(2)
-  expect(screen.queryByRole('region', { name: 'Библиотеки' })).toBeNull()
+  expect(await screen.findByText('Нет доступных библиотек')).toBeVisible()
 })
 
 it('labels explicitly append-capable sources and libraries without changing read-only permissions', async () => {
@@ -75,12 +75,12 @@ it('labels explicitly append-capable sources and libraries without changing read
   expect(within(reader).getByText('Reader')).toBeVisible()
   expect(within(reader).getByText('NFS, только чтение')).toBeVisible()
 })
-it('labels append-capable library shelf without implying the current user has write permission', async () => {
+it('labels append-capable library overview without implying the current user has write permission', async () => {
   vi.mocked(apiRequest).mockResolvedValue([
     {id:'one',name:'Append',available:true,readOnly:true,appendOnly:true},
     {id:'two',name:'Reader',available:true,readOnly:true}
   ])
-  render(<MemoryRouter><LibraryShelf /></MemoryRouter>)
+  render(<MemoryRouter><LibrariesOverviewPage /></MemoryRouter>)
   expect(await screen.findByText('Добавление по правам')).toBeVisible()
   expect(screen.getByText('NFS · По правам')).toBeVisible()
 })
@@ -255,14 +255,14 @@ it('reselects fresh folder identity after save and never saves from a stale libr
   expect(screen.queryByRole('button',{name:'Сохранить права'})).toBeNull()
 })
 
-it('renders compact library shelf cards with a separate access description and retains opaque navigation and menu actions', async()=>{
+it('renders library overview cards with a separate access description and retains opaque navigation and menu actions', async()=>{
  vi.mocked(apiRequest).mockResolvedValue([
   {id:'one',name:'Медиаархив',available:true,readOnly:true},
   {id:'two',name:'Проекты',available:true,readOnly:true,appendOnly:true},
   {id:'three',name:'Резерв',available:true},
   {id:'four',name:'Неактивный диск',available:false,readOnly:true}
  ])
- render(<MemoryRouter><Routes><Route path="/" element={<LibraryShelf/>}/><Route path="/files/libraries/:id" element={<p>Открыт каталог</p>}/></Routes></MemoryRouter>)
+ render(<MemoryRouter><Routes><Route path="/" element={<LibrariesOverviewPage/>}/><Route path="/files/libraries/:id" element={<p>Открыт каталог</p>}/></Routes></MemoryRouter>)
  const shelf=await screen.findByRole('region',{name:'Библиотеки'})
  const reader=within(shelf).getByRole('link',{name:'Медиаархив'})
  expect(reader).toHaveAttribute('href','/files/libraries/one')

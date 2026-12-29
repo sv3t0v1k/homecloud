@@ -1,7 +1,17 @@
+import { HUB_PATH, PERSONAL_PATH } from '../workspace/workspacePaths'
+
+function searchWorkspacePath(path: unknown): string | null {
+  if (typeof path !== 'string') return null
+  if (path === '/files' || path === '/files/') return PERSONAL_PATH // historical returnTo
+  if (path === HUB_PATH || path === PERSONAL_PATH || /^\/files\/folders\/[1-9]\d*$/.test(path)) return path
+  return null
+}
+
 export function searchOrigin(pathname: string, state: unknown): string {
-  if (/^\/files(?:\/folders\/[1-9]\d*)?$/.test(pathname)) return pathname
+  const current = searchWorkspacePath(pathname)
+  if (current) return current
   const candidate = state && typeof state === 'object' && 'returnTo' in state ? state.returnTo : null
-  return typeof candidate === 'string' && /^\/files(?:\/folders\/[1-9]\d*)?$/.test(candidate) ? candidate : '/files'
+  return searchWorkspacePath(candidate) ?? PERSONAL_PATH
 }
 
 export function searchReturn(state: unknown): string | null {

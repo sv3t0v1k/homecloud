@@ -8,10 +8,10 @@ import { morphWorkspace } from './workspace-motion'
 import './workspace-hub.css'
 import type { WorkspaceAvailability } from './useWorkspaceAvailability'
 
-export const HUB_PATH = '/files/home'
+import { HUB_PATH, PERSONAL_PATH } from './workspacePaths'
 export type HubSection = 'mine' | 'received' | 'libraries'
 const sections = [
-  { id: 'mine', name: 'Мои файлы', summary: 'Личное хранилище', icon: 'folder', to: '/files/personal' },
+  { id: 'mine', name: 'Мои файлы', summary: 'Личное хранилище', icon: 'folder', to: PERSONAL_PATH },
   { id: 'received', name: 'Доступно мне', summary: 'Файлы и папки других пользователей', icon: 'user', to: '/files/received' },
   { id: 'libraries', name: 'Библиотеки', summary: 'Внешние хранилища', icon: 'server', to: '/files/libraries' },
 ] as const
@@ -29,9 +29,9 @@ function GlassTile({ section }: { section: typeof sections[number] }) {
     event.currentTarget.style.setProperty('--light-x', `${(event.clientX - bounds.left) / bounds.width * 100}%`)
     event.currentTarget.style.setProperty('--light-y', `${(event.clientY - bounds.top) / bounds.height * 100}%`)
   }
-  return <Link ref={ref} to={section.to} state={{ workspaceHub: true }} className="workspace-glass-tile" data-workspace-tile={section.id}
+  return <Link ref={ref} to={section.to} className="workspace-glass-tile" data-workspace-tile={section.id}
     onPointerMove={light} onPointerLeave={() => { ref.current?.style.removeProperty('--light-x'); ref.current?.style.removeProperty('--light-y') }}
-    onClick={event => { if (!plainClick(event)) return; event.preventDefault(); morphWorkspace(section.id, 'panel', () => navigate(section.to, { state: { workspaceHub: true } })) }}>
+    onClick={event => { if (!plainClick(event)) return; event.preventDefault(); morphWorkspace(section.id, 'panel', () => navigate(section.to)) }}>
     <span className="workspace-glass-relief" aria-hidden="true"><span className="workspace-glass-core"><Icon name={section.icon}/></span></span>
     <span className="workspace-glass-copy"><strong>{section.name}</strong><small>{section.summary}</small></span>
     <span className="workspace-glass-arrow" aria-hidden="true"><Icon name="chevron"/></span>
@@ -55,7 +55,7 @@ export function WorkspaceHub() {
   return <section className="workspace-hub" aria-label="Хранилище">
     <div className="workspace-glass-grid" data-count={visible.length}>{visible.map(section => <GlassTile key={section.id} section={section}/>)}</div>
     {pending && <p className="workspace-access-status" role="status">Проверяем доступ…</p>}
-    {availability.libraries === 'empty' && recovery && <div className="workspace-access-status"><Link className="text-link" to="/files/libraries" state={{workspaceHub:true}}>Проверить операции библиотек</Link></div>}
+    {availability.libraries === 'empty' && recovery && <div className="workspace-access-status"><Link className="text-link" to="/files/libraries">Проверить операции библиотек</Link></div>}
   </section>
 }
 

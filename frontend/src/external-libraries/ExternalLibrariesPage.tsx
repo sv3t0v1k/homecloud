@@ -1,4 +1,4 @@
-import { Icon } from '../ui/Icon'
+import { PERSONAL_PATH } from '../workspace/workspacePaths'
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { ChevronDown, ChevronRight, Folder as FolderIcon, HardDrive, Plus, Search, RefreshCw, ShieldCheck } from 'lucide-react'
 import { ApiError } from '../api/errors'
@@ -56,33 +56,7 @@ function useLibraryList() {
   }
 }
 
-export function LibraryShelf({showEmpty=false}:{showEmpty?:boolean}={}) {
-  const { user } = useSession()
-  return user ? <LibraryShelfContent key={user.id} ownerId={String(user.id)} showEmpty={showEmpty}/> : null
-}
-
-function LibraryShelfContent({ownerId,showEmpty}:{ownerId:string;showEmpty:boolean}) {
-  const { libraries, failed, retry } = useLibraryList()
-  return <>
-    <NfsAppendRecoveryShelf ownerId={ownerId}/>
-    <LibraryManagementRecovery ownerId={ownerId} onSettled={retry}/>
-    {failed ? <p className="inline-alert external-library-shelf-error">
-      {listError} <button type="button" className="text-link" onClick={retry}>Повторить загрузку библиотек</button>
-    </p> : null}
-    {showEmpty && !libraries && !failed ? <p role="status">Загружаем библиотеки…</p> : null}
-    {showEmpty && libraries?.length === 0 ? <div className="empty-state"><Icon name="server"/><h3>Нет доступных библиотек</h3><p>Здесь появятся подключённые хранилища, к которым у вас есть доступ.</p></div> : null}
-    {libraries?.length ? <section className="external-library-shelf" aria-labelledby="external-library-shelf-title">
-      <h3 id="external-library-shelf-title" className={showEmpty ? 'sr-only' : undefined}>Библиотеки</h3>
-      <ul className="external-library-shelf__rows">
-        {libraries.map(library => <LibraryMount key={library.id} library={library} />)}
-      </ul>
-    </section>:null}
-  </>
-}
-
-/** Dedicated hub section. The old inline shelf remains compact on the
- * legacy root. This overview shows exactly the same authorized sources, with
- * an ordinary local name filter and the existing explicit retry. */
+/** Dedicated hub section: only sources authorized by the user API. */
 export function LibrariesOverviewPage() {
   const {user}=useSession()
   return user ? <LibrariesOverviewContent key={user.id} ownerId={String(user.id)}/> : null
@@ -119,7 +93,7 @@ export function ExternalLibrariesPage({ libraryId }: { libraryId: string }) {
   const library = libraries?.find(item => item.id === libraryId)
   if (library?.available&&user) return <LibraryDirectory key={library.id} library={library} ownerId={String(user.id)} />
   return <section className="files-page library-directory workspace-section-page">
-    <nav className="breadcrumbs" aria-label="Путь к библиотеке"><Link className="text-link" to={workspaceMode?'/files/libraries':'/files'}>{workspaceMode?'Библиотеки':'Мои файлы'}</Link></nav>
+    <nav className="breadcrumbs" aria-label="Путь к библиотеке"><Link className="text-link" to={workspaceMode?'/files/libraries':PERSONAL_PATH}>{workspaceMode?'Библиотеки':'Мои файлы'}</Link></nav>
     <WorkspacePageHeader id="library-unavailable-heading" title={library?.name ?? 'Внешняя библиотека'} description="Внешнее хранилище"/>
     {user&&(libraries!==null||failed)&&<LibraryManagementRecovery ownerId={String(user.id)} libraryId={libraryId} onSettled={retry}/>}
     {failed ? <p className="inline-alert" role="alert">{listError} <button className="text-link" type="button" onClick={retry}>Повторить</button></p> : null}

@@ -1,7 +1,7 @@
 import { ActivityPage } from './activity/ActivityPage'
 import type { CollectionKind } from './ui/CollectionDialog'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Routes, Route, Navigate, Link, Outlet, useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom'
+import { Routes, Route, Navigate, Link, Outlet, useLocation, useNavigate, useOutletContext, useParams, matchPath } from 'react-router-dom'
 
 import { safeOperationError } from './files/operationErrors'
 import { useDialogFocus } from './accessibility/useDialogFocus'
@@ -19,18 +19,20 @@ import { AccountDialog } from './account/AccountDialog'
 import { QuotaBadge } from './account/QuotaBadge'
 import { InitialsAvatar } from './ui/InitialsAvatar'
 import { LibraryGuestPage } from './external-libraries/LibraryGuestPage'
-import { ExternalLibrariesPage, LibraryShelf, LibrariesOverviewPage } from './external-libraries/ExternalLibrariesPage'
+import { ExternalLibrariesPage, LibrariesOverviewPage } from './external-libraries/ExternalLibrariesPage'
 import { PublicSharePage } from './sharing/PublicSharePage'
-import { ReceivedFilesPage, ReceivedShelf } from './private-sharing/ReceivedFilesPage'
+import { ReceivedFilesPage } from './private-sharing/ReceivedFilesPage'
 import { GlobalSearchPage } from './files/GlobalSearchPage'
 import { SearchSessionProvider } from './files/useGlobalSearch'
 import { HolidayDecorAuto, HolidayLogoDecorAuto } from './holidays/HolidayDecor'
 import { FavoritesProvider } from "./favorites/FavoritesContext"
 import { FavoritesPage } from "./favorites/FavoritesPage"
 import { HolidayPreviewPage } from './holidays/HolidayPreviewPage'
-import { WorkspaceHub, WorkspacePanel, HUB_PATH, type HubSection } from './workspace/WorkspaceHub'
+import { WorkspaceHub, WorkspacePanel, type HubSection } from './workspace/WorkspaceHub'
 import { WorkspaceAtmosphere } from './workspace/WorkspaceAtmosphere'
 import { useWorkspaceAvailability } from './workspace/useWorkspaceAvailability'
+import { HUB_PATH, PERSONAL_PATH } from './workspace/workspacePaths'
+import { locatedTarget } from './files/searchNavigation'
 
 function App() {
   return (
@@ -41,9 +43,9 @@ function App() {
         <Route path="/library-share/:token" element={<LibraryGuestRoute />} />
         <Route element={<ProtectedRoute />}>
           <Route path="/files" element={<FileBrowserLayout />}>
-            <Route index element={<DirectoryRoute root />} />
+            <Route index element={<WorkspaceIndexRedirect />} />
             <Route path="home" element={<WorkspaceHub />} />
-            <Route path="personal" element={<DirectoryRoute personal />} />
+            <Route path="personal" element={<DirectoryRoute />} />
             <Route path="folders/:folderId" element={<DirectoryRoute />} />
             <Route path="trash" element={<DirectoryRoute />} />
             <Route path="favorites" element={<FavoritesPage />} />
@@ -75,7 +77,7 @@ function NotFoundPage() {
         <Icon name="cloud" />
         <h2>Страница не найдена</h2>
         <p>Такого адреса в HomeCloud нет. Возможно, ссылка устарела.</p>
-        <Link className="text-link" to="/files">К моим файлам</Link>
+        <Link className="text-link" to={PERSONAL_PATH}>К моим файлам</Link>
       </div>
     </div>
   )
@@ -88,9 +90,17 @@ function LibraryDirectoryRoute() {
   return <ExternalLibrariesPage key={`${user?.id}:${libraryId}:${libraryRevision}`} libraryId={libraryId!} />
 }
 
-function DirectoryRoute({ root = false, personal = false }: { root?: boolean; personal?: boolean }) {
-  const { revision, libraryRevision, hubMode } = useOutletContext<{ revision: number; libraryRevision: number; hubMode: boolean }>()
-  return <FileBrowserPage revision={revision} rootContent={root && !personal && !hubMode ? <><ReceivedShelf/><LibraryShelf key={libraryRevision} /></> : undefined} />
+function WorkspaceIndexRedirect() {
+  const { state, search, hash } = useLocation()
+  // An old generic /files bookmark is the hub. Only a validated explicit
+  // object location from a pre-upgrade history entry is a personal route.
+  const target = locatedTarget(state)
+  return <Navigate to={{ pathname: target ? PERSONAL_PATH : HUB_PATH, search, hash }} state={target ? state : undefined} replace />
+}
+
+function DirectoryRoute() {
+  const { revision } = useOutletContext<{ revision: number }>()
+  return <FileBrowserPage revision={revision} />
 }
 
 function LibrariesOverview() {
@@ -117,13 +127,13 @@ function FileBrowserLayout() {
   const session = useSession()
   const navigate = useNavigate()
   const location = useLocation()
-  const home = location.pathname === HUB_PATH
-  const trash = location.pathname === '/files/trash'
-  const [hubVisited, setHubVisited] = useState(location.pathname === HUB_PATH || location.pathname === '/files/personal' || Boolean(location.state?.workspaceHub))
-  const hubMode = hubVisited || location.pathname === HUB_PATH || location.pathname === '/files/personal' || Boolean(location.state?.workspaceHub)
-  useEffect(() => { if (location.pathname === HUB_PATH || location.pathname === '/files/personal' || location.state?.workspaceHub) setHubVisited(true) }, [location.pathname, location.state])
-  const panelSection: HubSection | null = location.pathname === '/files/personal' || (hubMode && (location.pathname === '/files' || location.pathname.startsWith('/files/folders/'))) ? 'mine' : location.pathname.startsWith('/files/received') ? 'received' : location.pathname.startsWith('/files/libraries') ? 'libraries' : null
-  const received = location.pathname === '/files/received' || location.pathname.startsWith('/files/received/')
+  const home = Boolean(matchPath(HUB_PATH, location.pathname))
+  const trash = Boolean(matchPath('/files/trash', location.pathname))
+  const panelSection: HubSection | null =
+    matchPath(PERSONAL_PATH, location.pathname) || matchPath('/files/folders/:folderId', location.pathname) ? 'mine'
+      : matchPath('/files/received/*', location.pathname) ? 'received'
+      : matchPath('/files/libraries/*', location.pathname) ? 'libraries' : null
+  const received = panelSection === 'received'
   const [accountOpen, setAccountOpen] = useState(false)
   const [collection, setCollection] = useState<CollectionKind | null>(null)
   const [transferVisited, setTransferVisited] = useState(false)
@@ -154,7 +164,7 @@ function FileBrowserLayout() {
     return () => { if (frame && modalOpen) frame.inert = false }
   }, [modalOpen])
 
-  const closeTrash = useCallback(() => { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }, [navigate, trash])
+  const closeTrash = useCallback(() => { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate(PERSONAL_PATH, { replace: true }) }, [navigate, trash])
   return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider centerMode ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider><PreviewLayerProvider host={previewHost}>
     <div className="app-shell ux-v2">
       {offline ? (
@@ -166,12 +176,12 @@ function FileBrowserLayout() {
       <div className="app-frame" ref={backgroundRef}>
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
         <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} accountOpen={accountOpen} collection={collection} />
-        <main className={home ? "workspace workspace--hub" : "workspace"} id="workspace" tabIndex={-1}><WorkspaceAtmosphere active={home} />{panelSection ? <WorkspacePanel section={panelSection} availability={availability}><Outlet context={{ revision, libraryRevision, openCollection, hubMode, availability }} /></WorkspacePanel> : <Outlet context={{ revision, libraryRevision, openCollection, hubMode, availability }} />}</main>
+        <main className={home ? "workspace workspace--hub" : "workspace"} id="workspace" tabIndex={-1}><WorkspaceAtmosphere active={home} />{panelSection ? <WorkspacePanel section={panelSection} availability={availability}><Outlet context={{ revision, libraryRevision, openCollection, hubMode: true, availability }} /></WorkspacePanel> : <Outlet context={{ revision, libraryRevision, openCollection, hubMode: true, availability }} />}</main>
         <div className="workspace-dock" ref={setDockHost}>
           {!received&&<button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>}
         </div>
       </div>
-      {trashOpen ? <TrashDialog onClose={closeTrash} onOpenDestination={(parentId, target) => { setTrashOpen(false); setRevision(value => value + 1); navigate(parentId === null ? "/files" : `/files/folders/${parentId}`, { state: { target } }) }} /> : null}
+      {trashOpen ? <TrashDialog onClose={closeTrash} onOpenDestination={(parentId, target) => { setTrashOpen(false); setRevision(value => value + 1); navigate(parentId === null ? PERSONAL_PATH : `/files/folders/${parentId}`, { state: { target } }) }} /> : null}
       {collection === "activity" ? <ActivityPage onClose={() => setCollection(null)} /> : null}
       {collection === "favorites" ? <FavoritesPage onClose={() => setCollection(null)} /> : null}
       {transferVisited ? <TransferCenter ownerId={session.user?.id} open={collection === "transfers"} onClose={() => setCollection(null)} /> : null}

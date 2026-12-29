@@ -36,7 +36,7 @@ beforeEach(()=>{
   }
 })
 afterEach(()=>{cleanup();localStorage.clear();tokenStorage.clear();apiClient.defaults.adapter=previousApi;sessionClient.defaults.adapter=previousSession})
-function start(route='/files/home'){return render(<MemoryRouter initialEntries={[{pathname:route,state:{workspaceHub:true}}]}><SessionProvider><App/></SessionProvider></MemoryRouter>)}
+function start(route='/files/home'){return render(<MemoryRouter initialEntries={[route]}><SessionProvider><App/></SessionProvider></MemoryRouter>)}
 async function enter(label:string){
   const u=userEvent.setup()
   await u.click(await screen.findByRole('link',{name:new RegExp(label)}))

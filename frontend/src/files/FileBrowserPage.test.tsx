@@ -28,9 +28,9 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = async config => ok(config, config.url === '/files/folders' ? [] : [file(11, 'отчёт.txt', 1), file(12, 'другой.txt', 1)])
     function NavigateToRestored() {
       const navigate = useNavigate()
-      return <button type="button" onClick={() => navigate('/files', { state: { target: { kind: 'file', id: 11 } } })}>Перейти к восстановленному</button>
+      return <button type="button" onClick={() => navigate('/files/personal', { state: { target: { kind: 'file', id: 11 } } })}>Перейти к восстановленному</button>
     }
-    render(<MemoryRouter initialEntries={['/files']}><FileWorkspaceProvider><NavigateToRestored /><Routes><Route path="/files" element={<FileBrowserPage />} /></Routes></FileWorkspaceProvider></MemoryRouter>)
+    render(<MemoryRouter initialEntries={['/files/personal']}><FileWorkspaceProvider><NavigateToRestored /><Routes><Route path="/files/personal" element={<FileBrowserPage />} /></Routes></FileWorkspaceProvider></MemoryRouter>)
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'отчёт.txt' })
     const filter = screen.getByRole('searchbox', { name: 'Фильтр по имени в этой папке' })
@@ -61,7 +61,7 @@ describe('FileBrowserPage', () => {
       if ((config.url?.includes('/previews/') && !config.url.endsWith('/thumbnail')) || config.url?.includes('/viewer/')) { previewRequests++; throw Error('Unexpected preview request') }
       throw Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     const raw = await screen.findByRole('button', { name: 'raw.bin' })
     for (const n of ['raw.bin', 'archive.zip', 'big.docx']) expect(screen.queryByRole('button', { name: `Просмотреть ${n}` })).toBeNull()
@@ -91,7 +91,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/file-versions/7') return ok(config, {fileId:7,name:'report.txt',parentId:null,generation:null,size:10,limit:3,busy:false,versions:[]})
       throw Error(`Unexpected ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', {name:'Действия: report.txt'}))
     expect(screen.queryByRole('menuitem',{name:'История версий'})).toBeNull()
@@ -114,7 +114,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/file-versions/7') return ok(config, {fileId:7,name:'report.txt',parentId:null,generation:null,size:10,limit:3,busy:false,versions:[]})
       throw Error(`Unexpected ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button',{name:'report.txt'})
     await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), new File(['updated'],'report.txt'))
@@ -143,7 +143,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Thumbnail should stay lazy: ${config.url}`)
     }
     try {
-      renderPage('/files')
+      renderPage('/files/personal')
       for (let index = 0; index < formats.length; index++) {
         const row = (await screen.findByRole('button', { name: `media-${index}` })).closest('tr')!
         expect(Boolean(row.querySelector('[data-thumbnail-status]'))).toBe(index < 4)
@@ -161,7 +161,7 @@ describe('FileBrowserPage', () => {
       })))
       throw new Error(`Unexpected request for local icon: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const check = async () => {
       for (const [name, kind] of formats) {
         const row = (await screen.findByRole('button', { name })).closest('tr')!
@@ -192,7 +192,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
 
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     expect(await screen.findByText('report.txt')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Documents' }).closest('tr')).not.toHaveTextContent(/0 Б|байт/)
@@ -211,7 +211,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files') return ok(config, [])
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const button = await screen.findByRole('button', { name: 'Documents' })
     await userEvent.setup().dblClick(button)
     expect(await screen.findByRole('heading', { name: 'Documents' })).toBeInTheDocument()
@@ -222,7 +222,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files/folders/7') return ok(config, folder(7, 'Documents', null))
       return ok(config, config.url === '/files/folders' && !config.params?.parentId ? [folder(7, 'Documents', null)] : [])
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const button = await screen.findByRole('button', { name: 'Documents' })
     button.focus()
     await userEvent.keyboard(key)
@@ -233,7 +233,7 @@ describe('FileBrowserPage', () => {
   it('keeps modifier selection and the folder context menu available', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders'
       ? [folder(7, 'A', null), folder(8, 'B', null), folder(9, 'C', null)] : [])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     const first = await screen.findByRole('button', { name: 'A' })
     await user.click(first)
@@ -262,7 +262,7 @@ describe('FileBrowserPage', () => {
         : [],
     )
 
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
 
     const first = await screen.findByRole('button', {
@@ -330,7 +330,7 @@ describe('FileBrowserPage', () => {
         : [],
     )
 
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
 
     const first = await screen.findByRole('button', {
@@ -428,7 +428,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
 
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     expect(await screen.findByRole('alert')).toHaveTextContent('Не удалось выполнить операцию')
     await user.click(screen.getByRole('button', { name: 'Повторить' }))
@@ -592,7 +592,7 @@ describe('FileBrowserPage', () => {
       }
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     await screen.findByText('В этой папке пока пусто')
     const picker = screen.getByLabelText('Выбрать файл для загрузки')
     expect(picker).toHaveAttribute('multiple')
@@ -645,7 +645,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/uploads/session') sessions++
       return ok(config, [])
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const page = await screen.findByRole('region', { name: 'Мои файлы' })
     fireEvent.drop(page, { dataTransfer: { types: ['Files'], files: [], items: [{ kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true }), getAsFile: () => null }] } })
     expect(await screen.findByRole('alert')).toHaveTextContent('Путь должен быть относительным')
@@ -654,7 +654,7 @@ describe('FileBrowserPage', () => {
 
   it('selects with one click, opens on double click, supports range selection and context actions', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files' ? [file(11, 'first.txt', 1), file(12, 'second.txt', 1)] : [])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     const first = await screen.findByRole('button', { name: 'first.txt' })
     await user.click(first)
@@ -686,7 +686,7 @@ describe('FileBrowserPage', () => {
       if (config.url?.endsWith('/complete')) return ok(config, file(1, 'leaf.txt', 2, 30))
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     await screen.findByText('В этой папке пока пусто')
     const directory = (name: string, children: unknown[]) => ({ name, isDirectory: true, createReader: () => { let read = false; return { readEntries: (resolve: (entries: unknown[]) => void) => { resolve(read ? [] : children); read = true } } } })
     const root = directory('tree', [directory('empty', []), { name: 'leaf.txt', isDirectory: false, file: (resolve: (file: File) => void) => resolve(new File(['ab'], 'leaf.txt')) }])
@@ -742,7 +742,7 @@ describe('FileBrowserPage', () => {
       }
       throw new Error('unexpected request')
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await chooseAction(user, 'source.txt', 'Копировать')
     const dialog = within(screen.getByRole('dialog'))
@@ -773,7 +773,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
 
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByText('В этой папке пока пусто')
     await user.upload(
@@ -796,7 +796,7 @@ describe('FileBrowserPage', () => {
       }
       throw Error(`Unexpected request: ${config.url}`)
     }
-    const view = renderPage('/files'); await screen.findByText('В этой папке пока пусто')
+    const view = renderPage('/files/personal'); await screen.findByText('В этой папке пока пусто')
     const user = userEvent.setup()
     await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), new File(['x'], 'hdd.txt'))
     expect(await screen.findByText('Ожидает записи на HDD')).toBeVisible()
@@ -813,7 +813,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/uploads/session') sessionCalls += 1
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     await screen.findByText('В этой папке пока пусто')
     const user = userEvent.setup()
     await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), new File(['ab'], 'too-large.txt', { type: 'text/plain' }))
@@ -831,7 +831,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await chooseAction(user, 'archive.zip', 'Скачать')
     await waitFor(() => expect(downloadRequests).toBe(1))
@@ -848,7 +848,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name })
     await user.click(screen.getByRole('checkbox', { name: `Выбрать ${name}` }))
@@ -880,7 +880,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'report.txt' })
     await chooseAction(user, 'report.txt', 'Скачать')
@@ -905,7 +905,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'report.txt' })
     expect(screen.queryByRole('button', { name: 'Скачать ZIP' })).not.toBeInTheDocument()
@@ -929,7 +929,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files/download-archives/prepare') throw responseFailure(config, 403, 'Forbidden')
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'report.txt' })
     await user.click(screen.getByRole('checkbox', { name: 'Выбрать Documents' }))
@@ -1043,8 +1043,8 @@ describe('FileBrowserPage', () => {
       if (config.url === '/uploads/session/u-center/complete') return await new Promise<AxiosResponse>(resolve => { finishSaving = () => resolve(ok(config, file(1, 'saving.bin', 1))) })
       throw Error('Unexpected request: ' + config.url)
     }
-    const view = render(<MemoryRouter initialEntries={['/files']}><UploadQueueProvider centerMode ownerId={1874}><FileWorkspaceProvider>
-      <Routes><Route path="/files" element={<FileBrowserPage />} /></Routes><TransferCenter onClose={() => {}} />
+    const view = render(<MemoryRouter initialEntries={['/files/personal']}><UploadQueueProvider centerMode ownerId={1874}><FileWorkspaceProvider>
+      <Routes><Route path="/files/personal" element={<FileBrowserPage />} /></Routes><TransferCenter onClose={() => {}} />
     </FileWorkspaceProvider></UploadQueueProvider></MemoryRouter>)
     try {
       await userEvent.upload(await screen.findByLabelText('Выбрать файл для загрузки'), new File([new Uint8Array([1])], 'saving.bin'))
@@ -1091,11 +1091,11 @@ describe('FileBrowserPage', () => {
     }
     const dockHost = document.createElement('div')
     document.body.append(dockHost)
-    const view = render(<MemoryRouter initialEntries={['/files']}>
+    const view = render(<MemoryRouter initialEntries={['/files/personal']}>
       <WorkspaceDockProvider host={dockHost}>
         <UploadQueueProvider ownerId={874}><FileWorkspaceProvider>
           <Routes>
-            <Route path="/files" element={<FileBrowserPage />} />
+            <Route path="/files/personal" element={<FileBrowserPage />} />
             <Route path="/files/folders/:folderId" element={<FileBrowserPage />} />
           </Routes>
         </FileWorkspaceProvider></UploadQueueProvider>
@@ -1185,7 +1185,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
 
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByText('В этой папке пока пусто')
     await user.upload(
@@ -1207,7 +1207,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files/folders' && config.method === 'post') { payload = JSON.parse(String(config.data)); created = true; return createdResponse(config, {}) }
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByText('В этой папке пока пусто')
     await user.click(screen.getByRole('button', { name: 'Добавить' }))
@@ -1228,7 +1228,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files/11' && config.method === 'delete') present = false
       return ok(config, {})
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await chooseAction(user, 'report.txt', 'Переименовать')
     await user.clear(screen.getByLabelText('Новое название'))
@@ -1268,7 +1268,7 @@ describe('FileBrowserPage', () => {
       mutationCalls += 1
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'Действия: old.txt' })
     await user.dblClick(screen.getByRole('button', { name: 'Destination' }))
@@ -1338,7 +1338,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files/folders/7' && config.method === 'delete') folders = folders.filter((item) => item.id !== 7)
       return ok(config, {})
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await chooseAction(user, 'Project', 'Переименовать')
     await user.clear(screen.getByLabelText('Новое название'))
@@ -1372,7 +1372,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files/11' && config.method === 'delete') { deleted = true; return ok(config, {}) }
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await chooseAction(user, 'remove-me.txt', 'В корзину')
     await user.click(screen.getByRole('button', { name: 'Переместить в корзину' }))
@@ -1387,7 +1387,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files') return ok(config, [file(11, 'report.txt', 1)])
       throw responseFailure(config, 401, 'raw token failure')
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await chooseAction(user, 'report.txt', 'Переименовать')
     await user.clear(screen.getByLabelText('Новое название'))
@@ -1399,7 +1399,7 @@ describe('FileBrowserPage', () => {
   })
   it('returns focus to pointer openers when Safari does not focus clicked buttons', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files' ? [file(11, 'pointer.txt', 1)] : [])
-    renderPage('/files')
+    renderPage('/files/personal')
     const preview = await screen.findByRole('button', { name: 'pointer.txt' })
     fireEvent.doubleClick(preview)
     expect(await screen.findByRole('dialog')).toBeInTheDocument()
@@ -1415,7 +1415,7 @@ describe('FileBrowserPage', () => {
 
   it('supports keyboard menus and restores focus after cancelling a dialog', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files' ? [file(11, 'keyboard.txt', 1)] : [])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     const trigger = await screen.findByRole('button', { name: 'Действия: keyboard.txt' })
     trigger.focus()
@@ -1439,7 +1439,7 @@ describe('FileBrowserPage', () => {
       if (config.method !== 'get') mutations += 1
       return ok(config, config.url === '/files' ? [file(11, 'retained.txt', 2048)] : [])
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByText('retained.txt')
     await user.click(screen.getByRole('button', { name: 'Вид плиткой' }))
@@ -1467,7 +1467,7 @@ describe('FileBrowserPage', () => {
       }
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByText('В этой папке пока пусто')
     const trigger = screen.getByRole('button', { name: 'Добавить' })
@@ -1499,7 +1499,7 @@ describe('FileBrowserPage', () => {
       mutations += 1
       throw responseFailure(config, 409, 'Already exists')
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await chooseAction(user, 'rename.txt', 'Переименовать')
     const input = screen.getByLabelText('Новое название')
@@ -1521,7 +1521,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files') return ok(config, [file(11, 'pending.txt', 1)])
       return await new Promise<AxiosResponse>((_resolve, reject) => { failRename = () => reject(responseFailure(config, 409)) })
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await chooseAction(user, 'pending.txt', 'Переименовать')
     await user.click(screen.getByRole('button', { name: 'Переименовать' }))
@@ -1545,7 +1545,7 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders'
       ? []
       : [file(11, 'big.txt', '2048'), file(12, 'small.txt', '10'), file(13, 'mid.txt', '512')])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'big.txt' })
 
@@ -1577,7 +1577,7 @@ describe('FileBrowserPage', () => {
 
   it('offers one accessible toggle for both view icons and never preselects on hover', async () => {
     apiClient.defaults.adapter = async config => ok(config, config.url === '/files' ? [file(11, 'view.txt', '10')] : [])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'view.txt' })
     const toggle = screen.getByRole('button', { name: 'Вид плиткой' })
@@ -1607,7 +1607,7 @@ describe('FileBrowserPage', () => {
   it('chooses a sort criterion in the popover with keyboard, current check and predictable focus', async () => {
     sessionStorage.setItem('homecloud.directorySort', JSON.stringify({ key: 'name', direction: 'desc' }))
     apiClient.defaults.adapter = async config => ok(config, config.url === '/files' ? [file(11, 'alpha.txt', '100'), file(12, 'zeta.txt', '10')] : [])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'alpha.txt' })
     const trigger = screen.getByRole('button', { name: 'Критерий сортировки: Название' })
@@ -1658,7 +1658,7 @@ describe('FileBrowserPage', () => {
     try {
       sessionStorage.clear()
       apiClient.defaults.adapter = async config => ok(config, config.url === '/files' ? [file(11, 'alpha.txt', '100'), file(12, 'zeta.txt', '10')] : [])
-      renderPage('/files')
+      renderPage('/files/personal')
       const user = userEvent.setup()
       await screen.findByRole('button', { name: 'alpha.txt' })
       const rows = () => Array.from(document.querySelectorAll('.directory-row .file-name')).map(button => button.textContent)
@@ -1691,7 +1691,7 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders'
       ? [folder(7, 'Архив', null)]
       : [file(11, 'report.txt', '10'), file(12, 'photo.png', '20')])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'report.txt' })
 
@@ -1724,7 +1724,7 @@ describe('FileBrowserPage', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('checkbox', { name: 'Выбрать private.txt' }))
     await user.type(screen.getByRole('searchbox', { name: 'Фильтр по имени в этой папке' }), 'report')
@@ -1768,7 +1768,7 @@ describe('FileBrowserPage', () => {
       } else if (config.url?.endsWith('/restore')) trashed.delete(id)
       return ok(config, {})
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'a.txt' }))
     await user.click(screen.getByRole('button', { name: 'Выбрать всё' }))
@@ -1816,7 +1816,7 @@ describe('FileBrowserPage', () => {
       return ok(config, {})
     }
 
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     for (const name of ['a.txt', 'b.txt', 'c.txt']) {
       await user.click(await screen.findByRole('checkbox', { name: `Выбрать ${name}` }))
@@ -1869,7 +1869,7 @@ describe('FileBrowserPage', () => {
       return ok(config, {})
     }
 
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'a.txt' }))
     await user.click(screen.getByRole('button', { name: 'Выбрать всё' }))
@@ -1947,7 +1947,7 @@ describe('FileBrowserPage', () => {
       }
 
       try {
-        const view = renderPage('/files')
+        const view = renderPage('/files/personal')
         const user = userEvent.setup()
 
         if (operation === 'single') {
@@ -2029,7 +2029,7 @@ describe('FileBrowserPage', () => {
       deleted.push(config.url!)
       return ok(config, {})
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'private.txt' }))
     await user.type(screen.getByRole('searchbox', { name: 'Фильтр по имени в этой папке' }), 'hidden')
@@ -2050,7 +2050,7 @@ describe('FileBrowserPage', () => {
 
   it('shows a dedicated state when the filter matches nothing', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'report.txt', '10')])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'report.txt' })
 
@@ -2073,7 +2073,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files/11/restore' && config.method === 'post') trashed = false
       return ok(config, {})
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await chooseAction(user, 'report.txt', 'В корзину')
     await user.click(screen.getByRole('button', { name: 'Переместить в корзину' }))
@@ -2098,7 +2098,7 @@ describe('FileBrowserPage', () => {
       if (restore && config.method === 'post') { trashed.delete(Number(restore[1])); restored.push(config.url!); return ok(config, {}) }
       throw new Error(`Unexpected request: ${config.method} ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'a.txt' })
     await user.click(screen.getByRole('checkbox', { name: 'Выбрать a.txt' }))
@@ -2115,7 +2115,7 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders'
       ? [folder(7, 'Архив', null)]
       : [file(11, 'a.txt', 1), file(12, 'b.txt', 1)])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     const row = await screen.findByRole('button', { name: 'a.txt' })
     await user.keyboard('{Control>}a{/Control}')
@@ -2131,7 +2131,7 @@ describe('FileBrowserPage', () => {
 
   it('opens the bulk trash confirmation with Delete', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'a.txt', 1)])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     const rowButton = await screen.findByRole('button', { name: 'a.txt' })
     const metadata = within(rowButton.closest('tr')!).getByText('Текстовый документ')
@@ -2169,7 +2169,7 @@ describe('FileBrowserPage', () => {
         throw new Error(`Unexpected request: ${config.url}`)
       }
 
-      renderPage('/files')
+      renderPage('/files/personal')
       const user = userEvent.setup()
 
       await user.click(await screen.findByRole('checkbox', {
@@ -2225,7 +2225,7 @@ describe('FileBrowserPage', () => {
 
   it('opens the rename dialog with F2 for a single selection', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'a.txt', 1)])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'a.txt' }))
 
@@ -2235,7 +2235,7 @@ describe('FileBrowserPage', () => {
 
   it('shows the shortcuts reference with ? and from the toolbar button', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'a.txt', 1)])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     const row = await screen.findByRole('button', { name: 'a.txt' })
     row.focus()
@@ -2256,7 +2256,7 @@ describe('FileBrowserPage', () => {
       ? [folder(7, 'Архив', null)]
       : [file(11, 'a.txt', 1), file(12, 'b.txt', 1)])
     sessionStorage.clear()
-    renderPage('/files')
+    renderPage('/files/personal')
     const first = await screen.findByRole('button', { name: 'Архив' })
     first.focus()
 
@@ -2274,7 +2274,7 @@ describe('FileBrowserPage', () => {
 
   it('ignores page shortcuts while typing in the folder filter', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'a.txt', 1)])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('button', { name: 'a.txt' })
 
@@ -2298,7 +2298,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files/11/move') moved = true
       return ok(config, {})
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const fileRow = (await screen.findByRole('button', { name: 'a.txt' })).closest('tr')!
     const folderRow = screen.getByRole('button', { name: 'Архив' }).closest('tr')!
 
@@ -2325,7 +2325,7 @@ describe('FileBrowserPage', () => {
       mutations.push({ url: config.url, method: config.method })
       return ok(config, {})
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const folderRow = (await screen.findByRole('button', { name: 'Архив' })).closest('tr')!
 
     const transfer = dataTransfer()
@@ -2346,7 +2346,7 @@ describe('FileBrowserPage', () => {
       if (config.url?.endsWith('/move')) { moves.push(config.url); return ok(config, {}) }
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('checkbox', { name: 'Выбрать a.txt' }))
     await user.click(screen.getByRole('checkbox', { name: 'Выбрать b.txt' }))
@@ -2371,7 +2371,7 @@ describe('FileBrowserPage', () => {
       if (config.url === '/files/12/move' && denied) throw responseFailure(config, 500, 'private error')
       return ok(config, {})
     }
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('checkbox', { name: 'Выбрать a.txt' }))
     await user.click(screen.getByRole('checkbox', { name: 'Выбрать b.txt' }))
@@ -2419,7 +2419,7 @@ describe('FileBrowserPage', () => {
 
   it('opens a context menu at the cursor and closes it with Escape returning focus', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'a.txt', 1)])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     const name = await screen.findByRole('button', { name: 'a.txt' })
 
@@ -2438,7 +2438,7 @@ describe('FileBrowserPage', () => {
 
   it('runs context menu actions and closes on outside pointer down', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'a.txt', 1)])
-    renderPage('/files')
+    renderPage('/files/personal')
     const user = userEvent.setup()
     const row = (await screen.findByRole('button', { name: 'a.txt' })).closest('tr')!
 
@@ -2476,7 +2476,7 @@ function renderPage(path: string) {
     <MemoryRouter initialEntries={[path]}>
       <FileWorkspaceProvider>
         <Routes>
-          <Route path="/files" element={<FileBrowserPage />} />
+          <Route path="/files/personal" element={<FileBrowserPage />} />
           <Route path="/files/folders/:folderId" element={<FileBrowserPage />} />
         </Routes>
       </FileWorkspaceProvider>
@@ -2490,10 +2490,10 @@ function renderNavigablePage() {
     return <button onClick={() => navigate('/files/folders/7')} type="button">Go to current folder</button>
   }
   return render(
-    <MemoryRouter initialEntries={['/files']}>
+    <MemoryRouter initialEntries={['/files/personal']}>
       <Navigation />
       <Routes>
-        <Route path="/files" element={<FileBrowserPage />} />
+        <Route path="/files/personal" element={<FileBrowserPage />} />
         <Route path="/files/folders/:folderId" element={<FileBrowserPage />} />
       </Routes>
     </MemoryRouter>,

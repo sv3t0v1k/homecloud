@@ -108,7 +108,7 @@ function limitFirstSearch(retryAfter = '10') {
 
 async function beginRateLimitedSearch(retryAfter = '10') {
   limitFirstSearch(retryAfter)
-  renderWorkspace('/files')
+  renderWorkspace('/files/personal')
 
   const user = userEvent.setup()
 
@@ -145,7 +145,7 @@ describe('global search in the shared authenticated workspace', () => {
 
   it('holds a filter-only Spotlight search across close/reopen and closes the filter draft on Escape', async () => {
     searchResult = { ...searchResult, files: [file()] }
-    renderWorkspace('/files')
+    renderWorkspace('/files/personal')
     const user = userEvent.setup()
     await screen.findByRole('heading', { name: 'Мои файлы' })
     await user.click(screen.getByRole('button', { name: 'Поиск во всех файлах' }))
@@ -329,7 +329,7 @@ describe('global search in the shared authenticated workspace', () => {
   it('keeps the real discovered upload queue mounted across directory → Spotlight → folder → Back', async () => {
     discoveredSessions = [{ uploadId: '00000000-0000-4000-8000-000000000001', filename: 'paused-upload.bin', totalSize: 2048, chunkSize: 1024, totalChunks: 2, uploadedSize: 1024, parentId: null, status: 'uploading', expiresAt: '2027-01-01T00:00:00Z' }]
     searchResult.folders = [folder()]
-    renderWorkspace('/files')
+    renderWorkspace('/files/personal')
     const user = userEvent.setup()
     const launcher = await screen.findByRole('button', { name: 'Передачи' })
     await waitFor(() => expect(launcher).toHaveTextContent('1'))
@@ -350,7 +350,7 @@ describe('global search in the shared authenticated workspace', () => {
     })
 
     // Spotlight must not replace the current directory.
-    expect(screen.getByTestId('route')).toHaveTextContent(/^\/files$/)
+    expect(screen.getByTestId('route')).toHaveTextContent(/^\/files\/personal$/)
     expect(
       within(screen.getByRole('main')).getByRole('button', {
         name: 'report-folder',
@@ -376,7 +376,7 @@ describe('global search in the shared authenticated workspace', () => {
     expect(await screen.findByRole('heading', {
       name: 'Мои файлы',
     })).toBeInTheDocument()
-    expect(screen.getByTestId('route')).toHaveTextContent(/^\/files$/)
+    expect(screen.getByTestId('route')).toHaveTextContent(/^\/files\/personal$/)
     expect(screen.queryByRole('region', {
       name: 'Поиск во всём облаке',
     })).not.toBeInTheDocument()
@@ -423,7 +423,7 @@ describe('global search in the shared authenticated workspace', () => {
       })
     }
 
-    renderWorkspace('/files')
+    renderWorkspace('/files/personal')
 
     const user = userEvent.setup()
 
@@ -486,7 +486,7 @@ describe('global search in the shared authenticated workspace', () => {
       name: 'Мои файлы',
     })
 
-    expect(screen.getByTestId('route').textContent).toBe('/files')
+    expect(screen.getByTestId('route').textContent).toBe('/files/personal')
 
     // Back does not unexpectedly open the overlay.
     expect(screen.queryByRole('region', {
@@ -553,7 +553,7 @@ describe('global search in the shared authenticated workspace', () => {
         })
       }
 
-      renderWorkspace('/files')
+      renderWorkspace('/files/personal')
 
       const user = userEvent.setup()
 
@@ -605,7 +605,7 @@ describe('global search in the shared authenticated workspace', () => {
         name: 'Мои файлы',
       })
 
-      expect(screen.getByTestId('route').textContent).toBe('/files')
+      expect(screen.getByTestId('route').textContent).toBe('/files/personal')
       expect(searchCalls()).toHaveLength(2)
 
       // Expire the real 60-second cache without waiting
@@ -727,7 +727,7 @@ describe('global search in the shared authenticated workspace', () => {
     'preserves Spotlight context for unfinished draft with intermediate clear=%s',
     async clearFirst => {
       searchResult.folders = [folder()]
-      renderWorkspace('/files')
+      renderWorkspace('/files/personal')
 
       const user = userEvent.setup()
 
@@ -823,7 +823,7 @@ describe('global search in the shared authenticated workspace', () => {
   it('does not retain Spotlight context across logout and a new login of the same owner', async () => {
     searchResult.folders = [folder()]
 
-    renderWorkspace('/files')
+    renderWorkspace('/files/personal')
 
     const user = userEvent.setup()
 
@@ -1001,7 +1001,7 @@ describe('global search in the shared authenticated workspace', () => {
 
   it('searches automatically after typing and opens a result with the keyboard', async () => {
     searchResult.folders = [folder()]
-    renderWorkspace('/files')
+    renderWorkspace('/files/personal')
     const user = userEvent.setup()
 
     await screen.findByRole('heading', { name: 'Мои файлы' })
@@ -1038,7 +1038,7 @@ describe('global search in the shared authenticated workspace', () => {
       offset: 0,
     })
 
-    expect(screen.getByTestId('route')).toHaveTextContent(/^\/files$/)
+    expect(screen.getByTestId('route')).toHaveTextContent(/^\/files\/personal$/)
     expect(input).toHaveFocus()
 
     await user.keyboard('{ArrowDown}')
