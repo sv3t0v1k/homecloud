@@ -19,6 +19,7 @@ import { PreviewTitlebar } from './PreviewTitlebar'
 import { PreviewLayer } from '../ui/PreviewLayer'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { PdfViewer } from './PdfViewer'
+import { loadPdfRuntime, PreviewBuildChangedError, PREVIEW_BUILD_CHANGED_MESSAGE } from './loadPdfRuntime'
 import { fetchOfficePdf, isOfficeCandidate, OFFICE_PREVIEW_LIMIT_TEXT, OFFICE_SOURCE_MAX } from './officePreview'
 
 export type PreviewFile = Pick<FileItem, 'id' | 'name'> &
@@ -508,7 +509,7 @@ export function PreviewModal({
 
     async function loadOriginalPdf() {
       // PDF.js is not part of the initial application bundle.
-      const runtime = await import('./pdfRuntime')
+      const runtime = await loadPdfRuntime(controller.signal)
 
       if (stale()) return
 
@@ -565,6 +566,7 @@ export function PreviewModal({
     function failOffice(error: unknown) {
       if (stale()) return
       controller.abort()
+      if (error instanceof PreviewBuildChangedError) { setState(previewFailure(error)); return }
       if (error instanceof ApiError && [401, 403, 404, 410].includes(error.status ?? 0)) {
         setState(previewFailure(error))
         return
@@ -574,7 +576,7 @@ export function PreviewModal({
 
     async function loadOfficePdf() {
       if (Number(current.size) > OFFICE_SOURCE_MAX) throw new Error('Office size limit')
-      const runtime = await import('./pdfRuntime')
+      const runtime = await loadPdfRuntime(controller.signal)
       if (stale()) return
       const data = await fetchOfficePdf(`/previews/${current.id}/office`, controller.signal)
       if (stale()) return
@@ -660,7 +662,7 @@ export function PreviewModal({
         const content=await readPrivateText(session,controller.signal)
         if(!stale())setState({status:'ready',preview:{type:'text',mimeType:'text/plain',content,truncated:session.truncated}})
       }else if(session.mimeType==='application/pdf'){
-        const runtime=await import('./pdfRuntime')
+        const runtime=await loadPdfRuntime(controller.signal)
         if(stale()){void session.close();return}
         const handle=runtime.createPdfDocument(session,controller.signal,failPdf)
         const pdf=await handle.ready
@@ -1050,6 +1052,7 @@ function pdfFailure(error: unknown): PreviewState {
 }
 
 function previewFailure(error: unknown): PreviewState {
+  if (error instanceof PreviewBuildChangedError) return { status: 'error', message: PREVIEW_BUILD_CHANGED_MESSAGE }
   const status = error instanceof ApiError ? error.status : undefined
   const unavailable = status === 401 || status === 403 || status === 404 || status === 410
   return { status: 'error', message: previewErrorMessage(error), action: unavailable ? undefined : status === 400 || status === 413 || status === 415 ? 'download' : 'retry' }
