@@ -24,6 +24,25 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = undefined
   })
 
+  it('reveals and locates a restored object even when the current folder has a conflicting name filter', async () => {
+    apiClient.defaults.adapter = async config => ok(config, config.url === '/files/folders' ? [] : [file(11, 'отчёт.txt', 1), file(12, 'другой.txt', 1)])
+    function NavigateToRestored() {
+      const navigate = useNavigate()
+      return <button type="button" onClick={() => navigate('/files', { state: { target: { kind: 'file', id: 11 } } })}>Перейти к восстановленному</button>
+    }
+    render(<MemoryRouter initialEntries={['/files']}><FileWorkspaceProvider><NavigateToRestored /><Routes><Route path="/files" element={<FileBrowserPage />} /></Routes></FileWorkspaceProvider></MemoryRouter>)
+    const user = userEvent.setup()
+    await screen.findByRole('button', { name: 'отчёт.txt' })
+    const filter = screen.getByRole('searchbox', { name: 'Фильтр по имени в этой папке' })
+    await user.type(filter, 'другой')
+    expect(screen.queryByRole('button', { name: 'отчёт.txt' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Перейти к восстановленному' }))
+    const item = await screen.findByRole('button', { name: 'отчёт.txt' })
+    await waitFor(() => expect(item.closest('tr')).toHaveClass('is-located'))
+    expect(filter).toHaveValue('')
+    expect(item).toHaveFocus()
+  })
+
   it('offers preview only for metadata-backed supported files, including content-sniffed .bin text', async () => {
     const fixtures = [
       { ...file(900, 'raw.bin', 4096), mimeType: 'application/octet-stream' },

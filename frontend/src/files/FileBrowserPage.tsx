@@ -819,18 +819,25 @@ function DirectoryTable({
   const favorites = useFavorites()
   const favoriteItems = (id: number) => favorites ? [favorites.action(ownFavoriteKey(id))] : []
   const workspace = useFileWorkspace()
+  const [filter, setFilter] = useState('')
   const [highlight, setHighlight] = useState<{ key: string; navigation: string } | null>(null)
   const appliedLocation = useRef<string>()
   useEffect(() => {
     if (!locatedKey || appliedLocation.current === locationKey) return
     const exists = [...contents.files.map(item => `file:${item.id}`), ...contents.folders.map(item => `folder:${item.id}`)].includes(locatedKey)
     if (!exists) return
+    const row = directoryRef.current?.querySelector<HTMLElement>(`[data-object-key="${locatedKey}"]`)
+    if (!row) {
+      // A navigation to an exact object must not be hidden by an earlier
+      // name filter. Wait for the newly rendered row before consuming it.
+      if (filter.trim()) setFilter('')
+      return
+    }
     appliedLocation.current = locationKey
     setHighlight({ key: locatedKey, navigation: locationKey })
-    const row = directoryRef.current?.querySelector<HTMLElement>(`[data-object-key="${locatedKey}"]`)
-    row?.scrollIntoView?.({ block: 'center' })
+    row.scrollIntoView?.({ block: 'center' })
     row?.querySelector<HTMLButtonElement>('.file-name')?.focus({ preventScroll: true })
-  }, [locatedKey, locationKey, contents])
+  }, [locatedKey, locationKey, contents, filter])
   useEffect(() => {
     if (!highlight) return
     const timer = window.setTimeout(() => setHighlight(null), 4000)
@@ -890,7 +897,6 @@ function DirectoryTable({
     )
   }, [selection.size])
   const [sort, setSort] = useState<DirectorySort>(() => readSavedSort(typeof sessionStorage === 'undefined' ? undefined : sessionStorage))
-  const [filter, setFilter] = useState('')
   const [compactTools, setCompactTools] = useState(() => Boolean(window.matchMedia?.('(max-width: 700px)').matches))
   useEffect(() => {
     const media = window.matchMedia?.('(max-width: 700px)')
