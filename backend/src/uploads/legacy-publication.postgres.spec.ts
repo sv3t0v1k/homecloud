@@ -176,11 +176,12 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
         await barrier.entered;
         // This must finish while assembly owns its fence. With the former row
         // lock, deletion waits for the session and the subsequent user lock cycles.
+        await bounded(files.removeFolder(owner.id, target));
+        const trash = await files.getTrash(owner.id);
         if (mode === "empty-trash") {
-          await bounded(files.removeFolder(owner.id, target));
-          await bounded(files.emptyTrash(owner.id));
+          await bounded(files.emptyTrash(owner.id, trash.snapshotToken));
         } else {
-          await bounded(files.deleteFolderPermanently(owner.id, target));
+          await bounded(files.deleteFolderPermanently(owner.id, target, trash.folders.find(f => f.id === target)!.trashGeneration));
         }
         expect(await source.getRepository(FolderEntity).findOneBy({ id: target })).toBeNull();
         expect(await used(owner.id)).toBe(0);
@@ -218,6 +219,32 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
       expect(await used(owner.id)).toBe(0);
       await uploads.abortUpload(owner.id, session.uploadId);
       expect((await uploads.getUploadLimits(owner.id)).quotaRemainingBytes).toBe(128);
+    } finally {
+      barrier.release();
+      await bounded(completion);
+      barrier.restore();
+    }
+  }, 10000);
+
+  it("rejects publication when the ancestor mirror is detached during assembly", async () => {
+    const owner = await user();
+    const ancestor = await folder(owner.id);
+    const target = await folder(owner.id, ancestor);
+    const { session, bytes } = await staged(owner.id, target);
+    const barrier = pauseBeforePublication(session);
+    const completion = uploads.completeUpload(owner.id, session.uploadId).catch((error: unknown) => error);
+    try {
+      await barrier.entered;
+      await source.query(`UPDATE files SET "parentId"=NULL WHERE "folderId"=$1`, [target]);
+      barrier.release();
+      expect(await bounded(completion)).toMatchObject({ status:404 });
+      expect(await source.getRepository(FileEntity).countBy({ uploadId: session.uploadId })).toBe(0);
+      expect(await used(owner.id)).toBe(0);
+      // Correcting metadata may restore visibility; retry preserves source bytes.
+      await source.query(`UPDATE files SET "parentId"=$2 WHERE "folderId"=$1`, [target, ancestor]);
+      const result = await bounded(uploads.completeUpload(owner.id,session.uploadId));
+      await assertPublished(session,bytes,result);
+      expect(await used(owner.id)).toBe(bytes.length);
     } finally {
       barrier.release();
       await bounded(completion);
@@ -329,7 +356,9 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
     const completion = uploads.completeUpload(owner.id, session.uploadId).catch((error: unknown) => error);
     try {
       await barrier.entered;
-      await bounded(files.deleteFolderPermanently(owner.id, target));
+      await bounded(files.removeFolder(owner.id, target));
+      const trash = await files.getTrash(owner.id);
+      await bounded(files.deleteFolderPermanently(owner.id, target, trash.folders.find(f => f.id === target)!.trashGeneration));
       expect((await source.getRepository(UploadSessionEntity).findOneByOrFail({ id: session.id })).parentId).toBeNull();
       expect(await source.getRepository(FolderEntity).findOneBy({ id: target })).toBeNull();
       barrier.release();

@@ -7,6 +7,7 @@ import {
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import { tokenStorage } from '../auth/tokenStorage'
+import { createNfsCaptureClient } from '../external-libraries/nfsCaptureClient'
 import {
   API_BASE_URL,
   apiClient,
@@ -67,6 +68,44 @@ describe('API client', () => {
     expect(refreshCalls).toBe(1)
     expect(protectedCalls).toBe(6)
     expect(tokenStorage.getRefreshToken()).toBe('new-refresh')
+  })
+
+  it('refreshes one expired NAS state read without replaying any NAS mutation', async () => {
+    const path='/external-libraries/11111111-1111-4111-8111-111111111111/folders/'+'a'.repeat(64)+'/nfs-append/capture'
+    const id='22222222-2222-4222-8222-222222222222'
+    const receipt={operationId:id,name:'large.bin',size:'16777216',confirmedBytes:'8388608',state:'uploading' as const,active:false,revision:'8'}
+    tokenStorage.set({ accessToken: 'old-access', refreshToken: 'old-refresh' })
+    let refreshCalls = 0
+    const requests: string[] = []
+    sessionClient.defaults.adapter = async config => {
+      refreshCalls++
+      return response(config,200,{ success:true,data:{accessToken:'new-access',refreshToken:'new-refresh'} })
+    }
+    apiClient.defaults.adapter = async config => {
+      requests.push(config.method??'')
+      if(config.headers.Authorization==='Bearer old-access' || config.method==='post')throw responseError(config,401)
+      return response(config,200,{ success:true,data:receipt })
+    }
+    const client=createNfsCaptureClient(path,new AbortController().signal)
+    await expect(client.status(id)).resolves.toEqual(receipt)
+    expect(refreshCalls).toBe(1)
+    await expect(client.advance(receipt)).rejects.toMatchObject({status:401})
+    expect(refreshCalls).toBe(1)
+    expect(requests).toEqual(['get','get','post'])
+  })
+
+  it('expires the terminal NAS reading session and never repeats the read after failed refresh', async () => {
+    const path='/external-libraries/11111111-1111-4111-8111-111111111111/folders/'+'a'.repeat(64)+'/nfs-append/capture'
+    tokenStorage.set({ accessToken: 'expired', refreshToken: 'expired-refresh' })
+    let reads=0, refreshes=0
+    apiClient.defaults.adapter=async config=>{reads++;throw responseError(config,401)}
+    sessionClient.defaults.adapter=async config=>{refreshes++;throw responseError(config,401)}
+    const client=createNfsCaptureClient(path,new AbortController().signal)
+    await expect(client.list()).rejects.toMatchObject({kind:'authentication'})
+    expect([reads,refreshes]).toEqual([1,1])
+    expect(tokenStorage.getAccessToken()).toBeNull()
+    await expect(client.list()).rejects.toThrow()
+    expect([reads,refreshes]).toEqual([1,1])
   })
 
   it('clears the session after a terminal refresh 401 without recursion', async () => {

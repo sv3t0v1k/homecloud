@@ -1,3 +1,4 @@
+import { AddTrashGeneration1792834600000 } from "../migrations/1792834600000-AddTrashGeneration";
 import { CreateFileActivity1792833600000 } from "../migrations/1792833600000-CreateFileActivity";
 import { ActiveSessionManagement1792833200000 } from "../migrations/1792833200000-ActiveSessionManagement";
 import { StorageLocationEntity } from "../entities/storage-location.entity";
@@ -103,6 +104,7 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
     await new PublicShareAppearance1792832400000().up(migrationRunner);
     await new PublicFolderShowcase1792832600000().up(migrationRunner);
     await new ActiveSessionManagement1792833200000().up(migrationRunner);
+    await new AddTrashGeneration1792834600000().up(migrationRunner);
     await dataSource.query(
       `INSERT INTO "${schema}"."users" ("id", "email", "password", "isActive") VALUES ($1, $2, $3, $4)`,
       [testUserId, "test@test", "test-password", true],

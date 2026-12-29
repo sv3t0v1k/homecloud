@@ -17,7 +17,7 @@ describe('file operation API contracts', () => {
       return ok(config, {})
     }
     try {
-      const result = await runFileBatch([1, 2, 3].map((id) => ({ kind: 'file' as const, id })), (item) => permanentlyDelete(item.kind, item.id))
+      const result = await runFileBatch([1, 2, 3].map((id) => ({ kind: 'file' as const, id })), (item) => permanentlyDelete(item.kind, item.id, 'generation'))
       expect(result.succeeded).toHaveLength(2)
       expect(result.failed?.item.id).toBe(3)
       await vi.advanceTimersByTimeAsync(500)
@@ -26,9 +26,9 @@ describe('file operation API contracts', () => {
   })
 
   it('uses FolderEntity ids and exact mutation payloads', async () => {
-    const requests: Array<{ method?: string; url?: string; data?: unknown }> = []
+    const requests: Array<{ method?: string; url?: string; data?: unknown; params?: unknown }> = []
     apiClient.defaults.adapter = async (config) => {
-      requests.push({ method: config.method, url: config.url, data: config.data ? JSON.parse(String(config.data)) : undefined })
+      requests.push({ method: config.method, url: config.url, data: config.data ? JSON.parse(String(config.data)) : undefined, ...(config.params ? { params: config.params } : {}) })
       return ok(config, config.url === '/files/trash' ? { files: [], folders: [] } : {})
     }
     await createFolder('Docs', 7)
@@ -37,8 +37,8 @@ describe('file operation API contracts', () => {
     await copyFile(11, 7)
     await moveToTrash('folder', 7)
     await restoreTrashItem('folder', 7)
-    await permanentlyDelete('file', 11)
-    await emptyTrash()
+    await permanentlyDelete('file', 11, 'generation')
+    await emptyTrash('snapshot')
     await getTrash()
     expect(requests).toEqual([
       { method: 'post', url: '/files/folders', data: { name: 'Docs', parentId: 7 } },
@@ -47,8 +47,8 @@ describe('file operation API contracts', () => {
       { method: 'post', url: '/files/11/copy', data: { targetParentId: 7 } },
       { method: 'delete', url: '/files/folders/7', data: undefined },
       { method: 'post', url: '/files/folders/7/restore', data: undefined },
-      { method: 'delete', url: '/files/11/permanent', data: undefined },
-      { method: 'post', url: '/files/empty-trash', data: undefined },
+      { method: 'delete', url: '/files/11/permanent', data: undefined, params: { trashGeneration: 'generation' } },
+      { method: 'post', url: '/files/empty-trash', data: { snapshotToken: 'snapshot' } },
       { method: 'get', url: '/files/trash', data: undefined },
     ])
   })

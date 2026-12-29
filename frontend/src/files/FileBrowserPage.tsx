@@ -1,4 +1,6 @@
 import { NfsCaptureCenter } from '../external-libraries/NfsCaptureCenter'
+import { NfsCaptureDiscoveryProvider } from '../external-libraries/NfsCaptureDiscovery'
+import { useNfsCaptureDiscovery } from '../external-libraries/nfsCaptureDiscoveryContext'
 import { externalTransfers } from './externalTransferStatus'
 import { CollectionDialog } from '../ui/CollectionDialog'
 import { FileVersionPanel } from "./FileVersionPanel"
@@ -817,18 +819,25 @@ function DirectoryTable({
   const favorites = useFavorites()
   const favoriteItems = (id: number) => favorites ? [favorites.action(ownFavoriteKey(id))] : []
   const workspace = useFileWorkspace()
+  const [filter, setFilter] = useState('')
   const [highlight, setHighlight] = useState<{ key: string; navigation: string } | null>(null)
   const appliedLocation = useRef<string>()
   useEffect(() => {
     if (!locatedKey || appliedLocation.current === locationKey) return
     const exists = [...contents.files.map(item => `file:${item.id}`), ...contents.folders.map(item => `folder:${item.id}`)].includes(locatedKey)
     if (!exists) return
+    const row = directoryRef.current?.querySelector<HTMLElement>(`[data-object-key="${locatedKey}"]`)
+    if (!row) {
+      // A navigation to an exact object must not be hidden by an earlier
+      // name filter. Wait for the newly rendered row before consuming it.
+      if (filter.trim()) setFilter('')
+      return
+    }
     appliedLocation.current = locationKey
     setHighlight({ key: locatedKey, navigation: locationKey })
-    const row = directoryRef.current?.querySelector<HTMLElement>(`[data-object-key="${locatedKey}"]`)
-    row?.scrollIntoView?.({ block: 'center' })
+    row.scrollIntoView?.({ block: 'center' })
     row?.querySelector<HTMLButtonElement>('.file-name')?.focus({ preventScroll: true })
-  }, [locatedKey, locationKey, contents])
+  }, [locatedKey, locationKey, contents, filter])
   useEffect(() => {
     if (!highlight) return
     const timer = window.setTimeout(() => setHighlight(null), 4000)
@@ -888,7 +897,6 @@ function DirectoryTable({
     )
   }, [selection.size])
   const [sort, setSort] = useState<DirectorySort>(() => readSavedSort(typeof sessionStorage === 'undefined' ? undefined : sessionStorage))
-  const [filter, setFilter] = useState('')
   const [compactTools, setCompactTools] = useState(() => Boolean(window.matchMedia?.('(max-width: 700px)').matches))
   useEffect(() => {
     const media = window.matchMedia?.('(max-width: 700px)')
@@ -1538,7 +1546,7 @@ export function UploadQueueProvider({ ownerId, children, centerMode = false }: {
     return () => { window.removeEventListener('online', online); queue.dispose() }
   }, [queue])
   return <DirectoryMotionContext.Provider value={motionHistory}>
-    <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}{!centerMode && <WorkspaceDockItem><UploadManager queue={queue} /></WorkspaceDockItem>}</UploadQueueContext.Provider>
+    <UploadQueueContext.Provider value={queue}><NfsCaptureDiscoveryProvider key={ownerId} ownerId={String(ownerId)}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}{!centerMode && <WorkspaceDockItem><UploadManager queue={queue} /></WorkspaceDockItem>}</NfsCaptureDiscoveryProvider></UploadQueueContext.Provider>
     </DirectoryMotionContext.Provider>
 }
 
@@ -1549,13 +1557,31 @@ function transferTab(item: UploadQueueItem): TransferTab {
   return 'active'
 }
 
+// A live capture can also appear in its durable NAS list. Count it once,
+// while keeping ordinary external replacements/uploads as separate activity.
+function useExternalTransferOverview() {
+  const discovery = useNfsCaptureDiscovery()
+  const external = useSyncExternalStore(externalTransfers.subscribe, externalTransfers.getSnapshot)
+  const nasKeys = new Set(discovery.rows?.flatMap(row => row.receipts?.map(receipt => row.target + ':' + receipt.operationId) ?? []) ?? [])
+  const live = new Map<string, string>()
+  const unmatched = external.filter(operation => {
+    if (!operation.captureKey) return true
+    if (live.has(operation.captureKey)) return false
+    live.set(operation.captureKey, operation.label)
+    return !nasKeys.has(operation.captureKey)
+  })
+  const unknown = discovery.targets.length > 0 && (discovery.checking || discovery.targets.some(target =>
+    !discovery.rows?.some(row => row.target === target && row.receipts !== null)))
+  return { discovery, unmatched, live, nasCount: nasKeys.size, unknown }
+}
+
 export function TransferLauncher({ onOpen, expanded = false }: { onOpen(): void; expanded?: boolean }) {
   const queue = useContext(UploadQueueContext)
   if (!queue) throw new Error('Transfer launcher requires an upload queue')
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
-  const external = useSyncExternalStore(externalTransfers.subscribe, externalTransfers.getSnapshot)
-  const pending = items.filter(item => transferTab(item) !== 'finished').length + external.length
-  return <button className="button button--ghost liquid-topbar-button liquid-topbar-transfers" type="button" aria-label="Передачи" aria-haspopup="dialog" aria-expanded={expanded} onClick={event => { onOpen(); event.currentTarget.focus() }}>
+  const { discovery, unmatched, nasCount, unknown } = useExternalTransferOverview()
+  const pending = items.filter(item => transferTab(item) !== 'finished').length + unmatched.length + nasCount
+  return <button className="button button--ghost liquid-topbar-button liquid-topbar-transfers" type="button" aria-label="Передачи" aria-haspopup="dialog" aria-expanded={expanded} aria-description={pending > 0 ? `Незавершённых передач: ${pending}` : unknown ? "Состояние NAS не подтверждено" : undefined} onClick={event => { if (!expanded) discovery.refresh(); onOpen(); event.currentTarget.focus() }}>
     <span className="transfer-launcher-icon" aria-hidden="true"><Icon name="sort" />{pending > 0 && <span className="transfer-badge">{Math.min(pending, 99)}{pending > 99 ? '+' : ''}</span>}</span>
     <span className="liquid-topbar-label" aria-hidden="true">Передачи</span>
   </button>
@@ -1565,7 +1591,7 @@ export function TransferCenter({ onClose, ownerId, open = true }: { onClose(): v
   const queue = useContext(UploadQueueContext)
   if (!queue) throw new Error('Transfer center requires an upload queue')
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
-  const external = useSyncExternalStore(externalTransfers.subscribe, externalTransfers.getSnapshot)
+  const { unmatched: external, live, nasCount, unknown } = useExternalTransferOverview()
   const speed = useQueueUploadSpeed(items)
   const destinations = useUploadDestinations(items)
   const recovery = useSyncExternalStore(queue.subscribe, queue.getTreeRecovery, queue.getTreeRecovery)
@@ -1576,16 +1602,18 @@ export function TransferCenter({ onClose, ownerId, open = true }: { onClose(): v
   const rows = (group: UploadQueueItem[]) => <ul className="upload-queue">{group.map(item => <UploadRow center key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
   return <CollectionDialog kind="transfers" open={open} onClose={onClose}>
     <div className="transfer-center">
-      {(active.length > 0 || external.length > 0) && <div className="transfer-center-summary"><div><strong>Личные загрузки в работе: {active.length}</strong></div>
+      {(active.length > 0 || attention.length > 0 || external.length > 0 || nasCount > 0) && <div className="transfer-center-summary"><div><strong>Личные загрузки в работе: {active.length}</strong></div>
+        {attention.length > 0 && <div><strong>Личные загрузки требуют действия: {attention.length}</strong></div>}
+        {nasCount > 0 && <div><strong>Незавершённые загрузки NAS: {nasCount}</strong></div>}
         {external.length > 0 && <div><strong>Внешние операции в работе: {external.length}</strong></div>}
         {speed && <div><strong>{formatUploadSpeed(speed.bytesPerSecond)}</strong>{speed.etaSeconds != null && <small>До конца передачи {formatEta(speed.etaSeconds)}</small>}</div>}</div>}
       {(activeRecovery || durability) && <div className="inline-alert" role="status"><p>{activeRecovery?.message ?? durability}</p>{activeRecovery && <><p>Папка назначения: <strong>{activeRecovery.destination}</strong></p><button className="button button--ghost" type="button" onClick={() => { queue.offerTreeRecovery(null); void activeRecovery.run().catch((error: unknown) => {if (!queue.getTreeRecovery()) queue.warnTreeDurability(error instanceof Error ? error.message : 'Не удалось продолжить папку.')}) }}>{activeRecovery.label}</button></>}</div>}
-      {!active.length && !attention.length && !external.length && <div className="empty-state transfer-empty"><Icon name="sort"/><h3>Нет текущих передач</h3><p className="muted">Новые загрузки появятся здесь.</p></div>}
+      {!active.length && !attention.length && !external.length && !nasCount && !unknown && !activeRecovery && !durability && <div className="empty-state transfer-empty"><Icon name="sort"/><h3>Нет текущих передач</h3><p className="muted">Новые загрузки появятся здесь.</p></div>}
       {active.length > 0 && <section className="transfer-group" aria-label="В работе"><h3>В работе <span>{active.length}</span></h3>{rows(active)}</section>}
       {attention.length > 0 && <section className="transfer-group transfer-attention" aria-label="Требуют действия"><h3>Требуют действия <span>{attention.length}</span></h3>{rows(attention)}
       {attention.some(item => item.state === 'error' && item.canRetry && !item.cancellationPending) && <button className="button button--ghost" type="button" onClick={() => queue.retryFailed()}>Повторить временные сбои</button>}</section>}
-      {external.length > 0 && <section className="transfer-downloads" aria-label="Внешние операции"><h3>Внешние операции</h3><ul>{external.map((operation, index) => <li key={index}><Icon name="server"/><strong>{operation.label}</strong><span>В работе</span></li>)}</ul></section>}
-      {ownerId && <NfsCaptureCenter key={ownerId} ownerId={String(ownerId)} />}
+      {external.length > 0 && <section className="transfer-downloads" aria-label="Внешние операции"><h3>Внешние операции</h3><ul>{external.map((operation, index) => <li className="transfer-external-row" key={index}><Icon name="server"/><strong>{operation.label}</strong><span>В работе</span></li>)}</ul></section>}
+      {ownerId && <NfsCaptureCenter key={ownerId} ownerId={String(ownerId)} live={live} />}
     </div>
   </CollectionDialog>
 }

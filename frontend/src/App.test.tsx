@@ -260,7 +260,7 @@ describe('authentication UX', () => {
       if (config.url === '/files/trash') {
         if (emptied) await new Promise<void>(resolve => { finishReload = resolve })
         return response(config, { success: true, data: {
-          files: emptied ? [] : [{ id: 4, name: 'old.txt', deletedAt: null }], folders: [],
+          files: emptied ? [] : [{ id: 4, name: 'old.txt', deletedAt: null, trashGeneration: 'generation', originalParentPath: [] }], folders: [], snapshotToken: 'snapshot',
         } })
       }
       return isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
@@ -299,7 +299,7 @@ describe('authentication UX', () => {
       }
       if (config.url === '/files/trash') {
         if (emptied && outcome === 'refetch-failed') throw responseError(config, 500, 'failed')
-        return response(config, { success: true, data: { files: [{ id: emptied ? 5 : 4, name: emptied ? 'new.txt' : 'old.txt', deletedAt: null }], folders: [] } })
+        return response(config, { success: true, data: { files: [{ id: emptied ? 5 : 4, name: emptied ? 'new.txt' : 'old.txt', deletedAt: null, trashGeneration: 'generation', originalParentPath: [] }], folders: [], snapshotToken: 'snapshot' } })
       }
       return isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
     }
@@ -319,7 +319,7 @@ describe('authentication UX', () => {
   it('keeps trash open when a nested destructive confirmation is cancelled', async () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
-    apiClient.defaults.adapter = async (config) => config.url === '/files/trash' ? response(config, { success: true, data: { files: [{ id: 4, name: 'old.txt', deletedAt: null }], folders: [] } }) : isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    apiClient.defaults.adapter = async (config) => config.url === '/files/trash' ? response(config, { success: true, data: { files: [{ id: 4, name: 'old.txt', deletedAt: null, trashGeneration: 'generation', originalParentPath: [] }], folders: [], snapshotToken: 'snapshot' } }) : isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
     renderApp('/files')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'Открыть корзину' }))

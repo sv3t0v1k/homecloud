@@ -33,6 +33,7 @@ describe("FilesService - Authorization Boundary", () => {
       find: jest.fn(),
       delete: jest.fn(),
       query: jest.fn(async (sql: string, params: unknown[]) => {
+        if (sql.includes("WITH RECURSIVE subtree")) return [{ depth: 1 }];
         if (sql.includes("SELECT id FROM folders WHERE"))
           return [{ id: params[0] }];
         if (sql.includes("SELECT id FROM users WHERE"))
@@ -456,7 +457,8 @@ describe("FilesService - Authorization Boundary", () => {
       qr.manager.query.mockImplementation(
         async (sql: string, params: unknown[]) => {
           if (sql.includes('FROM "users" u')) return [row];
-          if (sql.includes("SELECT id FROM folders WHERE"))
+          if (sql.includes("WITH RECURSIVE subtree")) return [{ depth: 1 }];
+        if (sql.includes("SELECT id FROM folders WHERE"))
             return [{ id: params[0] }];
           if (sql.includes("SELECT id FROM users WHERE"))
             return [{ id: params[0] }];
@@ -626,7 +628,8 @@ describe("FilesService - Authorization Boundary", () => {
           find: jest.fn(),
           delete: jest.fn(),
           query: jest.fn(async (sql: string, params: unknown[]) => {
-            if (sql.includes("SELECT id FROM folders WHERE"))
+            if (sql.includes("WITH RECURSIVE subtree")) return [{ depth: 1 }];
+        if (sql.includes("SELECT id FROM folders WHERE"))
               return [{ id: params[0] }];
             if (sql.includes('FROM "users" u'))
               return [
@@ -846,6 +849,10 @@ describe("FilesService - Authorization Boundary", () => {
         Promise.resolve(entity),
       );
 
+      const originalQuery = qr.manager.query.getMockImplementation();
+      qr.manager.query.mockImplementation(async (sql: string, params: unknown[]) =>
+        sql.includes("ancestor_chain") ? [{visible: true, depth: 1}] : originalQuery(sql, params),
+      );
       const result = await service.updateFolder(1, 7, {
         name: "New",
         parentId: 12,

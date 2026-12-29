@@ -132,7 +132,10 @@ try:
  try:api('sharing/public/'+share['token']);raise AssertionError('Revoked share active')
  except urllib.error.HTTPError as err:assert err.code in (403,404)
  api('files/'+str(trashid)+'/restore',token=token,data={});assert api('files/'+str(trashid)+'/download',token=token)[1]==payload
- api('files/'+str(trashid),token=token,method='DELETE');api('files/'+str(trashid)+'/permanent',token=token,method='DELETE')
+ api('files/'+str(trashid),token=token,method='DELETE')
+ trash=unpack(api('files/trash',token=token)[1])
+ generation=next(row['trashGeneration'] for row in trash['files'] if row['id']==trashid)
+ api('files/'+str(trashid)+'/permanent?trashGeneration='+generation,token=token,method='DELETE')
  api('auth/logout',token=token,data={'refreshToken':auth['refreshToken']})
  assert api('auth/login',data={'email':'pair@example.invalid','password':'PairPassword938475!'})[0] in (200,201)
  for path in ('health','health/ready','metrics'):

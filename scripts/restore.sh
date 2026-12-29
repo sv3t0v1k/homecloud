@@ -182,6 +182,7 @@ validation_psql() {
 validate_restored_database() {
   local HC_PRIVATE_GRANTS=false EXPECTED_PRIVATE_GRANT_MIGRATIONS PRIVATE_GRANT_CATALOG
   local HC_NFS_CAPTURE=false EXPECTED_NFS_CAPTURE_MIGRATIONS
+  local HC_TRASH_GENERATION=false HC_OWNER_CANCEL=false EXPECTED_TRASH_MIGRATIONS EXPECTED_HOTFIX_MIGRATIONS EXPECTED_RELEASE_CATALOG
   local HC113=false EXPECTED_HISTORY_MIGRATIONS HISTORY_CATALOG HC112=false HC112_LIBRARY_ENABLED=false HC112_MANAGEMENT=false HC112_REPLACEMENT=false HC112_CAPTURE=false EXPECTED_REPLACEMENT_MIGRATIONS EXPECTED_MANAGEMENT_MIGRATIONS EXPECTED_ENABLED_MIGRATIONS EXPECTED_RELEASE_BASE_MIGRATIONS EXPECTED_RELEASE_MIGRATIONS RELEASE_CATALOG
   local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS MIGRATION_JSON EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_PREVIEW_MIGRATIONS EXPECTED_VIEWER_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
   TABLE_COUNT=$(validation_psql -tAc \
@@ -196,8 +197,8 @@ validate_restored_database() {
     13) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks" ;;
     15) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities" ;;
     17) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations" ;;
-    18|19|20|21|24|26|27|28|29|30|35|37|38|39|40) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
-    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29/30/35/37/38/39/40-table schema, found $TABLE_COUNT" ;;
+    18|19|20|21|24|26|27|28|29|30|35|37|38|39|40|41) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
+    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29/30/35/37/38/39/40/41-table schema, found $TABLE_COUNT" ;;
   esac
   if [ "$TABLE_COUNT" -ge 19 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES viewer_capabilities"
@@ -238,8 +239,11 @@ validate_restored_database() {
   if [ "$TABLE_COUNT" -ge 39 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES storage_history_samples"
   fi
-  if [ "$TABLE_COUNT" = 40 ]; then
+  if [ "$TABLE_COUNT" -ge 40 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES private_share_grants"
+  fi
+  if [ "$TABLE_COUNT" = 41 ]; then
+    EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES ssd_owner_cancellation_requests"
   fi
   for t in $EXPECTED_TABLE_NAMES; do
     EXISTS=$(validation_psql -tAc \
@@ -413,8 +417,14 @@ except (ValueError, TypeError):
 1792834400000:CreatePrivateShareGrants1792834400000"
         EXPECTED_NFS_CAPTURE_MIGRATIONS="$EXPECTED_PRIVATE_GRANT_MIGRATIONS
 1792834500000:AddNfsResumableCapture1792834500000"
+        EXPECTED_TRASH_MIGRATIONS="$EXPECTED_NFS_CAPTURE_MIGRATIONS
+1792834600000:AddTrashGeneration1792834600000"
+        EXPECTED_HOTFIX_MIGRATIONS="$EXPECTED_TRASH_MIGRATIONS
+1792834700000:EnableOwnerSsdCancellation1792834700000"
         if [ "$TABLE_COUNT" -ge 35 ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ENABLED_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_BASE_MIGRATIONS" ]; then
           case "$MIGRATIONS" in
+            "$EXPECTED_HOTFIX_MIGRATIONS") [ "$TABLE_COUNT" = 41 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true; HC_PRIVATE_GRANTS=true; HC_NFS_CAPTURE=true; HC_TRASH_GENERATION=true; HC_OWNER_CANCEL=true ;;
+            "$EXPECTED_TRASH_MIGRATIONS") [ "$TABLE_COUNT" = 40 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true; HC_PRIVATE_GRANTS=true; HC_NFS_CAPTURE=true; HC_TRASH_GENERATION=true ;;
             "$EXPECTED_NFS_CAPTURE_MIGRATIONS") [ "$TABLE_COUNT" = 40 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true; HC_PRIVATE_GRANTS=true; HC_NFS_CAPTURE=true ;;
             "$EXPECTED_PRIVATE_GRANT_MIGRATIONS") [ "$TABLE_COUNT" = 40 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true; HC_PRIVATE_GRANTS=true ;;
             "$EXPECTED_HISTORY_MIGRATIONS") [ "$TABLE_COUNT" = 39 ] || die "Schema migration set differs from confirmed inventory"; HC112_LIBRARY_ENABLED=true; HC112_MANAGEMENT=true; HC112_REPLACEMENT=true; HC112_CAPTURE=true; HC113=true ;;
@@ -1194,21 +1204,21 @@ WITH t AS (
   SELECT c.oid,c.relname,c.relkind,c.relpersistence,c.relispartition,c.relrowsecurity,c.relforcerowsecurity
   FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'
     AND c.relname IN ('file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup',
-                      'files','folders','users','upload_sessions','ssd_finalization_operations')
+                      'files','folders','users','upload_sessions','ssd_finalization_operations','ssd_owner_cancellation_requests')
 ), f AS (
   SELECT p.* FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND (
     starts_with(p.proname,'exact_version_') OR starts_with(p.proname,'exact_ssd_version_')
     OR starts_with(p.proname,'exact_legacy_version_') OR p.proname IN (
       'reject_file_version_update','guard_file_version_operation_update','lock_file_version_placement','check_file_version_placement',
       'guard_file_version_target_mutation','guard_file_version_folder_mutation','guard_file_version_cleanup_update','check_version_session_terminal','release_aborted_version_session',
-      'guard_ssd_reserved_file','guard_ssd_file_assignment','guard_ssd_cancellation','check_ssd_cancellation','preview_file_generation'))
+      'guard_ssd_reserved_file','guard_ssd_file_assignment','guard_ssd_cancellation','check_ssd_cancellation','guard_ssd_owner_cancel_request','guard_ssd_owner_cancel_commit','preview_file_generation'))
 ), inventory AS (
  SELECT jsonb_build_array('table',relname,relkind,relpersistence,relispartition,relrowsecurity,relforcerowsecurity)::text AS line FROM t
  UNION ALL SELECT jsonb_build_array('column',relname,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,a.attgenerated,pg_get_expr(d.adbin,d.adrelid,false))::text
  FROM t JOIN pg_attribute a ON a.attrelid=t.oid LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attnum>0 AND NOT a.attisdropped
  UNION ALL SELECT jsonb_build_array('constraint',relname,conname,pg_get_constraintdef(k.oid,false),convalidated,condeferrable,condeferred,connoinherit)::text FROM t JOIN pg_constraint k ON k.conrelid=t.oid
  UNION ALL SELECT jsonb_build_array('index',relname,pg_get_indexdef(i.indexrelid,0,false),i.indisvalid,i.indisready,i.indislive)::text FROM t JOIN pg_index i ON i.indrelid=t.oid
- UNION ALL SELECT jsonb_build_array('trigger',relname,g.tgname,pg_get_triggerdef(g.oid,false),g.tgenabled,g.tgdeferrable,g.tginitdeferred)::text FROM t JOIN pg_trigger g ON g.tgrelid=t.oid WHERE NOT g.tgisinternal AND (g.tgfoid IN (SELECT oid FROM f) OR relname IN ('file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup'))
+ UNION ALL SELECT jsonb_build_array('trigger',relname,g.tgname,pg_get_triggerdef(g.oid,false),g.tgenabled,g.tgdeferrable,g.tginitdeferred)::text FROM t JOIN pg_trigger g ON g.tgrelid=t.oid WHERE NOT g.tgisinternal AND (g.tgfoid IN (SELECT oid FROM f) OR relname IN ('file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup','ssd_owner_cancellation_requests'))
  UNION ALL SELECT jsonb_build_array('policy',relname,p.polname,p.polcmd,p.polpermissive,p.polroles,pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))::text FROM t JOIN pg_policy p ON p.polrelid=t.oid
  UNION ALL SELECT jsonb_build_array('rule',relname,r.rulename,r.ev_enabled,pg_get_ruledef(r.oid,false))::text FROM t JOIN pg_rewrite r ON r.ev_class=t.oid
  UNION ALL SELECT jsonb_build_array('inheritance',relname,i.inhseqno)::text FROM t JOIN pg_inherits i ON i.inhrelid=t.oid OR i.inhparent=t.oid
@@ -1217,10 +1227,18 @@ WITH t AS (
 -- PostgreSQL pg_dump/replay deparses the following exact arrays as
 -- individual text casts; normalize only the allowlisted equivalent forms.
 , normalized AS (SELECT replace(replace(replace(replace(replace(replace(replace(replace(replace(line,$replay$ARRAY[('ADMIN'::character varying)::text, ('USER'::character varying)::text]$replay$,$source$(ARRAY['ADMIN'::character varying, 'USER'::character varying])::text[]$source$),$replay$ARRAY[('assembling'::character varying)::text, ('verified'::character varying)::text, ('publishing'::character varying)::text, ('published'::character varying)::text, ('committed'::character varying)::text, ('cancelling'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['assembling'::character varying, 'verified'::character varying, 'publishing'::character varying, 'published'::character varying, 'committed'::character varying, 'cancelling'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('cancelling'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['cancelling'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('committed'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['committed'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('owner'::character varying)::text, ('public'::character varying)::text]$replay$,$source$(ARRAY['owner'::character varying, 'public'::character varying])::text[]$source$),$replay$ARRAY[('pending'::character varying)::text, ('uploading'::character varying)::text, ('completed'::character varying)::text, ('aborted'::character varying)::text]$replay$,$source$(ARRAY['pending'::character varying, 'uploading'::character varying, 'completed'::character varying, 'aborted'::character varying])::text[]$source$),$replay$ARRAY[('replace'::character varying)::text, ('restore'::character varying)::text, ('delete'::character varying)::text]$replay$,$source$(ARRAY['replace'::character varying, 'restore'::character varying, 'delete'::character varying])::text[]$source$),$replay$ARRAY[('reserved'::character varying)::text, ('committed'::character varying)::text, ('cancelled'::character varying)::text]$replay$,$source$(ARRAY['reserved'::character varying, 'committed'::character varying, 'cancelled'::character varying])::text[]$source$),$replay$ARRAY[('upload'::character varying)::text, ('public-upload'::character varying)::text, ('move'::character varying)::text, ('share-create'::character varying)::text, ('share-revoke'::character varying)::text, ('replace'::character varying)::text, ('restore'::character varying)::text]$replay$,$source$(ARRAY['upload'::character varying, 'public-upload'::character varying, 'move'::character varying, 'share-create'::character varying, 'share-revoke'::character varying, 'replace'::character varying, 'restore'::character varying])::text[]$source$) AS line FROM inventory)
-SELECT CASE WHEN (SELECT count(*) FROM t)=10 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM normalized;
+SELECT CASE WHEN (SELECT count(*) FROM t) IN (10,11) THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM normalized;
 HC112_SCHEMA_SQL
           )") || die "HomeCloud 1.1.2 catalog check failed"
-          [ "$RELEASE_CATALOG" = "e686745983fc79b4c0b186d865765b32000375136e6c692123603193551e7d8a" ] || die "HomeCloud 1.1.2 catalog differs from trusted definition"
+          # Verified on PostgreSQL 16 from exact migration sources and
+          # independent schema-only pg_dump replay at every supported boundary.
+          EXPECTED_RELEASE_CATALOG="e686745983fc79b4c0b186d865765b32000375136e6c692123603193551e7d8a"
+          if [ "$HC_OWNER_CANCEL" = true ]; then
+            EXPECTED_RELEASE_CATALOG="bd394379cfed8ee41ac3350d569f0fa84ea3378806216f3771939e7575465b2c"
+          elif [ "$HC_TRASH_GENERATION" = true ]; then
+            EXPECTED_RELEASE_CATALOG="bdb875061637b724fe723730a2c93748887f15fad83add1686d03407c5ac09a2"
+          fi
+          [ "$RELEASE_CATALOG" = "$EXPECTED_RELEASE_CATALOG" ] || die "HomeCloud 1.1.2 catalog differs from trusted definition"
   fi
   if [ "$HC113" = true ]; then
     # PostgreSQL 16 trusted migration and independent pg_dump/replay agree.
@@ -1289,7 +1307,7 @@ PRIVATE_GRANT_SCHEMA_SQL
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
   { printf "SET homecloud.management_restore = 'on';\n"; cat "$SCRIPT_DIR/recovery-pending.sql"; } | validation_psql >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$HC_NFS_CAPTURE" = true ] && [ "$TABLE_COUNT" = 40 ] || die "Migration compatibility failed: expected current 40-table schema"
+    [ "$HC_OWNER_CANCEL" = true ] && [ "$TABLE_COUNT" = 41 ] || die "Migration compatibility failed: expected current 41-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \

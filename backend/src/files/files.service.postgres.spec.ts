@@ -714,7 +714,8 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
     expect(rootMirror.id).not.toBe(root.id);
     expect(childMirror.id).not.toBe(child.id);
 
-    await service.deleteFolderPermanently(user.id, root.id);
+    await service.removeFolder(user.id, root.id);
+    await service.deleteFolderPermanently(user.id, root.id, (await service.getTrash(user.id)).folders[0].trashGeneration);
 
     expect(await folders.count()).toBe(0);
     expect(await files.findBy({ id: rootMirror.id })).toEqual([]);
@@ -731,10 +732,10 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
   it("откатывает удаление дерева при отсутствующем зеркале", async () => {
     const user = await createUser();
     const folders = dataSource.getRepository(FolderEntity);
-    const root = await folders.save({ name: "root", userId: user.id });
+    const root = await folders.save({ name: "root", userId: user.id, isDeleted: true, trashGeneration: randomUUID() });
 
     await expect(
-      service.deleteFolderPermanently(user.id, root.id),
+      service.deleteFolderPermanently(user.id, root.id, root.trashGeneration),
     ).rejects.toThrow("Folder mirror not found");
 
     expect(await folders.findOneBy({ id: root.id })).not.toBeNull();
@@ -747,21 +748,22 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
     const folders = dataSource.getRepository(FolderEntity);
     const files = dataSource.getRepository(FileEntity);
     const root = await folders.save({
-      name: "root", userId: user.id, isDeleted: true, deletedAt: new Date(),
+      name: "root", userId: user.id, isDeleted: true, deletedAt: new Date(), trashGeneration: randomUUID(),
     });
     const child = await folders.save({ name: "child", userId: user.id, parentId: root.id });
     const rootMirror = await createMirror(user.id, root.id, "root");
     rootMirror.isDeleted = true;
     rootMirror.deletedAt = new Date();
+    rootMirror.trashGeneration = root.trashGeneration;
     await files.save(rootMirror);
     await createMirror(user.id, child.id, "child");
     await files.save(files.create({
       name: "content", storagePath: "/storage/content", storageLocationId: LEGACY_STORAGE_LOCATION.id, relativeObjectKey: "content", size: 42,
       mimeType: "text/plain", isFolder: false,
-      isDeleted: true, deletedAt: new Date(), parentId: child.id, userId: user.id,
+      isDeleted: true, deletedAt: new Date(), trashGeneration: randomUUID(), parentId: child.id, userId: user.id,
     }));
 
-    await service.emptyTrash(user.id);
+    await service.emptyTrash(user.id, (await service.getTrash(user.id)).snapshotToken);
 
     expect(await folders.count()).toBe(0);
     expect(await files.count()).toBe(0);
@@ -797,6 +799,218 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
 
 
 
+
+  describe("Canonical folder depth", () => {
+    async function depthChain(owner: UserEntity, depth: number) {
+      const folders: Array<{id:number}> = await dataSource.query(`
+        WITH ids AS MATERIALIZED (
+          SELECT level, nextval(pg_get_serial_sequence('folders','id'))::int id
+          FROM generate_series(1,$2::int) level
+        ), inserted AS (
+          INSERT INTO folders(id,name,"userId","parentId")
+          SELECT i.id,'level-'||i.level,$1,p.id FROM ids i LEFT JOIN ids p ON p.level=i.level-1
+          RETURNING id,name,"parentId"
+        ), mirrors AS (
+          INSERT INTO files(name,"userId","parentId","isFolder","folderId",version)
+          SELECT name,$1,"parentId",true,id,1 FROM inserted RETURNING id
+        ) SELECT i.id FROM ids i ORDER BY i.level`, [owner.id,depth]);
+      return folders.map(f=>f.id);
+    }
+
+    it("permits depth 256 but rejects 257 without writing folder or mirror", async () => {
+      const owner=await createUser();
+      const chain=await depthChain(owner,255);
+      const last=await copyService.createFolder(owner.id,"last",chain.at(-1));
+      await expect(copyService.createFolder(owner.id,"too deep",last.folderId!)).rejects.toMatchObject({status:400});
+      expect(await dataSource.getRepository(FolderEntity).countBy({userId:owner.id})).toBe(256);
+      expect(await dataSource.getRepository(FileEntity).countBy({userId:owner.id,isFolder:true})).toBe(256);
+    });
+
+    it("bounds subtree including deleted descendants and rejects foreign destination", async () => {
+      const owner=await createUser();
+      const foreign=await createUser();
+      const chain=await depthChain(owner,255);
+      const root=await copyService.createFolder(owner.id,"subtree");
+      const leaf=await copyService.createFolder(owner.id,"leaf",root.folderId!);
+      await copyService.removeFolder(owner.id,leaf.folderId!);
+      await expect(copyService.updateFolder(owner.id,root.folderId!,{parentId:chain.at(-1)})).rejects.toMatchObject({status:400});
+      expect(await dataSource.getRepository(FolderEntity).findOneBy({id:root.folderId!})).toMatchObject({parentId:null});
+      const foreignRoot=await copyService.createFolder(foreign.id,"foreign");
+      await expect(copyService.updateFolder(owner.id,root.folderId!,{parentId:foreignRoot.folderId!})).rejects.toMatchObject({status:403});
+      await copyService.updateFolder(owner.id,root.folderId!,{parentId:chain.at(-2)});
+      await copyService.restoreFolder(owner.id,leaf.folderId!);
+      expect(await dataSource.getRepository(FolderEntity).findOneBy({id:leaf.folderId!})).toMatchObject({parentId:root.folderId,isDeleted:false});
+    });
+    it("restores a legacy deep subtree to the closest representable parent", async () => {
+      const owner=await createUser();
+      const chain=await depthChain(owner,255);
+      const root=await copyService.createFolder(owner.id,"subtree");
+      const leaf=await copyService.createFolder(owner.id,"leaf",root.folderId!);
+      await copyService.removeFolder(owner.id,root.folderId!);
+      // Reproduce previously allowed over-deep persisted placement.
+      await dataSource.query('UPDATE folders SET "parentId"=$1 WHERE id=$2',[chain.at(-1),root.folderId]);
+      await dataSource.query('UPDATE files SET "parentId"=$1 WHERE "folderId"=$2',[chain.at(-1),root.folderId]);
+      expect(await copyService.restoreFolder(owner.id,root.folderId!)).toMatchObject({parentId:chain.at(-2)});
+      expect(await dataSource.getRepository(FolderEntity).findOneBy({id:leaf.folderId!})).toMatchObject({parentId:root.folderId,isDeleted:false});
+    });
+  });
+
+  describe("Trash generation and restore safety", () => {
+    async function trashFixture() {
+      const fixture = await createCopyRegressionSource();
+      await dataSource.getRepository(UserEntity).update(fixture.user.id, { storageUsed: 100 });
+      const top = await copyService.createFolder(fixture.user.id, "A");
+      const child = await copyService.createFolder(fixture.user.id, "B", top.folderId!);
+      await copyService.moveFile(fixture.user.id, fixture.source.id, child.folderId!);
+      return { ...fixture, top, child };
+    }
+
+    it("restores a file out of a hidden grandparent and preserves bytes on empty", async () => {
+      const { user, source, sourcePath, top, files } = await trashFixture();
+      await copyService.removeFile(user.id, source.id);
+      await copyService.removeFolder(user.id, top.folderId!);
+      const oldTrash = await copyService.getTrash(user.id);
+      expect(oldTrash.files.find(file => file.id === source.id)).toMatchObject({ originalParentPath: ["A", "B"] });
+      const restored = await copyService.restoreFile(user.id, source.id);
+      expect(restored).toMatchObject({ name: source.name, parentId: null, parentPath: [] });
+      expect(await copyService.withVisibleContentFile(user.id, source.id, async file => fs.readFileSync(file.storagePath))).toEqual(Buffer.alloc(100, 0x42));
+      const snapshot = (await copyService.getTrash(user.id)).snapshotToken;
+      await copyService.emptyTrash(user.id, snapshot);
+      expect(await files.findOneBy({ id: source.id })).toMatchObject({ parentId: null, isDeleted: false });
+      expect(fs.readFileSync(sourcePath)).toEqual(Buffer.alloc(100, 0x42));
+    });
+
+    it("restores nested folder contents outside the deleted tree", async () => {
+      const { user, source, sourcePath, top, child, files } = await trashFixture();
+      const nested = await copyService.createFolder(user.id, "C", child.folderId!);
+      await copyService.moveFile(user.id, source.id, nested.folderId!);
+      await copyService.removeFolder(user.id, nested.folderId!);
+      await copyService.removeFolder(user.id, top.folderId!);
+      const result = await copyService.restoreFolder(user.id, nested.folderId!);
+      expect(result).toMatchObject({ name: "C", parentId: null, parentPath: [] });
+      await copyService.withVisibleContentFile(user.id, source.id, async file => fs.readFileSync(file.storagePath));
+      await copyService.emptyTrash(user.id, (await copyService.getTrash(user.id)).snapshotToken);
+      expect(await files.findOneBy({ id: source.id })).toMatchObject({ parentId: nested.folderId, isDeleted: false });
+      expect(fs.readFileSync(sourcePath)).toEqual(Buffer.alloc(100, 0x42));
+    });
+
+    it("rejects stale permanent folder delete after restore and after a second deletion", async () => {
+      const { user, source, sourcePath, top, files } = await trashFixture();
+      await copyService.removeFolder(user.id, top.folderId!);
+      const original = (await copyService.getTrash(user.id)).folders.find(folder => folder.id === top.folderId)!;
+      await copyService.restoreFolder(user.id, top.folderId!);
+      await expect(copyService.deleteFolderPermanently(user.id, top.folderId!, original.trashGeneration)).rejects.toMatchObject({ status: 409 });
+      expect(fs.readFileSync(sourcePath)).toEqual(Buffer.alloc(100, 0x42));
+      await copyService.removeFolder(user.id, top.folderId!);
+      const newer = (await copyService.getTrash(user.id)).folders.find(folder => folder.id === top.folderId)!;
+      expect(newer.trashGeneration).not.toBe(original.trashGeneration);
+      await expect(copyService.deleteFolderPermanently(user.id, top.folderId!, original.trashGeneration)).rejects.toMatchObject({ status: 409 });
+      expect(await files.findOneBy({ id: source.id })).not.toBeNull();
+      expect(fs.readFileSync(sourcePath)).toEqual(Buffer.alloc(100, 0x42));
+    });
+
+    it("rejects stale empty-trash after another deletion without partial removal", async () => {
+      const { user, source, sourcePath, top, files } = await trashFixture();
+      await copyService.removeFile(user.id, source.id);
+      const snapshot = (await copyService.getTrash(user.id)).snapshotToken;
+      await copyService.removeFolder(user.id, top.folderId!);
+      await expect(copyService.emptyTrash(user.id, snapshot)).rejects.toMatchObject({ status: 409 });
+      expect(await files.findOneBy({ id: source.id })).not.toBeNull();
+      expect(fs.readFileSync(sourcePath)).toEqual(Buffer.alloc(100, 0x42));
+    });
+
+    it("rejects new folder creation and ordinary movement into a hidden grandparent", async () => {
+      const { user, source, top, child } = await trashFixture();
+      await copyService.moveFile(user.id, source.id);
+      await copyService.removeFolder(user.id, top.folderId!);
+      await expect(copyService.createFolder(user.id, "hidden", child.folderId!)).rejects.toMatchObject({ status: 404 });
+      await expect(copyService.createFile(user.id, "hidden.txt", 1, "text/plain", child.folderId!)).rejects.toMatchObject({ status: 404 });
+      await expect(copyService.moveFile(user.id, source.id, child.folderId!)).rejects.toMatchObject({ status: 404 });
+      const other = await copyService.createFolder(user.id, "other");
+      await expect(copyService.updateFolder(user.id, other.folderId!, {parentId: child.folderId})).rejects.toMatchObject({status:404});
+    });
+
+    it("restores to nearest visible ancestor and resolves a name collision", async () => {
+      const { user, top, child, source, sourcePath } = await trashFixture();
+      const outer = await copyService.createFolder(user.id, "outer");
+      await copyService.updateFolder(user.id, top.folderId!, { parentId: outer.folderId });
+      await copyService.createFolder(user.id, source.name, outer.folderId!);
+      await copyService.removeFile(user.id, source.id);
+      await copyService.removeFolder(user.id, top.folderId!);
+      const oldTrash = await copyService.getTrash(user.id);
+      expect(oldTrash.files.find(file => file.id === source.id)).toMatchObject({
+        originalParentPath: ["outer", "A", "B"],
+      });
+      expect(oldTrash.folders.find(folder => folder.id === top.folderId)).toMatchObject({
+        originalParentPath: ["outer"],
+        size: "100",
+      });
+      expect(await copyService.restoreFile(user.id, source.id)).toMatchObject({
+        name: "copy-regression (1).bin", parentId: outer.folderId, parentPath: ["outer"],
+      });
+      await copyService.emptyTrash(user.id, (await copyService.getTrash(user.id)).snapshotToken);
+      expect(fs.readFileSync(sourcePath)).toEqual(Buffer.alloc(100, 0x42));
+      expect(await dataSource.getRepository(FolderEntity).findOneBy({ id: child.folderId! })).toBeNull();
+    });
+
+    it("preserves immediate live parent and root, captures a stable token on duplicate deletion", async () => {
+      const { user, source, sourcePath, child } = await trashFixture();
+      await copyService.removeFile(user.id, source.id);
+      const first = (await copyService.getTrash(user.id)).files[0];
+      await copyService.removeFile(user.id, source.id);
+      const repeated = (await copyService.getTrash(user.id)).files[0];
+      expect(repeated.trashGeneration).toBe(first.trashGeneration);
+      expect(await copyService.restoreFile(user.id, source.id)).toMatchObject({ parentId: child.folderId, parentPath: ["A", "B"] });
+      await copyService.moveFile(user.id, source.id);
+      await copyService.removeFile(user.id, source.id);
+      expect((await copyService.getTrash(user.id)).files[0]).toMatchObject({ originalParentPath: [] });
+      expect(await copyService.restoreFile(user.id, source.id)).toMatchObject({ parentId: null, parentPath: [] });
+      expect(fs.readFileSync(sourcePath)).toEqual(Buffer.alloc(100, 0x42));
+    });
+
+    it("rejects single-file stale/foreign/missing token including restored-then-redeleted generation", async () => {
+      const { user, source, sourcePath } = await trashFixture();
+      const foreign = await createUser();
+      await copyService.removeFile(user.id, source.id);
+      const generation = (await copyService.getTrash(user.id)).files[0].trashGeneration;
+      await expect(copyService.deleteFilePermanently(foreign.id, source.id, generation)).rejects.toMatchObject({ status: 404 });
+      await expect(copyService.deleteFilePermanently(user.id, source.id)).rejects.toMatchObject({ status: 409 });
+      await copyService.restoreFile(user.id, source.id);
+      await expect(copyService.deleteFilePermanently(user.id, source.id, generation)).rejects.toMatchObject({ status: 409 });
+      await copyService.removeFile(user.id, source.id);
+      const newer = (await copyService.getTrash(user.id)).files[0].trashGeneration;
+      expect(newer).not.toBe(generation);
+      await expect(copyService.deleteFilePermanently(user.id, source.id, generation)).rejects.toMatchObject({ status: 409 });
+      expect(fs.readFileSync(sourcePath)).toEqual(Buffer.alloc(100,0x42));
+      await copyService.deleteFilePermanently(user.id, source.id, newer);
+      expect(fs.existsSync(sourcePath)).toBe(false);
+    });
+
+    it("serializes concurrent restoration and empty so successful restore cannot lose payload", async () => {
+      const { user, source, sourcePath, top, files } = await trashFixture();
+      await copyService.removeFile(user.id, source.id);
+      await copyService.removeFolder(user.id, top.folderId!);
+      const prior = (await copyService.getTrash(user.id)).snapshotToken;
+      const [restored, emptied] = await Promise.allSettled([
+        copyService.restoreFile(user.id, source.id),
+        copyService.emptyTrash(user.id, prior),
+      ]);
+      const restoredSuccessfully = restored.status === "fulfilled";
+      expect(emptied.status).toBe(restoredSuccessfully ? "rejected" : "fulfilled");
+      const record = await files.findOneBy({ id: source.id });
+      expect(record !== null).toBe(restoredSuccessfully);
+      expect(record?.parentId ?? null).toBeNull();
+      expect(record?.isDeleted ?? false).toBe(false);
+      expect(fs.existsSync(sourcePath)).toBe(restoredSuccessfully);
+      if (restoredSuccessfully) {
+        await copyService.emptyTrash(user.id, (await copyService.getTrash(user.id)).snapshotToken);
+      }
+      expect(fs.existsSync(sourcePath)).toBe(restoredSuccessfully);
+      expect(restoredSuccessfully ? fs.readFileSync(sourcePath) : null).toEqual(
+        restoredSuccessfully ? Buffer.alloc(100, 0x42) : null,
+      );
+    });
+  });
   it("записывает только реальные перемещения файла и папки, без повторов и переименования", async () => {
     const {user,source}=await createCopyRegressionSource();
     const destination=await copyService.createFolder(user.id,"destination");
@@ -1287,7 +1501,8 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
     const copy = (results.find(result => result.status === "fulfilled") as PromiseFulfilledResult<FileEntity>).value;
     expect(copy.storageLocationId).toBe(LEGACY_STORAGE_LOCATION.id);
     expect(copy.relativeObjectKey).toBe(path.relative(copyRoot,copy.storagePath));
-    await copyService.deleteFilePermanently(user.id,copy.id);
+    await copyService.removeFile(user.id, copy.id);
+    await copyService.deleteFilePermanently(user.id,copy.id,(await copyService.getTrash(user.id)).files.find(file=>file.id===copy.id)!.trashGeneration);
     expect(fs.existsSync(copy.storagePath)).toBe(false);
     expect(fs.readFileSync(sourcePath)).toEqual(Buffer.alloc(100,7));
 

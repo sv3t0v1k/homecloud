@@ -1,3 +1,4 @@
+import { trashSnapshotToken } from "../src/files/trash-identity";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -62,7 +63,7 @@ describe("permanent-delete benchmark harness", () => {
   it("invokes real production emptyTrash and its physical deletion loop", async () => {
     const target = path.join(root, "trash.bin");
     fs.writeFileSync(target, "real-path");
-    const physical = [{ id: 1, storagePath: target, size: 9 }];
+    const physical = [{ id: 1, storagePath: target, size: 9, isDeleted: true, trashGeneration: "a0000000-0000-4000-8000-000000000001" }];
     const manager = {
       query: jest.fn().mockResolvedValue([]),
       find: jest.fn().mockResolvedValue(physical),
@@ -93,7 +94,7 @@ describe("permanent-delete benchmark harness", () => {
       storageService as never,
       usersService as never,
     );
-    await service.emptyTrash(7);
+    await service.emptyTrash(7, trashSnapshotToken(7, physical, []));
     expect(storageService.deleteFile).toHaveBeenCalledWith(target);
     expect(fs.existsSync(target)).toBe(false);
     expect(usersService.decrementStorageUsed).toHaveBeenCalledWith(

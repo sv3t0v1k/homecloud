@@ -9,6 +9,7 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  ConflictException,
   ServiceUnavailableException,
   Logger,
 } from "@nestjs/common";
@@ -22,7 +23,14 @@ import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { allocateNamespaceName } from "./namespace-name";
 import { SEARCH_TYPE_EXTENSIONS, SearchFilters, searchFilters, searchQuery } from "./search-input";
-import { assertVisibleAncestors } from "./file-visibility";
+import { assertVisibleAncestors, folderSubtreeDepth } from "./file-visibility";
+import {
+  assertTrashGeneration,
+  assertTrashSnapshot,
+  captureOriginalParentPath,
+  resolveRestoreDestination,
+  trashSnapshotToken,
+} from "./trash-identity";
 import { FileCopyAdmissionService } from "./file-copy-admission.service";
 import {
   canAddStorageBytes,
@@ -290,6 +298,8 @@ export class FilesService {
         [userId],
       );
 
+      await assertVisibleAncestors(queryRunner.manager, userId, parentId ?? null);
+
       // The owner row is locked above. Direct creation charges new
       // bytes immediately, so admission must cover every existing
       // obligation: used storage plus active upload and copy
@@ -364,6 +374,7 @@ export class FilesService {
         `SELECT id FROM users WHERE id=$1 FOR UPDATE`,
         [userId],
       );
+      await assertVisibleAncestors(queryRunner.manager, userId, parentId ?? null, undefined, 255);
       const priorId = await findOwnerAdmissionReceipt(queryRunner.manager, operation);
       if (priorId !== undefined) {
         const file = await queryRunner.manager.findOne(FileEntity, { where: { id: priorId, userId, isFolder: true, isDeleted: false } });
@@ -431,7 +442,7 @@ export class FilesService {
     name: string | undefined,
     parentId: number | null | undefined,
     restore: boolean,
-  ): Promise<FileEntity> {
+  ): Promise<FileEntity & { parentPath?: string[] }> {
     const runner = this.fileRepository.manager.connection.createQueryRunner();
     try {
       await runner.connect();
@@ -452,13 +463,18 @@ export class FilesService {
         );
 
       const previousParent = file.parentId ?? null;
-      let destination = parentId === undefined ? file.parentId : parentId;
-      if (restore && destination != null) {
-        const [active] = await runner.manager.query(
-          'SELECT id FROM folders WHERE id=$1 AND "userId"=$2 AND NOT "isDeleted"',
-          [destination, userId],
-        );
-        if (!active) destination = null;
+      let destination = (parentId === undefined ? file.parentId : parentId) ?? null;
+      let parentPath: string[] | undefined;
+      if (restore) {
+        const resolved = await resolveRestoreDestination(runner.manager, userId, destination);
+        destination = resolved.parentId;
+        parentPath = resolved.parentPath;
+      } else {
+        if (file.isDeleted) throw new ConflictException("File is in trash");
+        await assertVisibleAncestors(runner.manager, userId, previousParent);
+        if (destination !== previousParent) {
+          await assertVisibleAncestors(runner.manager, userId, destination);
+        }
       }
       if (
         (restore && file.isDeleted) ||
@@ -478,13 +494,15 @@ export class FilesService {
       if (restore) {
         file.isDeleted = false;
         file.deletedAt = null;
+        file.trashGeneration = null;
+        file.originalParentPath = null;
       }
       await runner.manager.save(file);
       if (!restore && !file.isDeleted && previousParent !== (file.parentId ?? null)) {
         await recordFileActivity(runner.manager,userId,file.id,"move");
       }
       await runner.commitTransaction();
-      return file;
+      return restore ? Object.assign(file, { parentPath }) : file;
     } catch (error) {
       if (runner.isTransactionActive) await runner.rollbackTransaction();
       throw error;
@@ -539,7 +557,14 @@ export class FilesService {
 
       const previousParent = folder.parentId ?? null;
       const destination =
-        data.parentId !== undefined ? data.parentId : folder.parentId;
+        (data.parentId !== undefined ? data.parentId : folder.parentId) ?? null;
+      if (folder.isDeleted) throw new ConflictException("Folder is in trash");
+      await assertVisibleAncestors(queryRunner.manager, userId, previousParent);
+      if (destination !== previousParent) {
+        await assertVisibleAncestors(queryRunner.manager, userId, destination);
+        const subtreeDepth = await folderSubtreeDepth(queryRunner.manager, userId, id);
+        await assertVisibleAncestors(queryRunner.manager, userId, destination, undefined, 256 - subtreeDepth);
+      }
       if (data.parentId != null) await this.assertNoCycle(id, data.parentId);
       const requested = data.name && data.name.trim() ? data.name : folder.name;
       if (requested !== folder.name || destination !== folder.parentId) {
@@ -625,9 +650,13 @@ export class FilesService {
         );
       }
 
-      file.isDeleted = true;
-      file.deletedAt = new Date();
-      await runner.manager.save(file);
+      if (!file.isDeleted) {
+        file.originalParentPath = await captureOriginalParentPath(runner.manager, userId, file.parentId);
+        file.trashGeneration = randomUUID();
+        file.isDeleted = true;
+        file.deletedAt = new Date();
+        await runner.manager.save(file);
+      }
 
       await runner.commitTransaction();
       transactionStarted = false;
@@ -670,13 +699,24 @@ export class FilesService {
         throw new NotFoundException("Folder mirror not found");
       }
 
-      const now = new Date();
-      folder.isDeleted = true;
-      folder.deletedAt = now;
-      mirror.isDeleted = true;
-      mirror.deletedAt = now;
-      await queryRunner.manager.save(folder);
-      await queryRunner.manager.save(mirror);
+      if (folder.isDeleted !== mirror.isDeleted) {
+        throw new ConflictException("Folder trash state is inconsistent");
+      }
+      if (!folder.isDeleted) {
+        const generation = randomUUID();
+        const originalPath = await captureOriginalParentPath(queryRunner.manager, userId, folder.parentId, folder.id);
+        const now = new Date();
+        folder.isDeleted = true;
+        folder.deletedAt = now;
+        folder.trashGeneration = generation;
+        folder.originalParentPath = originalPath;
+        mirror.isDeleted = true;
+        mirror.deletedAt = now;
+        mirror.trashGeneration = generation;
+        mirror.originalParentPath = originalPath;
+        await queryRunner.manager.save(folder);
+        await queryRunner.manager.save(mirror);
+      }
       await queryRunner.commitTransaction();
       return { message: "Folder moved to trash" };
     } catch (error) {
@@ -690,8 +730,8 @@ export class FilesService {
   }
 
   async restoreFile(userId: number, id: number) {
-    await this.changeFilePlacement(userId, id, undefined, undefined, true);
-    return { message: "File restored" };
+    const file = await this.changeFilePlacement(userId, id, undefined, undefined, true);
+    return { message: "File restored", name: file.name, parentId: file.parentId, parentPath: file.parentPath ?? [] };
   }
 
   async restoreFolder(userId: number, id: number) {
@@ -722,17 +762,12 @@ export class FilesService {
         throw new NotFoundException("Folder mirror not found");
       }
 
-      if (folder.parentId !== null) {
-        const activeParent = await queryRunner.manager.findOne(FolderEntity, {
-          where: { id: folder.parentId, userId, isDeleted: false },
-        });
-        if (!activeParent) {
-          folder.parentId = null;
-          mirror.parentId = null;
-        }
-      }
-
-      if (folder.isDeleted) {
+      const originalParent = folder.parentId ?? null;
+      const subtreeDepth = await folderSubtreeDepth(queryRunner.manager, userId, id);
+      const resolved = await resolveRestoreDestination(queryRunner.manager, userId, originalParent, folder.id, 256 - subtreeDepth);
+      folder.parentId = resolved.parentId;
+      mirror.parentId = resolved.parentId;
+      if (folder.isDeleted || resolved.parentId !== originalParent) {
         folder.name = await allocateNamespaceName(
           queryRunner.manager,
           userId,
@@ -746,12 +781,16 @@ export class FilesService {
 
       folder.isDeleted = false;
       folder.deletedAt = null;
+      folder.trashGeneration = null;
+      folder.originalParentPath = null;
       mirror.isDeleted = false;
       mirror.deletedAt = null;
+      mirror.trashGeneration = null;
+      mirror.originalParentPath = null;
       await queryRunner.manager.save(folder);
       await queryRunner.manager.save(mirror);
       await queryRunner.commitTransaction();
-      return { message: "Folder restored" };
+      return { message: "Folder restored", name: folder.name, parentId: folder.parentId, parentPath: resolved.parentPath };
     } catch (error) {
       if (transactionStarted) {
         await queryRunner.rollbackTransaction();
@@ -762,7 +801,17 @@ export class FilesService {
     }
   }
 
-  async deleteFilePermanently(userId: number, id: number) {
+  private rethrowTrashMutation(error: unknown): never {
+    const databaseError = error as { code?: string; driverError?: { code?: string } } | null;
+    if ((databaseError?.driverError?.code ?? databaseError?.code) === "40001") {
+      // Never replay a destructive operation after waiting for a competing
+      // owner writer; refresh and require a new explicit confirmation.
+      throw new ConflictException("Trash changed; refresh and confirm again");
+    }
+    throw error;
+  }
+
+  async deleteFilePermanently(userId: number, id: number, expectedGeneration?: unknown) {
     const queryRunner =
       this.fileRepository.manager.connection.createQueryRunner();
     await queryRunner.connect();
@@ -777,11 +826,13 @@ export class FilesService {
       );
       const file = await queryRunner.manager.findOne(FileEntity, {
         where: { id, userId },
+        lock: { mode: "pessimistic_write" },
       });
 
-      if (!file) {
+      if (!file || file.isFolder) {
         throw new NotFoundException("File not found");
       }
+      assertTrashGeneration(file, expectedGeneration);
 
       const queued=this.versionPublication ? await queueVersionedFilesForDeletion(queryRunner.manager,userId,[id]) : new Set<number>();
       fileToDelete=queued.has(id)?null:file;
@@ -809,13 +860,13 @@ export class FilesService {
       return { message: "File deleted permanently" };
     } catch (error) {
       await queryRunner.rollbackTransaction();
-      throw error;
+      this.rethrowTrashMutation(error);
     } finally {
       await queryRunner.release();
     }
   }
 
-  async deleteFolderPermanently(userId: number, id: number) {
+  async deleteFolderPermanently(userId: number, id: number, expectedGeneration?: unknown) {
     const queryRunner =
       this.folderRepository.manager.connection.createQueryRunner();
     let transactionStarted = false;
@@ -837,6 +888,8 @@ export class FilesService {
       if (!folder) {
         throw new NotFoundException("Folder not found");
       }
+
+      assertTrashGeneration(folder, expectedGeneration);
 
       // Recursively collect all descendant folder IDs via CTE
       const descendantFolderRows: { id: number }[] =
@@ -892,6 +945,10 @@ export class FilesService {
         throw new NotFoundException("Folder mirror not found");
       }
 
+      const targetMirror = folderMirrorFiles.find(item => item.folderId === id);
+      if (!targetMirror || !targetMirror.isDeleted || targetMirror.trashGeneration !== folder.trashGeneration) {
+        throw new ConflictException("Folder trash state is inconsistent");
+      }
       const queued=this.versionPublication ? await queueVersionedFilesForDeletion(queryRunner.manager,userId,descendantFiles.map(f=>f.id)) : new Set<number>();
       physicalFilesToDelete = descendantFiles.filter(f=>!queued.has(f.id));
       const allFileRecords = [...descendantFiles, ...folderMirrorFiles];
@@ -935,27 +992,47 @@ export class FilesService {
       if (transactionStarted) {
         await queryRunner.rollbackTransaction();
       }
-      throw error;
+      this.rethrowTrashMutation(error);
     } finally {
       await queryRunner.release();
     }
   }
 
   async getTrash(userId: number) {
-    const files = await this.fileRepository.find({
-      where: { userId, isDeleted: true, isFolder: false },
-      order: { deletedAt: "DESC" },
+    return this.fileRepository.manager.transaction(async manager => {
+      // Return a consistent snapshot while owner mutations hold FOR UPDATE.
+      await manager.query('SELECT id FROM users WHERE id=$1 FOR SHARE', [userId]);
+      const files = await manager.find(FileEntity, {
+        where: { userId, isDeleted: true, isFolder: false },
+        order: { deletedAt: "DESC" },
+      });
+      const folders = await manager.find(FolderEntity, {
+        where: { userId, isDeleted: true },
+        order: { deletedAt: "DESC" },
+      });
+      // One sum for each explicitly deleted folder. UNION prevents cycles and
+      // does not double count a descendant within a single folder subtree.
+      const sizes: Array<{ id: number; size: string }> = folders.length ? await manager.query(
+        `WITH RECURSIVE tree(root, id) AS (
+           SELECT id, id FROM folders WHERE "userId"=$1 AND "isDeleted"
+           UNION
+           SELECT t.root, f.id FROM tree t JOIN folders f ON f."parentId"=t.id WHERE f."userId"=$1
+         ) SELECT t.root AS id, COALESCE(sum(f.size), 0)::text AS size
+           FROM tree t LEFT JOIN files f ON f."parentId"=t.id
+             AND f."userId"=$1 AND NOT f."isFolder"
+           GROUP BY t.root`,
+        [userId],
+      ) : [];
+      const folderSizes = new Map(sizes.map(({ id, size }) => [id, size]));
+      return {
+        files,
+        folders: folders.map(folder => ({ ...folder, size: folderSizes.get(folder.id) ?? null })),
+        snapshotToken: trashSnapshotToken(userId, files, folders),
+      };
     });
-
-    const folders = await this.folderRepository.find({
-      where: { userId, isDeleted: true },
-      order: { deletedAt: "DESC" },
-    });
-
-    return { files, folders };
   }
 
-  async emptyTrash(userId: number) {
+  async emptyTrash(userId: number, expectedSnapshot?: unknown) {
     const queryRunner =
       this.fileRepository.manager.connection.createQueryRunner();
     let transactionStarted = false;
@@ -986,8 +1063,9 @@ export class FilesService {
 
       let folderFiles: FileEntity[] = [];
       let folderMirrors: FileEntity[] = [];
+      let lockedFolders: FolderEntity[] = [];
       if (folderIds.length > 0) {
-        const lockedFolders = await queryRunner.manager.find(FolderEntity, {
+        lockedFolders = await queryRunner.manager.find(FolderEntity, {
           where: { id: In(folderIds), userId },
           lock: { mode: "pessimistic_write" },
         });
@@ -1020,6 +1098,14 @@ export class FilesService {
         }
       }
 
+      const directlyTrashedFolders = lockedFolders.filter(folder => folder.isDeleted);
+      assertTrashSnapshot(expectedSnapshot, userId, directlyTrashedFiles, directlyTrashedFolders);
+      if (directlyTrashedFolders.some(folder => {
+        const mirror = folderMirrors.find(file => file.folderId === folder.id);
+        return !mirror || !mirror.isDeleted || mirror.trashGeneration !== folder.trashGeneration;
+      })) {
+        throw new ConflictException("Folder trash state is inconsistent");
+      }
       const ordinaryFiles = new Map<number, FileEntity>();
       for (const file of [...directlyTrashedFiles, ...folderFiles]) {
         ordinaryFiles.set(file.id, file);
@@ -1066,7 +1152,7 @@ export class FilesService {
       if (transactionStarted) {
         await queryRunner.rollbackTransaction();
       }
-      throw error;
+      this.rethrowTrashMutation(error);
     } finally {
       await queryRunner.release();
     }
