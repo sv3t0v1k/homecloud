@@ -23,7 +23,7 @@ import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { allocateNamespaceName } from "./namespace-name";
 import { SEARCH_TYPE_EXTENSIONS, SearchFilters, searchFilters, searchQuery } from "./search-input";
-import { assertVisibleAncestors } from "./file-visibility";
+import { assertVisibleAncestors, folderSubtreeDepth } from "./file-visibility";
 import {
   assertTrashGeneration,
   assertTrashSnapshot,
@@ -374,7 +374,7 @@ export class FilesService {
         `SELECT id FROM users WHERE id=$1 FOR UPDATE`,
         [userId],
       );
-      await assertVisibleAncestors(queryRunner.manager, userId, parentId ?? null);
+      await assertVisibleAncestors(queryRunner.manager, userId, parentId ?? null, undefined, 255);
       const priorId = await findOwnerAdmissionReceipt(queryRunner.manager, operation);
       if (priorId !== undefined) {
         const file = await queryRunner.manager.findOne(FileEntity, { where: { id: priorId, userId, isFolder: true, isDeleted: false } });
@@ -562,6 +562,8 @@ export class FilesService {
       await assertVisibleAncestors(queryRunner.manager, userId, previousParent);
       if (destination !== previousParent) {
         await assertVisibleAncestors(queryRunner.manager, userId, destination);
+        const subtreeDepth = await folderSubtreeDepth(queryRunner.manager, userId, id);
+        await assertVisibleAncestors(queryRunner.manager, userId, destination, undefined, 256 - subtreeDepth);
       }
       if (data.parentId != null) await this.assertNoCycle(id, data.parentId);
       const requested = data.name && data.name.trim() ? data.name : folder.name;
@@ -761,7 +763,8 @@ export class FilesService {
       }
 
       const originalParent = folder.parentId ?? null;
-      const resolved = await resolveRestoreDestination(queryRunner.manager, userId, originalParent, folder.id);
+      const subtreeDepth = await folderSubtreeDepth(queryRunner.manager, userId, id);
+      const resolved = await resolveRestoreDestination(queryRunner.manager, userId, originalParent, folder.id, 256 - subtreeDepth);
       folder.parentId = resolved.parentId;
       mirror.parentId = resolved.parentId;
       if (folder.isDeleted || resolved.parentId !== originalParent) {

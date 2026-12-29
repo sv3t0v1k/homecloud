@@ -800,6 +800,61 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
 
 
 
+  describe("Canonical folder depth", () => {
+    async function depthChain(owner: UserEntity, depth: number) {
+      const folders: Array<{id:number}> = await dataSource.query(`
+        WITH ids AS MATERIALIZED (
+          SELECT level, nextval(pg_get_serial_sequence('folders','id'))::int id
+          FROM generate_series(1,$2::int) level
+        ), inserted AS (
+          INSERT INTO folders(id,name,"userId","parentId")
+          SELECT i.id,'level-'||i.level,$1,p.id FROM ids i LEFT JOIN ids p ON p.level=i.level-1
+          RETURNING id,name,"parentId"
+        ), mirrors AS (
+          INSERT INTO files(name,"userId","parentId","isFolder","folderId",version)
+          SELECT name,$1,"parentId",true,id,1 FROM inserted RETURNING id
+        ) SELECT i.id FROM ids i ORDER BY i.level`, [owner.id,depth]);
+      return folders.map(f=>f.id);
+    }
+
+    it("permits depth 256 but rejects 257 without writing folder or mirror", async () => {
+      const owner=await createUser();
+      const chain=await depthChain(owner,255);
+      const last=await copyService.createFolder(owner.id,"last",chain.at(-1));
+      await expect(copyService.createFolder(owner.id,"too deep",last.folderId!)).rejects.toMatchObject({status:400});
+      expect(await dataSource.getRepository(FolderEntity).countBy({userId:owner.id})).toBe(256);
+      expect(await dataSource.getRepository(FileEntity).countBy({userId:owner.id,isFolder:true})).toBe(256);
+    });
+
+    it("bounds subtree including deleted descendants and rejects foreign destination", async () => {
+      const owner=await createUser();
+      const foreign=await createUser();
+      const chain=await depthChain(owner,255);
+      const root=await copyService.createFolder(owner.id,"subtree");
+      const leaf=await copyService.createFolder(owner.id,"leaf",root.folderId!);
+      await copyService.removeFolder(owner.id,leaf.folderId!);
+      await expect(copyService.updateFolder(owner.id,root.folderId!,{parentId:chain.at(-1)})).rejects.toMatchObject({status:400});
+      expect(await dataSource.getRepository(FolderEntity).findOneBy({id:root.folderId!})).toMatchObject({parentId:null});
+      const foreignRoot=await copyService.createFolder(foreign.id,"foreign");
+      await expect(copyService.updateFolder(owner.id,root.folderId!,{parentId:foreignRoot.folderId!})).rejects.toMatchObject({status:403});
+      await copyService.updateFolder(owner.id,root.folderId!,{parentId:chain.at(-2)});
+      await copyService.restoreFolder(owner.id,leaf.folderId!);
+      expect(await dataSource.getRepository(FolderEntity).findOneBy({id:leaf.folderId!})).toMatchObject({parentId:root.folderId,isDeleted:false});
+    });
+    it("restores a legacy deep subtree to the closest representable parent", async () => {
+      const owner=await createUser();
+      const chain=await depthChain(owner,255);
+      const root=await copyService.createFolder(owner.id,"subtree");
+      const leaf=await copyService.createFolder(owner.id,"leaf",root.folderId!);
+      await copyService.removeFolder(owner.id,root.folderId!);
+      // Reproduce previously allowed over-deep persisted placement.
+      await dataSource.query('UPDATE folders SET "parentId"=$1 WHERE id=$2',[chain.at(-1),root.folderId]);
+      await dataSource.query('UPDATE files SET "parentId"=$1 WHERE "folderId"=$2',[chain.at(-1),root.folderId]);
+      expect(await copyService.restoreFolder(owner.id,root.folderId!)).toMatchObject({parentId:chain.at(-2)});
+      expect(await dataSource.getRepository(FolderEntity).findOneBy({id:leaf.folderId!})).toMatchObject({parentId:root.folderId,isDeleted:false});
+    });
+  });
+
   describe("Trash generation and restore safety", () => {
     async function trashFixture() {
       const fixture = await createCopyRegressionSource();

@@ -610,7 +610,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       );
       qr.manager.save.mockImplementation((entity: any) => Promise.resolve(entity));
       qr.manager.query.mockImplementation((sql: string) =>
-        Promise.resolve(sql.includes('ancestor_chain') ? [{ visible: true }] : sql.includes('SELECT id FROM folders') ? [{ id: 3 }] : []),
+        Promise.resolve(sql.includes('ancestor_chain') ? [{ visible: true, depth: 1 }] : sql.includes('WITH RECURSIVE subtree') ? [{ depth: 1 }] : sql.includes('SELECT id FROM folders') ? [{ id: 3 }] : []),
       );
       (service as any).assertNoCycle = jest.fn().mockResolvedValue(undefined);
 

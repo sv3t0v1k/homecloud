@@ -169,7 +169,7 @@ export class PublicFolderService {
       `SELECT id FROM files WHERE "folderId"=ANY($1::integer[]) ORDER BY id FOR SHARE`,
       [ids],
     );
-    await this.livePath(manager, userId, targetId, rootId);
+    return (await this.livePath(manager, userId, targetId, rootId)).length;
   }
 
   uploadProof(proof: string | undefined): UploadProof { return this.verifyProof(proof); }
@@ -254,7 +254,7 @@ export class PublicFolderService {
       // folder locks, matching owner upload finalization's user -> folder order.
 
       // Lock the live chain and mirrors, then recheck after possible concurrent moves.
-      await this.lockLivePath(manager, link.userId, parentId, link.root);
+      const parentDepth = await this.lockLivePath(manager, link.userId, parentId, link.root);
       const prior = await manager.query(
         `SELECT "requestSha256","resultFolderId","expiresAt" FROM public_share_operations
         WHERE "shareLinkId"=$1 AND kind='mkdir' AND "idempotencyKey"=$2`,
@@ -288,6 +288,8 @@ export class PublicFolderService {
           name: existing[0].name,
         };
       }
+      // Preserve the public route’s existing stricter ancestor bound.
+      if (parentDepth >= 128) throw new BadRequestException("Folder nesting limit exceeded");
       const [{ used }] = await manager.query(
         `SELECT count(*)::int AS used FROM public_share_operations
          WHERE "shareLinkId"=$1`,

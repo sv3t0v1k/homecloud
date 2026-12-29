@@ -59,6 +59,7 @@ export async function resolveRestoreDestination(
   userId: number,
   parentId: number | null | undefined,
   excludeFolderId?: number,
+  maxParentDepth = excludeFolderId === undefined ? 256 : 255,
 ): Promise<{ parentId: number | null; parentPath: string[] }> {
   const chain = await readTrashAncestorChain(manager, userId, parentId, excludeFolderId);
   const parentPath: string[] = [];
@@ -66,7 +67,7 @@ export async function resolveRestoreDestination(
   for (const item of chain ?? []) {
     // A folder must itself remain within canonical 256-level visibility.
     if (item.isDeleted || !item.mirrorMatches ||
-        (excludeFolderId !== undefined && parentPath.length >= 255)) break;
+        parentPath.length >= maxParentDepth) break;
     visibleId = item.id;
     parentPath.push(item.name);
   }
