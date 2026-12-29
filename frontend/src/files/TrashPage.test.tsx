@@ -15,7 +15,7 @@ describe('TrashPage', () => {
     const calls: string[] = []
     apiClient.defaults.adapter = async (config) => {
       calls.push(`${config.method}:${config.url}`)
-      if (config.url === '/files/trash') return ok(config, { files, folders })
+      if (config.url === '/files/trash') return ok(config, { files, folders, snapshotToken: 'snapshot' })
       if (config.url === '/files/4/restore') { files = []; return ok(config, { message: 'restored' }) }
       if (config.url === '/files/folders/7/permanent') { folders = []; return ok(config, { message: 'deleted' }) }
       throw new Error(`Unexpected ${config.url}`)
@@ -32,8 +32,79 @@ describe('TrashPage', () => {
     expect(calls).toContain('delete:/files/folders/7/permanent')
   })
 
+  it('distinguishes identical names by original parent and size in cards and confirmation; sends the captured generation', async () => {
+    const first = { ...file(4, 'Смета.pdf'), size: 1024, originalParentPath: ['Объект А'], trashGeneration: 'gen-a' }
+    const second = { ...file(5, 'Смета.pdf'), size: 2048, originalParentPath: ['Объект Б'], trashGeneration: 'gen-b' }
+    let params: unknown
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/trash') return ok(config, { files: [first, second], folders: [], snapshotToken: 'snapshot' })
+      params = config.params
+      return ok(config, {})
+    }
+    render(<TrashPage />)
+    const user = userEvent.setup()
+    const rows = await screen.findAllByRole('listitem')
+    expect(rows[0]).toHaveTextContent('Объект А')
+    expect(rows[0]).toHaveTextContent('1 КБ')
+    expect(rows[1]).toHaveTextContent('Объект Б')
+    expect(rows[1]).toHaveTextContent('2 КБ')
+    await user.click(screen.getAllByRole('button', { name: 'Удалить Смета.pdf навсегда' })[0])
+    expect(screen.getByRole('dialog')).toHaveTextContent('Объект А')
+    expect(screen.getByRole('dialog')).toHaveTextContent('1 КБ')
+    await user.click(screen.getByRole('button', { name: 'Удалить навсегда' }))
+    expect(params).toEqual({ trashGeneration: 'gen-a' })
+  })
+
+  it('refreshes after stale deletion without retrying and requires fresh selection', async () => {
+    let calls = 0
+    let generation = 'gen-1'
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/trash') return ok(config, { files: [{ ...file(4, 'old.txt'), trashGeneration: generation }], folders: [], snapshotToken: generation })
+      calls += 1
+      generation = 'gen-2'
+      throw failure(config, 409, 'Trash has changed')
+    }
+    render(<TrashPage />)
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('checkbox', { name: 'Выбрать old.txt' }))
+    await user.click(screen.getByRole('button', { name: 'Удалить выбранное' }))
+    await user.click(screen.getByRole('button', { name: 'Удалить выбранное навсегда' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Корзина изменилась')
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Выбрать old.txt' })).not.toBeChecked())
+    expect(calls).toBe(1)
+  })
+
+  it('shows the actual restored path and opens its destination', async () => {
+    let files = [file(4, 'old.txt')]
+    const open = vi.fn()
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/trash') return ok(config, { files, folders: [], snapshotToken: 'snapshot' })
+      files = []
+      return ok(config, { message: 'restored', name: 'old (2).txt', parentId: 7, parentPath: ['Документы'] })
+    }
+    render(<TrashPage onOpenDestination={open} />)
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Восстановить old.txt' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Документы / old (2).txt')
+    await user.click(screen.getByRole('button', { name: 'Перейти к файлу' }))
+    expect(open).toHaveBeenCalledWith(7, { kind: 'file', id: 4 })
+  })
+
+  it('does not send an empty request without the displayed snapshot and never silently retries it', async () => {
+    let calls = 0
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/trash') return ok(config, { files: [file(4, 'old.txt')], folders: [] })
+      calls += 1
+      return ok(config, {})
+    }
+    render(<TrashPage />)
+    const button = await screen.findByRole('button', { name: 'Очистить корзину' })
+    expect(button).toBeDisabled()
+    expect(calls).toBe(0)
+  })
+
   it('uses compact accessible icon actions for individual trash items', async () => {
-    apiClient.defaults.adapter = async (config) => ok(config, { files: [file(4, 'one.txt')], folders: [] })
+    apiClient.defaults.adapter = async (config) => ok(config, { files: [file(4, 'one.txt')], folders: [], snapshotToken: 'snapshot' })
     render(<TrashPage />)
     const restore = await screen.findByRole('button', { name: 'Восстановить one.txt' })
     const remove = screen.getByRole('button', { name: 'Удалить one.txt навсегда' })
@@ -45,7 +116,7 @@ describe('TrashPage', () => {
   })
 
   it('keeps trash selection in the list flow, with actions only after selection', async () => {
-    apiClient.defaults.adapter = async (config) => ok(config, { files: [file(4, 'one.txt')], folders: [] })
+    apiClient.defaults.adapter = async (config) => ok(config, { files: [file(4, 'one.txt')], folders: [], snapshotToken: 'snapshot' })
     render(<TrashPage />)
     const user = userEvent.setup()
     const selectAll = await screen.findByRole('checkbox', { name: 'Выбрать всё в корзине' })
@@ -64,7 +135,7 @@ describe('TrashPage', () => {
     const calls: string[] = []
     apiClient.defaults.adapter = async (config) => {
       calls.push(`${config.method}:${config.url}`)
-      return ok(config, { files: [file(4, 'one.txt'), file(5, 'two.txt')], folders: [] })
+      return ok(config, { files: [file(4, 'one.txt'), file(5, 'two.txt')], folders: [], snapshotToken: 'snapshot' })
     }
     render(<TrashPage />)
     const user = userEvent.setup()
@@ -95,7 +166,7 @@ describe('TrashPage', () => {
     let files = [file(4, 'one.txt'), file(5, 'two.txt')]
     const calls: string[] = []
     apiClient.defaults.adapter = async (config) => {
-      if (config.url === '/files/trash') return ok(config, { files, folders: [] })
+      if (config.url === '/files/trash') return ok(config, { files, folders: [], snapshotToken: 'snapshot' })
       calls.push(config.url!)
       files = files.filter((item) => !config.url?.includes(`/files/${item.id}/`))
       return ok(config, {})
@@ -118,7 +189,7 @@ describe('TrashPage', () => {
     const calls: string[] = []
     let denied = true
     apiClient.defaults.adapter = async (config) => {
-      if (config.url === '/files/trash') return ok(config, { files, folders: [] })
+      if (config.url === '/files/trash') return ok(config, { files, folders: [], snapshotToken: 'snapshot' })
       calls.push(config.url!)
       const id = Number(config.url?.split('/')[2])
       if (id === 5 && denied) throw failure(config, 500, 'private error')
@@ -146,7 +217,7 @@ describe('TrashPage', () => {
 
   it('keeps items after a failed mutation and shows only a safe error', async () => {
     apiClient.defaults.adapter = async (config) => {
-      if (config.url === '/files/trash') return ok(config, { files: [file(4, 'old.txt')], folders: [] })
+      if (config.url === '/files/trash') return ok(config, { files: [file(4, 'old.txt')], folders: [], snapshotToken: 'snapshot' })
       throw failure(config, 500, '/private/storage/user-secret')
     }
     render(<TrashPage />)
@@ -161,7 +232,7 @@ describe('TrashPage', () => {
     let restoreCalls = 0
     let finish!: (value: AxiosResponse) => void
     apiClient.defaults.adapter = async (config) => {
-      if (config.url === '/files/trash') return ok(config, { files: [file(4, 'old.txt')], folders: [] })
+      if (config.url === '/files/trash') return ok(config, { files: [file(4, 'old.txt')], folders: [], snapshotToken: 'snapshot' })
       restoreCalls += 1
       return await new Promise<AxiosResponse>((resolve) => { finish = resolve })
     }
@@ -177,7 +248,7 @@ describe('TrashPage', () => {
     let files = [file(4, 'old.txt')]
     let emptyCalls = 0
     apiClient.defaults.adapter = async (config) => {
-      if (config.url === '/files/trash') return ok(config, { files, folders: [] })
+      if (config.url === '/files/trash') return ok(config, { files, folders: [], snapshotToken: 'snapshot' })
       if (config.url === '/files/empty-trash') { emptyCalls += 1; files = []; return ok(config, {}) }
       throw new Error(`Unexpected ${config.url}`)
     }
@@ -200,7 +271,7 @@ describe('TrashPage', () => {
     const calls: string[] = []
     apiClient.defaults.adapter = async (config) => {
       calls.push(`${config.method}:${config.url}`)
-      return ok(config, { files: [file(4, 'old.txt')], folders: [] })
+      return ok(config, { files: [file(4, 'old.txt')], folders: [], snapshotToken: 'snapshot' })
     }
     render(<TrashPage />)
     const user = userEvent.setup()
@@ -222,7 +293,7 @@ describe('TrashPage', () => {
     let folders = [folder(7, 'Old folder')]
     let restoreCalls = 0
     apiClient.defaults.adapter = async (config) => {
-      if (config.url === '/files/trash') return ok(config, { files: [], folders })
+      if (config.url === '/files/trash') return ok(config, { files: [], folders, snapshotToken: 'snapshot' })
       if (config.url === '/files/folders/7/restore') { restoreCalls += 1; folders = []; return ok(config, {}) }
       throw new Error(`Unexpected ${config.url}`)
     }
@@ -234,7 +305,7 @@ describe('TrashPage', () => {
   })
 })
 
-function file(id: number, name: string) { return { id, name, size: 1, mimeType: 'text/plain', isDeleted: true, isStarred: false, parentId: null, deletedAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' } }
-function folder(id: number, name: string) { return { id, name, isDeleted: true, parentId: null, deletedAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' } }
+function file(id: number, name: string) { return { id, name, trashGeneration: 'gen-' + id, originalParentPath: [], size: 1, mimeType: 'text/plain', isDeleted: true, isStarred: false, parentId: null, deletedAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' } }
+function folder(id: number, name: string) { return { id, name, trashGeneration: 'gen-' + id, originalParentPath: [], size: null, isDeleted: true, parentId: null, deletedAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' } }
 function ok(config: InternalAxiosRequestConfig, data: unknown): AxiosResponse { return { config, status: 200, statusText: 'OK', headers: new AxiosHeaders(), data: { success: true, data } } }
 function failure(config: InternalAxiosRequestConfig, status: number, message: string) { return new AxiosError('failed', undefined, config, undefined, { config, status, statusText: 'Error', headers: new AxiosHeaders(), data: { statusCode: status, message } }) }

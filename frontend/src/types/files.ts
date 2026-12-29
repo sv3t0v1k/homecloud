@@ -21,9 +21,24 @@ export interface FolderItem {
   deletedAt?: string | null
 }
 
+export interface TrashMetadata {
+  trashGeneration: string
+  originalParentPath: string[] | null
+}
+
+export type TrashFile = FileItem & TrashMetadata
+export type TrashFolder = Omit<FolderItem, 'shareFileId'> & TrashMetadata & { size: string | number | null }
 export interface TrashContents {
-  files: FileItem[]
-  folders: Omit<FolderItem, 'shareFileId'>[]
+  files: TrashFile[]
+  folders: TrashFolder[]
+  snapshotToken: string
+}
+
+export interface TrashRestoreResult {
+  message: string
+  name: string
+  parentId: number | null
+  parentPath: string[]
 }
 
 export interface FolderContents {

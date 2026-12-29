@@ -1,6 +1,6 @@
 import { notifyStorageChanged } from '../account/storageChanges'
 import { apiRequest } from '../api/client'
-import type { FileItem, FolderContents, FolderItem, TrashContents } from '../types/files'
+import type { FileItem, FolderContents, FolderItem, TrashContents, TrashRestoreResult } from '../types/files'
 
 export async function getFolderContents(
   parentId?: number,
@@ -62,14 +62,14 @@ export function getTrash(signal?: AbortSignal) {
 
 export function restoreTrashItem(kind: 'file' | 'folder', id: number, ownerGenerationUsed?: number, signal?: AbortSignal) {
   const prefix = kind === 'folder' ? '/files/folders' : '/files'
-  return apiRequest<{ message: string }>({ method: 'POST', url: `${prefix}/${id}/restore`, ownerGenerationUsed, signal }).then(confirmedMutation)
+  return apiRequest<TrashRestoreResult>({ method: 'POST', url: `${prefix}/${id}/restore`, ownerGenerationUsed, signal }).then(confirmedMutation)
 }
 
-export function permanentlyDelete(kind: 'file' | 'folder', id: number) {
+export function permanentlyDelete(kind: 'file' | 'folder', id: number, trashGeneration: string) {
   const prefix = kind === 'folder' ? '/files/folders' : '/files'
-  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}/permanent` }).then(confirmedMutation)
+  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}/permanent`, params: { trashGeneration } }).then(confirmedMutation)
 }
 
-export function emptyTrash() {
-  return apiRequest<{ message: string }>({ method: 'POST', url: '/files/empty-trash' }).then(confirmedMutation)
+export function emptyTrash(snapshotToken: string) {
+  return apiRequest<{ message: string }>({ method: 'POST', url: '/files/empty-trash', data: { snapshotToken } }).then(confirmedMutation)
 }
