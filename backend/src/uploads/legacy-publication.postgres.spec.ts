@@ -176,11 +176,12 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
         await barrier.entered;
         // This must finish while assembly owns its fence. With the former row
         // lock, deletion waits for the session and the subsequent user lock cycles.
+        await bounded(files.removeFolder(owner.id, target));
+        const trash = await files.getTrash(owner.id);
         if (mode === "empty-trash") {
-          await bounded(files.removeFolder(owner.id, target));
-          await bounded(files.emptyTrash(owner.id));
+          await bounded(files.emptyTrash(owner.id, trash.snapshotToken));
         } else {
-          await bounded(files.deleteFolderPermanently(owner.id, target));
+          await bounded(files.deleteFolderPermanently(owner.id, target, trash.folders.find(f => f.id === target)!.trashGeneration));
         }
         expect(await source.getRepository(FolderEntity).findOneBy({ id: target })).toBeNull();
         expect(await used(owner.id)).toBe(0);
@@ -355,7 +356,9 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
     const completion = uploads.completeUpload(owner.id, session.uploadId).catch((error: unknown) => error);
     try {
       await barrier.entered;
-      await bounded(files.deleteFolderPermanently(owner.id, target));
+      await bounded(files.removeFolder(owner.id, target));
+      const trash = await files.getTrash(owner.id);
+      await bounded(files.deleteFolderPermanently(owner.id, target, trash.folders.find(f => f.id === target)!.trashGeneration));
       expect((await source.getRepository(UploadSessionEntity).findOneByOrFail({ id: session.id })).parentId).toBeNull();
       expect(await source.getRepository(FolderEntity).findOneBy({ id: target })).toBeNull();
       barrier.release();

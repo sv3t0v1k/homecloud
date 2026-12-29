@@ -115,11 +115,11 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
     // Fail setup if the complete migration inventory is not
     // installed. Do not use Jest assertions outside test blocks.
     if (
-      applied.length !== 65 ||
-      applied.at(-1)?.name !== "AddTrashGeneration1792834600000"
+      applied.length !== 66 ||
+      applied.at(-1)?.name !== "EnableOwnerSsdCancellation1792834700000"
     ) {
       throw new Error(
-        `Expected 65 migrations ending in AddTrashGeneration, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
+        `Expected 66 migrations ending in EnableOwnerSsdCancellation, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
       );
     }
 
