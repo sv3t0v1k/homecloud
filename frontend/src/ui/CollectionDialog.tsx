@@ -26,7 +26,7 @@ export function CollectionDialog({ kind, onClose, viewer, children, headerAction
   const dialog = useDialogFocus(animateClose, closeRef, open && !showingViewer)
   useLayoutEffect(() => {
     if (!open) return
-    const selector = kind === 'favorites' ? '.liquid-topbar-favorites' : kind === 'activity' ? '.liquid-topbar-activity' : '.liquid-topbar-transfers, .transfer-dock-launcher'
+    const selector = kind === 'favorites' ? '.liquid-topbar-favorites' : kind === 'activity' ? '.liquid-topbar-activity' : '.liquid-topbar-transfers'
     const focused = document.activeElement
     const launcher = Array.from(document.querySelectorAll<HTMLElement>(selector)).find(element => element.getClientRects().length > 0)
     openerRef.current = focused instanceof HTMLElement && focused.matches(selector) ? focused : launcher ?? (focused instanceof HTMLElement ? focused : null)

@@ -132,14 +132,6 @@ function FileBrowserLayout() {
   const [dockHost, setDockHost] = useState<HTMLDivElement | null>(null)
   const [previewHost, setPreviewHost] = useState<HTMLDivElement | null>(null)
   const offline = useOffline()
-  const [compactTransfers, setCompactTransfers] = useState(() => Boolean(window.matchMedia?.('(max-width: 900px)').matches))
-  useEffect(() => {
-    const media = window.matchMedia?.('(max-width: 900px)')
-    if (!media) return
-    const resize = () => setCompactTransfers(media.matches)
-    media.addEventListener?.('change', resize)
-    return () => media.removeEventListener?.('change', resize)
-  }, [])
   useEffect(() => { if (trash) setTrashOpen(true) }, [trash])
   const modalOpen = accountOpen || trashOpen || collection !== null
   useEffect(() => { setCollection(null) }, [location.key])
@@ -170,10 +162,9 @@ function FileBrowserLayout() {
       ) : null}
       <div className="app-frame" ref={backgroundRef}>
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
-        <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} compactTransfers={compactTransfers} accountOpen={accountOpen} collection={collection} />
+        <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} accountOpen={accountOpen} collection={collection} />
         <main className={home ? "workspace workspace--hub" : "workspace"} id="workspace" tabIndex={-1}><WorkspaceAtmosphere active={home} />{panelSection ? <WorkspacePanel section={panelSection}><Outlet context={{ revision, libraryRevision, openCollection, hubMode }} /></WorkspacePanel> : <Outlet context={{ revision, libraryRevision, openCollection, hubMode }} />}</main>
         <div className="workspace-dock" ref={setDockHost}>
-          {compactTransfers && <TransferLauncher compact expanded={collection === "transfers"} onOpen={() => openCollection("transfers")} />}
           {!received&&<button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>}
         </div>
       </div>
@@ -224,7 +215,7 @@ function TrashDialog({ onClose }: { onClose(): void }) {
   </div></div>
 }
 
-function Navbar({ onOpenAccount, onOpenCollection, compactTransfers, accountOpen, collection }: { onOpenAccount(): void; onOpenCollection(kind: CollectionKind): void; compactTransfers: boolean; accountOpen: boolean; collection: CollectionKind | null }) {
+function Navbar({ onOpenAccount, onOpenCollection, accountOpen, collection }: { onOpenAccount(): void; onOpenCollection(kind: CollectionKind): void; accountOpen: boolean; collection: CollectionKind | null }) {
   const session = useSession()
   const location = useLocation()
   const [loggingOut, setLoggingOut] = useState(false)
@@ -356,7 +347,7 @@ function Navbar({ onOpenAccount, onOpenCollection, compactTransfers, accountOpen
       <div className="account-area">
         <button className="button button--ghost favorites-nav liquid-topbar-button liquid-topbar-favorites" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} type="button" aria-haspopup="dialog" aria-expanded={collection === "favorites"} onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("favorites") }}><Icon name="star" /><span className="liquid-topbar-label" aria-hidden="true">Избранное</span></button>
         <button className="button button--ghost liquid-topbar-button liquid-topbar-activity" aria-label="Недавние и история" aria-current={location.pathname === "/files/activity" ? "page" : undefined} type="button" aria-haspopup="dialog" aria-expanded={collection === "activity"} onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("activity") }}><Icon name="clock"/><span className="liquid-topbar-label" aria-hidden="true">Активность</span></button>
-        {!compactTransfers && <TransferLauncher expanded={collection === "transfers"} onOpen={() => { closeSearch(); onOpenCollection("transfers") }} />}
+        <TransferLauncher expanded={collection === "transfers"} onOpen={() => { closeSearch(); onOpenCollection("transfers") }} />
         {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button

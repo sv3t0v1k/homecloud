@@ -1549,15 +1549,15 @@ function transferTab(item: UploadQueueItem): TransferTab {
   return 'active'
 }
 
-export function TransferLauncher({ onOpen, compact = false, expanded = false }: { onOpen(): void; compact?: boolean; expanded?: boolean }) {
+export function TransferLauncher({ onOpen, expanded = false }: { onOpen(): void; expanded?: boolean }) {
   const queue = useContext(UploadQueueContext)
   if (!queue) throw new Error('Transfer launcher requires an upload queue')
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
   const external = useSyncExternalStore(externalTransfers.subscribe, externalTransfers.getSnapshot)
   const pending = items.filter(item => transferTab(item) !== 'finished').length + external.length
-  return <button className={compact ? 'button button--ghost transfer-dock-launcher' : 'button button--ghost liquid-topbar-button liquid-topbar-transfers'} type="button" aria-label="Передачи" aria-haspopup="dialog" aria-expanded={expanded} onClick={event => { onOpen(); event.currentTarget.focus() }}>
+  return <button className="button button--ghost liquid-topbar-button liquid-topbar-transfers" type="button" aria-label="Передачи" aria-haspopup="dialog" aria-expanded={expanded} onClick={event => { onOpen(); event.currentTarget.focus() }}>
     <span className="transfer-launcher-icon" aria-hidden="true"><Icon name="sort" />{pending > 0 && <span className="transfer-badge">{Math.min(pending, 99)}{pending > 99 ? '+' : ''}</span>}</span>
-    {!compact && <span className="liquid-topbar-label" aria-hidden="true">Передачи</span>}
+    <span className="liquid-topbar-label" aria-hidden="true">Передачи</span>
   </button>
 }
 
