@@ -1,12 +1,13 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { apiClient } from '../api/client'
+import { apiClient, sessionClient } from '../api/client'
 import { TrashPage } from './TrashPage'
+import { tokenStorage } from '../auth/tokenStorage'
 
 describe('TrashPage', () => {
-  afterEach(() => { cleanup(); vi.restoreAllMocks() })
+  afterEach(() => { cleanup(); tokenStorage.clear(); vi.restoreAllMocks() })
   beforeEach(() => { apiClient.defaults.adapter = undefined })
 
   it('lists, restores, and permanently deletes with confirmation and refetch', async () => {
@@ -72,6 +73,98 @@ describe('TrashPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Корзина изменилась')
     await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Выбрать old.txt' })).not.toBeChecked())
     expect(calls).toBe(1)
+  })
+
+  it('stops a selected restore batch at the original session boundary, hiding all prior names and destinations', async () => {
+    tokenStorage.set({accessToken:'owner-a',refreshToken:'refresh-a'})
+    let finish!: () => void
+    const requests:string[]=[]
+    const open=vi.fn()
+    apiClient.defaults.adapter=async config=>{
+      requests.push(`${config.method}:${config.url}:${config.headers.Authorization}`)
+      if(config.url==='/files/trash')return ok(config,{files:[file(4,'old-a.txt'),file(5,'old-b.txt')],folders:[],snapshotToken:'snapshot'})
+      if(config.url==='/files/4/restore')return new Promise(resolve=>{finish=()=>resolve(ok(config,{message:'restored',name:'old-a.txt',parentId:7,parentPath:['private']}))})
+      return ok(config,{message:'restored',name:'old-b.txt',parentId:null,parentPath:[]})
+    }
+    render(<TrashPage onOpenDestination={open}/>)
+    const user=userEvent.setup()
+    await user.click(await screen.findByRole('checkbox',{name:'Выбрать всё в корзине'}))
+    await user.click(screen.getByRole('button',{name:'Восстановить выбранное'}))
+    await waitFor(()=>expect(finish).toBeTypeOf('function'))
+    act(()=>{ tokenStorage.set({accessToken:'owner-b',refreshToken:'refresh-b'}); finish() })
+    await waitFor(()=>expect(screen.queryByText('old-b.txt')).not.toBeInTheDocument())
+    expect(requests).toEqual(['get:/files/trash:Bearer owner-a','post:/files/4/restore:Bearer owner-a'])
+    expect(screen.queryByText(/private/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button',{name:'Перейти к файлу'})).not.toBeInTheDocument()
+    expect(open).not.toHaveBeenCalled()
+  })
+
+  it('invalidates an old destructive confirmation and its names on a new login', async () => {
+    tokenStorage.set({accessToken:'owner-a',refreshToken:'refresh-a'})
+    const calls:string[]=[]
+    apiClient.defaults.adapter=async config=>{calls.push(config.method??'');return ok(config,{files:[file(4,'old-a.txt')],folders:[],snapshotToken:'snapshot'})}
+    render(<TrashPage/>)
+    const user=userEvent.setup()
+    await user.click(await screen.findByRole('button',{name:'Удалить old-a.txt навсегда'}))
+    const confirm=screen.getByRole('button',{name:'Удалить навсегда'})
+    act(()=>tokenStorage.set({accessToken:'owner-b',refreshToken:'refresh-b'}))
+    fireEvent.click(confirm)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByText('old-a.txt')).not.toBeInTheDocument()
+    expect(calls).toEqual(['get'])
+  })
+
+  it('does not silently select a newer trash generation after a partial bulk failure refetch', async () => {
+    let files=[file(4,'one.txt'),file(5,'two.txt')]
+    let reads=0
+    apiClient.defaults.adapter=async config=>{
+      if(config.url==='/files/trash'){reads++;return ok(config,{files,folders:[],snapshotToken:'snapshot'})}
+      if(config.url==='/files/4/permanent'){files=files.slice(1);return ok(config,{})}
+      files=[{...files[0],trashGeneration:'new-generation'}]
+      throw failure(config,500,'temporary error')
+    }
+    render(<TrashPage/>)
+    const user=userEvent.setup()
+    await user.click(await screen.findByRole('checkbox',{name:'Выбрать всё в корзине'}))
+    await user.click(screen.getByRole('button',{name:'Удалить выбранное'}))
+    await user.click(screen.getByRole('button',{name:'Удалить выбранное навсегда'}))
+    await waitFor(()=>expect(reads).toBe(2))
+    expect(await screen.findByRole('checkbox',{name:'Выбрать two.txt'})).not.toBeChecked()
+    expect(screen.queryByRole('button',{name:'Удалить выбранное'})).not.toBeInTheDocument()
+  })
+
+  it('ignores a late trash GET when the session changes before its response', async () => {
+    tokenStorage.set({accessToken:'owner-a',refreshToken:'refresh-a'})
+    let finish!:()=>void
+    apiClient.defaults.adapter=async config=>new Promise(resolve=>{finish=()=>resolve(ok(config,{files:[file(4,'private.txt')],folders:[],snapshotToken:'snapshot'}))})
+    render(<TrashPage/>)
+    await waitFor(()=>expect(finish).toBeTypeOf('function'))
+    act(()=>{tokenStorage.set({accessToken:'owner-b',refreshToken:'refresh-b'});finish()})
+    expect(await screen.findByRole('alert')).toHaveTextContent('Сессия пользователя изменилась')
+    expect(screen.queryByText('private.txt')).not.toBeInTheDocument()
+  })
+
+  it('allows same-owner token refresh and continues the originally authorized batch', async () => {
+    tokenStorage.set({accessToken:'old-access',refreshToken:'old-refresh'})
+    const generation=tokenStorage.getOwnerGeneration()
+    let files=[file(4,'one.txt'),file(5,'two.txt')], refreshed=0
+    const calls:string[]=[]
+    sessionClient.defaults.adapter=async config=>{refreshed++;return ok(config,{accessToken:'renewed-access',refreshToken:'renewed-refresh'})}
+    apiClient.defaults.adapter=async config=>{
+      if(config.url==='/files/trash')return ok(config,{files,folders:[],snapshotToken:'snapshot'})
+      calls.push(`${config.url}:${config.headers.Authorization}`)
+      expect(config.ownerGenerationUsed).toEqual(generation)
+      if(config.headers.Authorization==='Bearer old-access')throw failure(config,401,'expired')
+      const id=Number(config.url?.split('/')[2]);files=files.filter(item=>item.id!==id)
+      return ok(config,{message:'restored',name:'restored.txt',parentId:null,parentPath:[]})
+    }
+    render(<TrashPage/>)
+    const user=userEvent.setup()
+    await user.click(await screen.findByRole('checkbox',{name:'Выбрать всё в корзине'}))
+    await user.click(screen.getByRole('button',{name:'Восстановить выбранное'}))
+    expect(await screen.findByText('Корзина пуста')).toBeInTheDocument()
+    expect(refreshed).toBe(1)
+    expect(calls).toEqual(['/files/4/restore:Bearer old-access','/files/4/restore:Bearer renewed-access','/files/5/restore:Bearer renewed-access'])
   })
 
   it('shows the actual restored path and opens its destination', async () => {

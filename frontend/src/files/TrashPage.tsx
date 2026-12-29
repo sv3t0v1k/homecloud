@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { Icon } from '../ui/Icon'
 import { formatBytes } from '../ui/formatBytes'
 import { ApiError } from '../api/errors'
+import { tokenStorage } from '../auth/tokenStorage'
 import { FileFormatIcon } from './FileFormatIcon'
 import type { TrashContents, TrashFile, TrashFolder, TrashRestoreResult } from '../types/files'
 import { emptyTrash, getTrash, permanentlyDelete, restoreTrashItem } from './api'
@@ -10,6 +11,8 @@ import { fileBatchMessage, fileTargetKey, runFileBatch, type FileTarget } from '
 import { safeOperationError } from './operationErrors'
 
 type TrashTarget = (TrashFile & { kind: 'file' }) | (TrashFolder & { kind: 'folder' })
+const selectionKey = (item: TrashTarget) => `${fileTargetKey(item)}:${item.trashGeneration ?? ''}`
+
 type RestoreLocation = { name: string; path: string; parentId: number | null; kind: 'file' | 'folder'; id: number }
 
 function parentLocation(path: string[] | null | undefined) {
@@ -28,6 +31,7 @@ function staleTrash(error: unknown) {
 
 type State =
   | { status: 'loading' }
+  | { status: 'expired' }
   | { status: 'ready'; contents: TrashContents; warning: string | null }
   | { status: 'error'; message: string }
 
@@ -50,39 +54,81 @@ export function TrashPage({
   const [batchNotice, setBatchNotice] = useState<{ message: string; failed: boolean } | null>(null)
   const [restored, setRestored] = useState<RestoreLocation[]>([])
   const generation = useRef(0)
+  const ownerGeneration = useRef(tokenStorage.getOwnerGeneration())
+  const mounted = useRef(true)
+  const readController = useRef<AbortController | null>(null)
+  const mutationController = useRef<AbortController | null>(null)
+  const currentOwner = useCallback(() => mounted.current && tokenStorage.verifyBrowserOwner() &&
+    ownerGeneration.current === tokenStorage.getOwnerGeneration(), [])
   const pendingRef = useRef<string | null>(null)
   const closeAfterDeletion = useRef(false)
   const [verifiedEmptyAfterDeletion, setVerifiedEmptyAfterDeletion] = useState(false)
 
   useEffect(() => {
+    mounted.current = true
+    function invalidate() {
+      generation.current += 1
+      readController.current?.abort()
+      mutationController.current?.abort()
+      closeAfterDeletion.current = false
+      setVerifiedEmptyAfterDeletion(false)
+      setState({ status: 'expired' })
+      setSelected(new Set())
+      setConfirmation(null)
+      setRestored([])
+      setBatchNotice(null)
+      pendingRef.current = null
+      setPending(null)
+    }
+    const unsubscribe = tokenStorage.onOwnerChange(invalidate)
+    if (!currentOwner()) invalidate()
+    return () => {
+      mounted.current = false
+      readController.current?.abort()
+      mutationController.current?.abort()
+      unsubscribe()
+    }
+  }, [currentOwner])
+
+  useEffect(() => {
     if (!verifiedEmptyAfterDeletion || !onAutoClose) return
-    const timer = window.setTimeout(onAutoClose, 2000)
+    const timer = window.setTimeout(() => { if (currentOwner()) onAutoClose() }, 2000)
     return () => window.clearTimeout(timer)
-  }, [verifiedEmptyAfterDeletion, onAutoClose])
+  }, [verifiedEmptyAfterDeletion, onAutoClose, currentOwner])
 
   useEffect(() => { onConfirmationChange?.(confirmation !== null); return () => onConfirmationChange?.(false) }, [confirmation, onConfirmationChange])
   useEffect(() => {
+    if (!currentOwner()) return
     const current = ++generation.current
     const controller = new AbortController()
-    getTrash(controller.signal).then((contents) => {
-      if (current !== generation.current || controller.signal.aborted) return
+    readController.current = controller
+    getTrash(controller.signal, ownerGeneration.current).then((contents) => {
+      if (!currentOwner() || current !== generation.current || controller.signal.aborted) return
       const wasDeletion = closeAfterDeletion.current
       closeAfterDeletion.current = false
+      // A repeated remove/restore creates a new trash identity even when
+      // the object ID and display name are unchanged. Require a new selection.
+      const currentKeys = new Set([
+        ...contents.files.map(item => selectionKey({ ...item, kind: 'file' })),
+        ...contents.folders.map(item => selectionKey({ ...item, kind: 'folder' })),
+      ])
+      setSelected(previous => new Set([...previous].filter(key => currentKeys.has(key))))
       setState({ status: 'ready', contents, warning: null })
       setVerifiedEmptyAfterDeletion(wasDeletion && !contents.files.length && !contents.folders.length)
     }).catch((error: unknown) => {
-      if (current !== generation.current || controller.signal.aborted) return
+      if (!currentOwner() || current !== generation.current || controller.signal.aborted) return
       closeAfterDeletion.current = false
       setVerifiedEmptyAfterDeletion(false)
       const message = safeOperationError(error, 'Не удалось загрузить корзину.')
       setState((previous) => previous.status === 'ready' ? { ...previous, warning: message } : { status: 'error', message })
     })
-    return () => controller.abort()
-  }, [reloadKey])
+    return () => { controller.abort(); if (readController.current === controller) readController.current = null }
+  }, [reloadKey, currentOwner])
 
-  function removeItems(items: FileTarget[]) {
-    const keys = new Set(items.map(fileTargetKey))
-    setSelected((previous) => new Set([...previous].filter((key) => !keys.has(key))))
+  function removeItems(items: TrashTarget[]) {
+    const keys = new Set(items.map(selectionKey))
+    const selections = new Set(items.map(selectionKey))
+    setSelected((previous) => new Set([...previous].filter((key) => !selections.has(key))))
     setState((previous) => previous.status !== 'ready' ? previous : {
       ...previous,
       warning: null,
@@ -95,12 +141,15 @@ export function TrashPage({
   }
 
   function refresh() {
+    if (!currentOwner()) return
     generation.current += 1
     setReloadKey((value) => value + 1)
   }
 
-  async function mutate(key: string, operation: () => Promise<unknown>, remove?: FileTarget) {
-    if (pendingRef.current) return
+  async function mutate(key: string, operation: (signal: AbortSignal) => Promise<unknown>, remove?: TrashTarget) {
+    if (pendingRef.current || !currentOwner()) return
+    const controller = new AbortController()
+    mutationController.current = controller
     closeAfterDeletion.current = false
     setVerifiedEmptyAfterDeletion(false)
     pendingRef.current = key
@@ -108,7 +157,8 @@ export function TrashPage({
     setBatchNotice(null)
     setRestored([])
     try {
-      const result = await operation()
+      const result = await operation(controller.signal)
+      if (!currentOwner() || controller.signal.aborted) return
       if (remove && key.startsWith('restore:')) {
         const location = recordLocation(remove, result as TrashRestoreResult)
         if (location) setRestored([location])
@@ -117,6 +167,7 @@ export function TrashPage({
       closeAfterDeletion.current = key === 'empty' || key.startsWith('delete:')
       refresh()
     } catch (error) {
+      if (!currentOwner() || controller.signal.aborted) return
       if (staleTrash(error) && (key === 'empty' || key.startsWith('delete:'))) {
         setSelected(new Set())
         setBatchNotice({ failed: true, message: 'Корзина изменилась. Проверьте обновлённый список и подтвердите удаление заново.' })
@@ -126,13 +177,15 @@ export function TrashPage({
         setState((previous) => previous.status === 'ready' ? { ...previous, warning: safeOperationError(error, 'Не удалось выполнить операцию.') } : previous)
       }
     } finally {
-      pendingRef.current = null
-      setPending(null)
+      if (mutationController.current === controller) mutationController.current = null
+      if (currentOwner()) { pendingRef.current = null; setPending(null) }
     }
   }
 
   async function mutateSelected(operation: 'restore' | 'delete', targets: TrashTarget[]) {
-    if (pendingRef.current || !targets.length) return
+    if (pendingRef.current || !targets.length || !currentOwner()) return
+    const controller = new AbortController()
+    mutationController.current = controller
     closeAfterDeletion.current = false
     setVerifiedEmptyAfterDeletion(false)
     pendingRef.current = 'bulk'
@@ -142,12 +195,15 @@ export function TrashPage({
     try {
       const locations: RestoreLocation[] = []
       const outcome = await runFileBatch(targets, async (item) => {
-        if (operation === 'delete') return permanentlyDelete(item.kind, item.id, item.trashGeneration)
-        const result = await restoreTrashItem(item.kind, item.id)
+        if (!currentOwner() || controller.signal.aborted) throw new Error('Session changed')
+        if (operation === 'delete') return permanentlyDelete(item.kind, item.id, item.trashGeneration, ownerGeneration.current, controller.signal)
+        const result = await restoreTrashItem(item.kind, item.id, ownerGeneration.current, controller.signal)
+        if (!currentOwner() || controller.signal.aborted) throw new Error('Session changed')
         const location = recordLocation(item, result)
         if (location) locations.push(location)
         return result
       })
+      if (!currentOwner() || controller.signal.aborted) return
       setRestored(locations)
       if (outcome.succeeded.length) removeItems(outcome.succeeded)
       closeAfterDeletion.current = operation === 'delete' && outcome.failed === null
@@ -165,11 +221,12 @@ export function TrashPage({
           : summary,
       })
     } finally {
-      pendingRef.current = null
-      setPending(null)
+      if (mutationController.current === controller) mutationController.current = null
+      if (currentOwner()) { pendingRef.current = null; setPending(null) }
     }
   }
 
+  if (state.status === 'expired') return <div className="alert alert--danger" role="alert">Сессия пользователя изменилась. Откройте корзину заново.</div>
   if (state.status === 'loading') return <div className="loading-state" aria-live="polite" role="status"><p>Загружаем корзину…</p><div aria-hidden="true" className="skeleton-row" /><div aria-hidden="true" className="skeleton-row" /><div aria-hidden="true" className="skeleton-row" /></div>
   if (state.status === 'error') return <div className="alert alert--danger" role="alert"><p>{state.message}</p><button className="button button--ghost" onClick={() => setReloadKey((value) => value + 1)} type="button">Попробовать снова</button></div>
 
@@ -177,7 +234,7 @@ export function TrashPage({
     ...state.contents.folders.map((item) => ({ ...item, kind: 'folder' as const })),
     ...state.contents.files.map((item) => ({ ...item, kind: 'file' as const })),
   ]
-  const targets = items.filter((item) => selected.has(fileTargetKey(item)))
+  const targets = items.filter((item) => selected.has(selectionKey(item)))
   return (
     <section aria-labelledby={embedded ? "trash-dialog-heading" : "trash-heading"} className="trash-page">
       {(!embedded || (items.length > 0 && targets.length === 0)) ? <header className="page-header">
@@ -192,13 +249,13 @@ export function TrashPage({
           title: 'Очистить корзину?',
           confirmLabel: 'Удалить всё навсегда',
           targets: items,
-          run: () => void mutate('empty', async () => { await emptyTrash(state.contents.snapshotToken); setSelected(new Set()) }),
+          run: () => void mutate('empty', async signal => { await emptyTrash(state.contents.snapshotToken, ownerGeneration.current, signal); if (!currentOwner() || signal.aborted) return; setSelected(new Set()) }),
         }) }} type="button"><Icon name="trash" />{pending === 'empty' ? 'Очищаем…' : 'Очистить корзину'}</button> : null}
       </header> : null}
       {items.length > 0 ? (
         <div className="trash-selection">
           <label className="trash-select-all">
-            <input aria-label="Выбрать всё в корзине" checked={targets.length === items.length} disabled={pending !== null} onChange={(event) => setSelected(event.target.checked ? new Set(items.map(fileTargetKey)) : new Set())} type="checkbox" />
+            <input aria-label="Выбрать всё в корзине" checked={targets.length === items.length} disabled={pending !== null} onChange={(event) => setSelected(event.target.checked ? new Set(items.map(selectionKey)) : new Set())} type="checkbox" />
             <span className="trash-select-all-label">Выбрать всё</span><span className="trash-select-all-compact" aria-hidden="true">Все</span>
           </label>
           {targets.length ? <div className="trash-selection-actions" role="group" aria-label="Действия с выбранными объектами">
@@ -217,13 +274,14 @@ export function TrashPage({
         </div>
       ) : null}
       {batchNotice ? <p className={batchNotice.failed ? 'alert alert--danger' : 'alert alert--success'} role={batchNotice.failed ? 'alert' : 'status'}>{batchNotice.message}</p> : null}
-      {restored.length ? <div className="alert alert--success trash-restore-location" role="status">{restored.map(item => <div key={fileTargetKey(item)}><span>Восстановлено: <strong>{item.path}</strong></span>{onOpenDestination ? <button className="button button--ghost" type="button" onClick={() => onOpenDestination(item.parentId, { kind: item.kind, id: item.id })}>{item.kind === 'folder' ? 'Перейти к папке' : 'Перейти к файлу'}</button> : null}</div>)}</div> : null}
+      {restored.length ? <div className="alert alert--success trash-restore-location" role="status">{restored.map(item => <div key={fileTargetKey(item)}><span>Восстановлено: <strong>{item.path}</strong></span>{onOpenDestination ? <button className="button button--ghost" type="button" onClick={() => { if (currentOwner()) onOpenDestination(item.parentId, { kind: item.kind, id: item.id }) }}>{item.kind === 'folder' ? 'Перейти к папке' : 'Перейти к файлу'}</button> : null}</div>)}</div> : null}
       {state.warning ? <div className="alert alert--danger" role="alert">{state.warning} <button className="button button--ghost" onClick={() => setReloadKey((value) => value + 1)} type="button">Повторить</button></div> : null}
       {items.length === 0 ? <div className="empty-state"><Icon name="trash" height={36} width={36} /><h3>Корзина пуста</h3><p className="muted">Здесь появятся удалённые файлы и папки.</p></div> : (
         <ul className="trash-list" aria-label="Удалённые файлы и папки">{items.map((item) => {
           const key = `${item.kind}:${item.id}`
-          return <li className="trash-card" data-selected={selected.has(key) || undefined} key={key}>
-            <input aria-label={`Выбрать ${item.name}`} aria-describedby={`trash-origin-${key}`} type="checkbox" disabled={pending !== null} checked={selected.has(key)} onChange={() => setSelected((previous) => { const next = new Set(previous); if (next.has(key)) next.delete(key); else next.add(key); return next })} />
+          const identity = selectionKey(item)
+          return <li className="trash-card" data-selected={selected.has(identity) || undefined} key={key}>
+            <input aria-label={`Выбрать ${item.name}`} aria-describedby={`trash-origin-${key}`} type="checkbox" disabled={pending !== null} checked={selected.has(identity)} onChange={() => setSelected((previous) => { const next = new Set(previous); if (next.has(identity)) next.delete(identity); else next.add(identity); return next })} />
             <FileFormatIcon name={item.name} mimeType={item.kind === 'file' ? item.mimeType : undefined} isFolder={item.kind === 'folder'} className="item-icon" />
             <div className="trash-details">
               <h3 className="item-name">{item.name}</h3>
@@ -231,12 +289,12 @@ export function TrashPage({
               <p className="muted">{item.kind === 'folder' ? 'Папка' : 'Файл'} · <span className="mono">{formatBytes(item.size)}</span> · Удалено: <span className="mono">{item.deletedAt ? new Date(item.deletedAt).toLocaleString('ru-RU') : 'Дата неизвестна'}</span></p>
             </div>
             {targets.length === 0 ? <div className="trash-actions">
-              <button aria-label={`Восстановить ${item.name}`} aria-describedby={`trash-origin-${key}`} title={`Восстановить ${item.name}`} className="button button--ghost trash-action trash-action--restore" disabled={pending !== null} onClick={() => void mutate(`restore:${key}`, () => restoreTrashItem(item.kind, item.id), { kind: item.kind, id: item.id })} type="button"><Icon name="undo" /><span className="trash-action-label" aria-hidden="true">{pending === `restore:${key}` ? 'Восстанавливаем…' : 'Восстановить'}</span></button>
+              <button aria-label={`Восстановить ${item.name}`} aria-describedby={`trash-origin-${key}`} title={`Восстановить ${item.name}`} className="button button--ghost trash-action trash-action--restore" disabled={pending !== null} onClick={() => void mutate(`restore:${key}`, signal => restoreTrashItem(item.kind, item.id, ownerGeneration.current, signal), item)} type="button"><Icon name="undo" /><span className="trash-action-label" aria-hidden="true">{pending === `restore:${key}` ? 'Восстанавливаем…' : 'Восстановить'}</span></button>
               <button aria-label={`Удалить ${item.name} навсегда`} aria-describedby={`trash-origin-${key}`} title={`Удалить ${item.name} навсегда`} className="button button--danger trash-action trash-action--delete" disabled={pending !== null || !item.trashGeneration} onClick={(event) => { event.currentTarget.focus(); setConfirmation({
                 title: `Удалить «${item.name}» навсегда?`,
                 confirmLabel: 'Удалить навсегда',
                 targets: [item],
-                run: () => void mutate(`delete:${key}`, () => permanentlyDelete(item.kind, item.id, item.trashGeneration), { kind: item.kind, id: item.id }),
+                run: () => void mutate(`delete:${key}`, signal => permanentlyDelete(item.kind, item.id, item.trashGeneration, ownerGeneration.current, signal), item),
               }) }} type="button"><Icon name="trash" /><span className="trash-action-label" aria-hidden="true">{pending === `delete:${key}` ? 'Удаляем…' : 'Удалить навсегда'}</span></button>
             </div> : null}
           </li>

@@ -56,8 +56,8 @@ export function moveToTrash(kind: 'file' | 'folder', id: number, ownerGeneration
   return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}`, ownerGenerationUsed, signal }).then(confirmedMutation)
 }
 
-export function getTrash(signal?: AbortSignal) {
-  return apiRequest<TrashContents>({ method: 'GET', url: '/files/trash', signal })
+export function getTrash(signal?: AbortSignal, ownerGenerationUsed?: number) {
+  return apiRequest<TrashContents>({ method: 'GET', url: '/files/trash', signal, ownerGenerationUsed })
 }
 
 export function restoreTrashItem(kind: 'file' | 'folder', id: number, ownerGenerationUsed?: number, signal?: AbortSignal) {
@@ -65,11 +65,11 @@ export function restoreTrashItem(kind: 'file' | 'folder', id: number, ownerGener
   return apiRequest<TrashRestoreResult>({ method: 'POST', url: `${prefix}/${id}/restore`, ownerGenerationUsed, signal }).then(confirmedMutation)
 }
 
-export function permanentlyDelete(kind: 'file' | 'folder', id: number, trashGeneration: string) {
+export function permanentlyDelete(kind: 'file' | 'folder', id: number, trashGeneration: string, ownerGenerationUsed?: number, signal?: AbortSignal) {
   const prefix = kind === 'folder' ? '/files/folders' : '/files'
-  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}/permanent`, params: { trashGeneration } }).then(confirmedMutation)
+  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}/permanent`, params: { trashGeneration }, ownerGenerationUsed, signal }).then(confirmedMutation)
 }
 
-export function emptyTrash(snapshotToken: string) {
-  return apiRequest<{ message: string }>({ method: 'POST', url: '/files/empty-trash', data: { snapshotToken } }).then(confirmedMutation)
+export function emptyTrash(snapshotToken: string, ownerGenerationUsed?: number, signal?: AbortSignal) {
+  return apiRequest<{ message: string }>({ method: 'POST', url: '/files/empty-trash', data: { snapshotToken }, ownerGenerationUsed, signal }).then(confirmedMutation)
 }
