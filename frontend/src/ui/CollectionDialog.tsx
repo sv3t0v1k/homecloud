@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { LiquidCloseButton } from './LiquidCloseButton'
+import { CollectionMenuProvider } from './CollectionMenuLayer'
 import './collection-dialog.css'
 
 export type CollectionKind = 'activity' | 'favorites' | 'transfers'
@@ -21,6 +22,7 @@ export function CollectionDialog({ kind, onClose, viewer, children, headerAction
   const closingAnimation = useRef<Animation | null>(null)
   const openerRef = useRef<HTMLElement | null>(null)
   const [position, setPosition] = useState({ top: 76, right: 16 })
+  const [menuHost, setMenuHost] = useState<HTMLDivElement | null>(null)
   const dialog = useDialogFocus(animateClose, closeRef, open && !showingViewer)
   useLayoutEffect(() => {
     if (!open) return
@@ -92,7 +94,8 @@ export function CollectionDialog({ kind, onClose, viewer, children, headerAction
           <h2 id={`collection-title-${kind}`}>{title}</h2>
           <div className="collection-header-actions">{headerActions}<LiquidCloseButton ref={closeRef} aria-label="Закрыть окно" onClick={animateClose} /></div>
         </header>
-        <div className="collection-body">{children}</div>
+        <CollectionMenuProvider host={menuHost}><div className="collection-body">{children}</div></CollectionMenuProvider>
+        <div className="collection-menu-layer" ref={setMenuHost} />
       </div>
     </div>
     {viewer}
