@@ -6,7 +6,7 @@ import { useExternalTransferStatus } from '../files/externalTransferStatus'
 import { formatUploadSpeed } from '../files/uploadSpeed'
 import { formatBytes } from '../ui/formatBytes'
 import { createNfsCaptureClient, captureTerminal, type NfsCaptureReceipt, type NfsCaptureState } from './nfsCaptureClient'
-import { rememberNfsCaptureTarget } from './nfsCaptureTargets'
+import { captureTargetEvent, rememberNfsCaptureTarget } from './nfsCaptureTargets'
 
 type Props={path:string;onUploaded():void;onBusyChange?(busy:boolean):void}
 const text:Record<NfsCaptureState,string>={
@@ -26,11 +26,12 @@ export function NfsCaptureUploadForm({ownerId,path,onUploaded,onBusyChange}:Prop
   const [rows,setRows]=useState<NfsCaptureReceipt[]|null>(null),[receipt,setReceipt]=useState<NfsCaptureReceipt|null>(null)
   const [pending,setPending]=useState<string|null>(null),[file,setFile]=useState<File|null>(null),[busy,setBusy]=useState(false),[phase,setPhase]=useState(''),[error,setError]=useState(''),[confirmCancel,setConfirmCancel]=useState(false),[speed,setSpeed]=useState<number|null>(null)
   const [allowNew,setAllowNew]=useState(false)
+  const [mutationId,setMutationId]=useState<string|null>(null)
   const owner=useRef(tokenStorage.getOwnerGeneration())
   const durable=receipt?Number(receipt.confirmedBytes):0,total=receipt?Number(receipt.size):0
   const progressText=receipt?`${formatBytes(durable)} / ${formatBytes(total)}`:''
   const label=receipt?`NAS · ${receipt.state==='uploading'?progressText:text[receipt.state]}${speed!==null&&receipt.state==='uploading'?` · ${formatUploadSpeed(speed)}`:''}`:'NAS · '+(phase||'Проверка операций')
-  useExternalTransferStatus(label,busy,false)
+  useExternalTransferStatus(label,busy && mutationId !== null,false,mutationId ? path+':'+mutationId : undefined)
   function isCurrent(c:AbortController){return alive.current&&owner.current===tokenStorage.getOwnerGeneration()&&!c.signal.aborted}
   function remember(id:string){if(!uuid.test(id)||!/^[1-9][0-9]{0,9}$/.test(ownerId))throw Error();localStorage.setItem(key,id);if(localStorage.getItem(key)!==id)throw Error();setPending(id)}
   function forget(id:string){try{if(localStorage.getItem(key)===id)localStorage.removeItem(key)}catch{return}setPending(old=>old===id?null:old)}
@@ -38,11 +39,11 @@ export function NfsCaptureUploadForm({ownerId,path,onUploaded,onBusyChange}:Prop
     current.current=r;setReceipt(r);setRows(old=>old===null?old:captureTerminal(r.state)?old.filter(x=>x.operationId!==r.operationId):[...old.filter(x=>x.operationId!==r.operationId),r])
     if(captureTerminal(r.state)){forget(r.operationId);if(r.state==='done'&&!notified.current.has(r.operationId)){notified.current.add(r.operationId);notify.current()}}
   }
-  async function run(task:(c:ReturnType<typeof createNfsCaptureClient>,controller:AbortController)=>Promise<void>){
+  async function run(task:(c:ReturnType<typeof createNfsCaptureClient>,controller:AbortController)=>Promise<void>, mutation?:string){
     if(flight.current)return
-    const controller=new AbortController();flight.current=controller;setBusy(true);notifyBusy.current?.(true);setError('');setSpeed(null);setConfirmCancel(false)
-    try{await task(createNfsCaptureClient(path,controller.signal),controller)}catch(e){if(isCurrent(controller))setError(e instanceof ApiError&&e.code==='NFS_APPEND_NAME_EXISTS'?'Это имя уже занято. Существующий файл не изменён.':'Результат не подтверждён. Проверьте эту же операцию; новый файл не создаётся автоматически.')}
-    finally{if(flight.current===controller){flight.current=null;if(alive.current&&owner.current===tokenStorage.getOwnerGeneration()){setBusy(false);notifyBusy.current?.(false)}}}
+    const controller=new AbortController();flight.current=controller;setMutationId(mutation??null);setBusy(true);notifyBusy.current?.(true);setError('');setSpeed(null);setConfirmCancel(false)
+    try{await task(createNfsCaptureClient(path,controller.signal),controller)}catch(e){if(isCurrent(controller))setError(e instanceof ApiError&&e.code==='NFS_APPEND_NAME_EXISTS'?'Это имя уже занято. Существующий файл не изменён.':e instanceof ApiError&&e.kind==='authentication'?'Сессия истекла. Проверьте состояние этой же операции. Если сессия не восстановится, войдите снова.':'Результат не подтверждён. Проверьте эту же операцию; новый файл не создаётся автоматически.')}
+    finally{if(flight.current===controller){flight.current=null;if(alive.current&&owner.current===tokenStorage.getOwnerGeneration()){setBusy(false);setMutationId(null);notifyBusy.current?.(false);window.dispatchEvent(new Event(captureTargetEvent))}}}
   }
   function refresh(){void run(async(c,signal)=>{
     setPhase('Проверяем ваши операции…');const list=await c.list();if(!isCurrent(signal))return;setRows(list)
@@ -63,16 +64,16 @@ export function NfsCaptureUploadForm({ownerId,path,onUploaded,onBusyChange}:Prop
       rememberNfsCaptureTarget(ownerId,path);remember(id);setPhase('Проверяем исходный файл…');const reserved=await c.reserve(id,picked);if(!isCurrent(signal))return;show(reserved)
       const baseline=Number(reserved.confirmedBytes),start=performance.now();setPhase('Передаём части на NAS…')
       await c.continue(reserved,picked,next=>{if(!isCurrent(signal))return;const elapsed=performance.now()-start,bytes=Number(next.confirmedBytes)-baseline;if(elapsed>0&&bytes>0)setSpeed(bytes*1000/elapsed);show(next)})
-    })
+    },id)
   }
   function inspect(){if(!receipt||busy)return;const id=receipt.operationId;void run(async(c,signal)=>{
     setPhase('Проверяем состояние NAS…');const r=await c.status(id);if(!isCurrent(signal))return;show(r)
     if(canCheck(r)){const next=await c.advance(r);if(!isCurrent(signal))return;show(next);if(!next.active&&!captureTerminal(next.state)&&['verifying','prepared'].includes(next.state))await c.continue(next,null,v=>{if(isCurrent(signal))show(v)})}
-  })}
+  },id)}
   function cancel(){if(!receipt||!confirmCancel||busy)return;const id=receipt.operationId;void run(async(c,signal)=>{
     const r=await c.status(id);if(!isCurrent(signal))return;show(r);if(!canCancel(r))return
     const v=await c.cancel(r,['discard-conflict','discard-waiting'].includes(r.state));if(isCurrent(signal))show(v)
-  })}
+  },id)}
   function pause(){flight.current?.abort();setPhase('Передача приостановлена. Проверьте состояние NAS перед продолжением.');setError('Передача приостановлена. Последняя часть могла быть сохранена; сначала проверьте состояние.')}
   const pick=rows!==null&&!busy&&(receipt?canSend(receipt):!pending&&(rows.length===0||allowNew))
   return <form className="nfs-append-upload" onSubmit={submit}>

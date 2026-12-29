@@ -4,6 +4,7 @@ import { tokenStorage } from '../auth/tokenStorage'
 interface ExternalOperation {
   id: symbol
   label: string
+  captureKey?: string
 }
 
 const operations = new Map<symbol, ExternalOperation>()
@@ -26,16 +27,17 @@ export const externalTransfers = {
 
 /** Records live UI activity only, not a server receipt or transferable task.
  * Unmount/idle removes the registration. No file names, grant IDs, paths,
- * guest requests, or owner credentials are retained.
+ * guest requests, or owner credentials are persisted. A running resumable
+ * capture may also carry an in-memory opaque target/operation identity for deduplication.
  */
-export function useExternalTransferStatus(label: string, busy: boolean, guest: boolean) {
+export function useExternalTransferStatus(label: string, busy: boolean, guest: boolean, captureKey?: string) {
   const identity = useRef(Symbol('external-operation'))
   const generation = useRef(tokenStorage.getOwnerGeneration())
   useEffect(() => {
     if (!busy || guest || !tokenStorage.getAccessToken() || generation.current !== tokenStorage.getOwnerGeneration()) return
     const id = identity.current
-    operations.set(id, { id, label })
+    operations.set(id, { id, label, ...(captureKey ? { captureKey } : {}) })
     publish()
     return () => { if (operations.delete(id)) publish() }
-  }, [label, busy, guest])
+  }, [label, busy, guest, captureKey])
 }

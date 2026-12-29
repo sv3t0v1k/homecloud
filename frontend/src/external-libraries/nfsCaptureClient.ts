@@ -42,7 +42,8 @@ export function createNfsCaptureClient(path:string,signal:AbortSignal){
   let provedFile:{id:string;file:File}|null=null
   const check=()=>{if(signal.aborted||generation!==tokenStorage.getOwnerGeneration())throw Error('Сессия или передача завершена.')}
   const options={signal,ownerGenerationUsed:generation,skipRefresh:true,timeout:240_000}
-  async function get(url:string){check();const value=await apiRequest<unknown>({url,...options,timeout:30_000});check();return value}
+  // Only idempotent reads may refresh the same session and be retried.
+  async function get(url:string){check();const value=await apiRequest<unknown>({url,signal,ownerGenerationUsed:generation,timeout:30_000});check();return value}
   async function list(){return verifyList(await get(path))}
   async function status(id:string){if(!uuid.test(id))return invalid();return parseNfsCaptureReceipt(await get(path+'/'+id),id)}
   async function reserve(id:string,file:File,onHash?:(bytes:number)=>void){

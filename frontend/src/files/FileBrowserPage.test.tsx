@@ -10,12 +10,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 
 import { apiClient, refreshSession, sessionClient } from '../api/client'
-import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider, TransferCenter } from './FileBrowserPage'
+import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider, TransferCenter, TransferLauncher } from './FileBrowserPage'
 import { WorkspaceDockProvider } from '../ui/WorkspaceDock'
 import { tokenStorage } from '../auth/tokenStorage'
 import { ITEMS_MIME } from './dragItems'
 import { UploadSpeedTracker } from './uploadSpeed'
 import { useExternalTransferStatus } from './externalTransferStatus'
+import { rememberNfsCaptureTarget } from '../external-libraries/nfsCaptureTargets'
 
 describe('FileBrowserPage', () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks() })
@@ -937,6 +938,78 @@ describe('FileBrowserPage', () => {
       expect(dialog).toHaveTextContent('Внешние операции в работе: 1')
       expect(within(dialog).getByRole('region', {name:'Внешние операции'})).toHaveTextContent('Операция NAS')
     } finally { view.unmount(); tokenStorage.clear() }
+  })
+
+  it('counts one durable NAS operation before opening the center, without a duplicate live row', async () => {
+    const path = '/external-libraries/11111111-1111-4111-8111-111111111111/folders/' + 'a'.repeat(64) + '/nfs-append/capture'
+    const receipt = { operationId: '22222222-2222-4222-8222-222222222222', name: 'large.bin', size: String(2 * 1024 ** 3), confirmedBytes: String(1024 ** 3), state: 'uploading', active: false, revision: '8' }
+    tokenStorage.set({ accessToken: 'owner', refreshToken: 'refresh' })
+    rememberNfsCaptureTarget('1876', path)
+    let finish!: () => void
+    let calls = 0
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/uploads/sessions') return ok(config, [])
+      if (config.url === path) {
+        calls++
+        return await new Promise<AxiosResponse>(resolve => { finish = () => resolve(ok(config, [receipt])) })
+      }
+      throw Error('Unexpected request: ' + config.url)
+    }
+    function LiveCapture() {
+      useExternalTransferStatus('NAS · 1 ГБ / 2 ГБ', true, false, path + ':' + receipt.operationId)
+      return null
+    }
+    const view = render(<UploadQueueProvider centerMode ownerId={1876}><TransferLauncher onOpen={() => {}} /></UploadQueueProvider>)
+    try {
+      await waitFor(() => expect(finish).toBeTypeOf('function'))
+      expect(calls).toBe(1)
+      await act(async () => finish())
+      const launcher = screen.getByRole('button', {name:'Передачи'})
+      await waitFor(() => expect(launcher.querySelector('.transfer-badge')).toHaveTextContent('1'))
+      view.rerender(<UploadQueueProvider centerMode ownerId={1876}><TransferLauncher onOpen={() => {}} /><LiveCapture/><TransferCenter ownerId={1876} onClose={() => {}} /></UploadQueueProvider>)
+      const dialog=screen.getByRole('dialog',{name:'Центр передач'})
+      expect(launcher.querySelector('.transfer-badge')).toHaveTextContent('1')
+      expect(dialog).not.toHaveTextContent('Нет текущих передач')
+      expect(dialog).toHaveTextContent('large.bin')
+      expect(dialog).toHaveTextContent('1 ГБ / 2 ГБ')
+      expect(within(dialog).queryByRole('region',{name:'Внешние операции'})).not.toBeInTheDocument()
+    } finally { view.unmount(); tokenStorage.clear(); localStorage.clear() }
+  })
+
+  it('does not claim that transfers are empty while NAS is unknown or unavailable, and removes completed NAS receipts after refresh', async () => {
+    const path = '/external-libraries/11111111-1111-4111-8111-111111111111/folders/' + 'a'.repeat(64) + '/nfs-append/capture'
+    const receipt = { operationId: '22222222-2222-4222-8222-222222222222', name: 'durable.bin', size: '16777216', confirmedBytes: '8388608', state: 'uploading', active: false, revision: '8' }
+    tokenStorage.set({ accessToken: 'owner', refreshToken: 'refresh' })
+    rememberNfsCaptureTarget('1877', path)
+    let finish!: () => void
+    let scenario = 'waiting'
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/uploads/sessions') return ok(config, [])
+      if (config.url !== path) throw Error('Unexpected request: ' + config.url)
+      if (scenario === 'waiting') return await new Promise<AxiosResponse>(resolve => { finish = () => resolve(ok(config, [receipt])) })
+      if (scenario === 'unavailable') throw responseFailure(config,503,'NAS unavailable')
+      return ok(config, [])
+    }
+    const view = render(<UploadQueueProvider centerMode ownerId={1877}><TransferLauncher onOpen={() => {}} /><TransferCenter ownerId={1877} onClose={() => {}} /></UploadQueueProvider>)
+    try {
+      const dialog=screen.getByRole('dialog',{name:'Центр передач'})
+      expect(dialog).toHaveTextContent('Проверяем загрузки NAS')
+      expect(dialog).not.toHaveTextContent('Нет текущих передач')
+      await waitFor(() => expect(finish).toBeTypeOf('function'))
+      await act(async () => finish())
+      expect(await within(dialog).findByText('durable.bin')).toBeInTheDocument()
+      expect(screen.getByRole('button',{name:'Передачи'}).querySelector('.transfer-badge')).toHaveTextContent('1')
+      scenario = 'unavailable'
+      fireEvent.click(within(dialog).getByRole('button',{name:'Проверить загрузки NAS'}))
+      expect(dialog).not.toHaveTextContent('durable.bin')
+      expect(await within(dialog).findByText(/сведения недоступны/)).toBeInTheDocument()
+      expect(dialog).not.toHaveTextContent('Нет текущих передач')
+      expect(dialog).not.toHaveTextContent('durable.bin')
+      expect(screen.getByRole('button',{name:'Передачи'}).querySelector('.transfer-badge')).toBeNull()
+      scenario = 'finished'
+      fireEvent.click(within(dialog).getByRole('button',{name:'Проверить загрузки NAS'}))
+      expect(await within(dialog).findByText('Нет текущих передач')).toBeInTheDocument()
+    } finally { view.unmount(); tokenStorage.clear(); localStorage.clear() }
   })
 
   it('shows confirmed transfer bytes separately from indefinite saving in the transfer center', async () => {

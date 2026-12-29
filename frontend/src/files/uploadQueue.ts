@@ -801,7 +801,14 @@ export class UploadQueue {
         job.view.needsFile = !job.file
         job.networkInterrupted = error instanceof ApiError && error.kind === 'network'
         job.view.canRetry = Boolean(job.file && this.canDelay(error) && (!job.creationUncertain || job.ownerKey))
-        job.view.error = `${job.view.completedFile ? 'Файл сохранён на HDD, но сервер не подтвердил завершение финализации. ' : ''}${this.transport?.errorMessage?.(error) ?? errorMessage(error)}${job.file && job.view.uploadId && !(error instanceof ApiError && /session.*expired|сесси.*истек/i.test(error.message)) ? ' Прогресс сохранён. Нажмите «Продолжить» или отмените загрузку.' : ''}`
+        const blockedDestination = !this.transport && Boolean(job.view.uploadId) && error instanceof ApiError &&
+          error.status === 404 && /^(?:Finalization parent unavailable|Destination folder unavailable)$/i.test(error.message.trim())
+        // The server refused publication, not this owner's session. The
+        // accepted bytes remain available to resume after restoring the same
+        // destination. Never direct the user to start a second admission.
+        job.view.error = blockedDestination
+          ? 'Папка назначения недоступна. Восстановите исходную папку, затем продолжите эту же загрузку или отмените её. Принятые части сохранены.'
+          : `${job.view.completedFile ? 'Файл сохранён на HDD, но сервер не подтвердил завершение финализации. ' : ''}${this.transport?.errorMessage?.(error) ?? errorMessage(error)}${job.file && job.view.uploadId && !(error instanceof ApiError && /session.*expired|сесси.*истек/i.test(error.message)) ? ' Прогресс сохранён. Нажмите «Продолжить» или отмените загрузку.' : ''}`
       }
       this.publish()
     }

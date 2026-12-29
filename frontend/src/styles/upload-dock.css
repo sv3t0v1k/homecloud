@@ -324,16 +324,28 @@
 .transfer-stage { color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
 .transfer-downloads { border-top: 1px solid var(--divider); padding: 12px 0 0; min-width: 0; }
 .transfer-downloads h3 { margin: 0 0 6px; font-size: 17px; }
-.transfer-downloads ul { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 6px; }
-.transfer-downloads li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 8px; align-items: center; border: 1px solid var(--divider); padding: 10px; border-radius: 12px; }
-.transfer-downloads strong { overflow-wrap: anywhere; }
-.transfer-downloads li span { color: var(--text-secondary); font-size: 12px; }
+.transfer-downloads > ul { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 6px; }
+.transfer-downloads > ul > li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 8px; align-items: center; border: 1px solid var(--divider); padding: 10px; border-radius: 12px; }
+.transfer-downloads > ul > li strong { overflow-wrap: anywhere; }
+.transfer-downloads > ul > li > span { color: var(--text-secondary); font-size: 12px; }
+/* Capture receipts have an icon, a full-width text column, then an action.
+ * The generic external activity row still has three compact columns. */
+.transfer-downloads > ul > .transfer-nas-row,
+.transfer-downloads > ul > .transfer-nas-unavailable {
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: start;
+}
+.transfer-nas-details { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
+.transfer-nas-details > p { margin: 0; color: var(--text-secondary); font-size: 13px; font-variant-numeric: tabular-nums; }
+.transfer-nas-details > small { color: var(--text-secondary); }
+.transfer-nas-row > .button { grid-column: 2; justify-self: start; max-width: 100%; white-space: normal; }
+.transfer-nas-unavailable > span { grid-column: 2; overflow-wrap: anywhere; }
 .transfer-external-note { margin: 0; font-size: 12px; }
 @media (max-width: 600px) {
   .transfer-tabs { gap: 3px; }
   .transfer-tabs button { flex: 1 1 28%; padding: 4px; font-size: 12px; white-space: normal; }
-  .transfer-downloads li { grid-template-columns: 20px minmax(0, 1fr); align-items: start; }
-  .transfer-downloads li span { grid-column: 2; }
+  .transfer-downloads > ul > li { grid-template-columns: 20px minmax(0, 1fr); align-items: start; }
+  .transfer-downloads > ul > li > span { grid-column: 2; }
 }
 
 .transfer-center .upload-queue-title { flex-wrap: nowrap; }
