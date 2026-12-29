@@ -18,6 +18,8 @@ describe("FilesController operation contracts", () => {
     removeFolder: jest.fn(),
     restoreFolder: jest.fn(),
     deleteFolderPermanently: jest.fn(),
+    deleteFilePermanently: jest.fn(),
+    emptyTrash: jest.fn(),
     updateFile: jest.fn(),
     copyFile: jest.fn(),
     moveFile: jest.fn(),
@@ -69,7 +71,7 @@ describe("FilesController operation contracts", () => {
       .post("/api/v1/files/folders/7/restore")
       .expect(200);
     await request(app.getHttpServer())
-      .delete("/api/v1/files/folders/7/permanent")
+      .delete("/api/v1/files/folders/7/permanent?trashGeneration=a0000000-0000-4000-8000-000000000001")
       .expect(200);
     expect(service.updateFolder).toHaveBeenCalledWith(42, 7, {
       name: "Renamed",
@@ -77,7 +79,12 @@ describe("FilesController operation contracts", () => {
     });
     expect(service.removeFolder).toHaveBeenCalledWith(42, 7);
     expect(service.restoreFolder).toHaveBeenCalledWith(42, 7);
-    expect(service.deleteFolderPermanently).toHaveBeenCalledWith(42, 7);
+    expect(service.deleteFolderPermanently).toHaveBeenCalledWith(42, 7, "a0000000-0000-4000-8000-000000000001");
+    await request(app.getHttpServer())
+      .delete("/api/v1/files/11/permanent?trashGeneration=a0000000-0000-4000-8000-000000000002").expect(200);
+    expect(service.deleteFilePermanently).toHaveBeenCalledWith(42,11,"a0000000-0000-4000-8000-000000000002");
+    await request(app.getHttpServer()).post("/api/v1/files/empty-trash").send({snapshotToken:"a".repeat(64)}).expect(200);
+    expect(service.emptyTrash).toHaveBeenCalledWith(42,"a".repeat(64));
   });
 
   it("accepts intended operation DTOs under the global whitelist", async () => {

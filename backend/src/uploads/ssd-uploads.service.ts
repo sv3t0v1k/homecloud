@@ -721,11 +721,13 @@ export class SsdUploadsService {
       }
     }
     if (this.store.versioningEnabled) {
-      const replacementCancellation=await this.store.versionCancellationCandidate();
-      if(replacementCancellation) {
-        try { await SsdFinalizationRecovery.cancelPublic(replacementCancellation,this.store,this.filesystem()); cleaned++; }
-        catch { this.logger.warn("SSD replacement cancellation retained; busy or inspection required"); }
-      }
+      try {
+        const ownerCancellation=await this.store.versionCancellationCandidate();
+        if(ownerCancellation) {
+          await SsdFinalizationRecovery.cancelPublic(ownerCancellation,this.store,this.filesystem());
+          cleaned++;
+        }
+      } catch { this.logger.warn("Owner SSD cancellation retained; busy or inspection required"); }
     }
     const sessions = await this.db.getRepository(UploadSessionEntity).find({ where: { workspaceId: SSD_UPLOAD_WORKSPACE.id, status: In(["pending", "uploading"]), expiresAt: LessThanOrEqual(new Date()) }, take: 128 });
     for (const session of sessions) {
@@ -737,18 +739,23 @@ export class SsdUploadsService {
   async onModuleInit(): Promise<void> {
     if (!this.enabled || this.startupAttempted || this.recoveryMode !== "once") return;
     this.startupAttempted = true;
+    let cancelling: string | undefined;
     if(this.store.versioningEnabled) {
       try {
-        const cancellation=await this.store.versionCancellationCandidate();
-        if(cancellation) await SsdFinalizationRecovery.cancelPublic(cancellation,this.store,this.filesystem());
-      } catch { this.logger.warn("SSD replacement cancellation retained for inspection"); }
+        cancelling=await this.store.versionCancellationCandidate();
+        if(cancelling) await SsdFinalizationRecovery.cancelPublic(cancelling,this.store,this.filesystem());
+      } catch { this.logger.warn("Owner SSD cancellation retained for inspection"); }
     }
     // One bounded pass. Historical journals rejected by SSD store remain barriers.
     const rows = await this.db.query(`SELECT op.id FROM ssd_finalization_operations op
       JOIN upload_sessions s ON s.id=op."sessionId"
       WHERE op."cleanupState"='pending' AND (s.origin='owner' OR op.state='committed')
+        AND (op.state='committed' OR s."expiresAt" IS NULL OR s."expiresAt">clock_timestamp())
       ORDER BY op.id LIMIT 128`);
     for (const row of rows) {
+      // A lock or integrity failure in cancellation retains its exact
+      // journal; never hand that same operation to ordinary recovery.
+      if (row.id === cancelling) continue;
       try { await this.recovery(row.id); }
       catch { this.logger.warn("SSD startup recovery retained operation for inspection"); }
     }

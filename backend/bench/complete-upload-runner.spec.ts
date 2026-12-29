@@ -87,6 +87,8 @@ function makeFile(overrides: Partial<FileEntity> = {}): FileEntity {
     isDeleted: false,
     isStarred: false,
     deletedAt: null,
+    trashGeneration: null,
+    originalParentPath: null,
     parentId: null,
     folderId: null,
     version: 1,

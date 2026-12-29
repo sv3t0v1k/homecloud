@@ -1,9 +1,18 @@
+import { trashSnapshotToken } from "./trash-identity";
 import { FilesService } from "./files.service";
 import { FileEntity } from "../entities/file.entity";
 import { FolderEntity } from "../entities/folder.entity";
 import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { NotFoundException, ForbiddenException, BadRequestException } from "@nestjs/common";
+
+const trashGeneration = "a0000000-0000-4000-8000-000000000001";
+const trashFields = { isDeleted: true, trashGeneration };
+const snapshot = (fileIds: number[], folderIds: number[] = []) => trashSnapshotToken(
+  1,
+  fileIds.map(id => ({ id, trashGeneration })),
+  folderIds.map(id => ({ id, trashGeneration })),
+);
 
 describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-03, MISS-04, F-10)", () => {
   let service: FilesService;
@@ -114,6 +123,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       folderIds: number[],
       files: any[] = [],
       mirrors: any[] = folderIds.map((folderId, index) => ({
+        ...trashFields,
         id: 1000 + index,
         folderId,
         userId: 1,
@@ -132,16 +142,16 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
       qr.manager.findOne.mockResolvedValue(null);
 
-      await expect(service.deleteFolderPermanently(1, 1)).rejects.toThrow(NotFoundException);
+      await expect(service.deleteFolderPermanently(1, 1, trashGeneration)).rejects.toThrow(NotFoundException);
     });
 
     it("should delete empty folder without decrementing storage", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
 
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1, name: "Empty" });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1, name: "Empty" });
       setSubtree(qr, [1]);
 
-      await service.deleteFolderPermanently(1, 1);
+      await service.deleteFolderPermanently(1, 1, trashGeneration);
 
       // totalSize=0 for empty folder, decrement called but early-returns in service
       expect(mockUsersService.decrementStorageUsed).toHaveBeenCalledWith(1, 0, qr.manager);
@@ -152,12 +162,12 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
     it("should decrement storage by file size for folder with files", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
 
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1, name: "Docs" });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1, name: "Docs" });
       setSubtree(qr, [1], [
         { id: 10, userId: 1, parentId: 1, isFolder: false, size: "1024", storagePath: "/storage/1/file.txt" },
       ]);
 
-      await service.deleteFolderPermanently(1, 1);
+      await service.deleteFolderPermanently(1, 1, trashGeneration);
 
       expect(mockUsersService.decrementStorageUsed).toHaveBeenCalledWith(1, 1024, qr.manager);
       expect(qr.manager.delete).toHaveBeenCalled();
@@ -166,12 +176,12 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("rolls back on unsafe file size metadata", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1 });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1 });
       setSubtree(qr, [1], [
         { id: 10, userId: 1, parentId: 1, isFolder: false, size: "invalid" },
       ]);
 
-      await expect(service.deleteFolderPermanently(1, 1)).rejects.toThrow(
+      await expect(service.deleteFolderPermanently(1, 1, trashGeneration)).rejects.toThrow(
         "Invalid file size metadata",
       );
       expect(qr.manager.delete).not.toHaveBeenCalled();
@@ -182,7 +192,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
     it("should collect and delete all files in nested subtree", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
 
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1, name: "Root" });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1, name: "Root" });
       // CTE returns 2 folders (root + child)
       setSubtree(qr, [1, 2], [
         { id: 10, userId: 1, parentId: 1, isFolder: false, size: 100, storagePath: "/s/1/a.txt" },
@@ -190,7 +200,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
         { id: 30, userId: 1, parentId: 2, isFolder: false, size: 300, storagePath: "/s/2/c.txt" },
       ]);
 
-      await service.deleteFolderPermanently(1, 1);
+      await service.deleteFolderPermanently(1, 1, trashGeneration);
 
       // Total: 100 + 200 + 300 = 600
       expect(mockUsersService.decrementStorageUsed).toHaveBeenCalledWith(1, 600, qr.manager);
@@ -201,33 +211,33 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
     it("should delete all folder records in subtree", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
 
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1, name: "Root" });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1, name: "Root" });
       setSubtree(qr, [1, 2]);
 
-      await service.deleteFolderPermanently(1, 1);
+      await service.deleteFolderPermanently(1, 1, trashGeneration);
 
       expect(qr.manager.delete).toHaveBeenCalledWith(FolderEntity, [1, 2]);
     });
 
     it("should not fail on missing storagePath", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1, name: "Root" });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1, name: "Root" });
       setSubtree(qr, [1], [
         { id: 10, parentId: 1, isFolder: false, size: 50, storagePath: null },
       ]);
 
-      await service.deleteFolderPermanently(1, 1);
+      await service.deleteFolderPermanently(1, 1, trashGeneration);
 
       expect(mockStorageService.fileExists).not.toHaveBeenCalled();
     });
 
     it("should rollback transaction on error", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1, name: "Root" });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1, name: "Root" });
       setSubtree(qr, [1]);
       qr.manager.delete.mockRejectedValue(new Error("DB error"));
 
-      await expect(service.deleteFolderPermanently(1, 1)).rejects.toThrow("DB error");
+      await expect(service.deleteFolderPermanently(1, 1, trashGeneration)).rejects.toThrow("DB error");
 
       expect(qr.rollbackTransaction).toHaveBeenCalled();
       expect(qr.commitTransaction).not.toHaveBeenCalled();
@@ -235,14 +245,14 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("finds differently-id mirrors by folderId and deletes files before folders", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({ id: 4, userId: 1 });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 4, userId: 1 });
       const mirrors = [
-        { id: 901, folderId: 4, userId: 1, isFolder: true, size: 0 },
-        { id: 902, folderId: 5, userId: 1, isFolder: true, size: 0 },
+        { ...trashFields, id: 901, folderId: 4, userId: 1, isFolder: true, size: 0 },
+        { ...trashFields, id: 902, folderId: 5, userId: 1, isFolder: true, size: 0 },
       ];
       setSubtree(qr, [4, 5], [], mirrors);
 
-      await service.deleteFolderPermanently(1, 4);
+      await service.deleteFolderPermanently(1, 4, trashGeneration);
 
       expect(qr.startTransaction).toHaveBeenCalledWith("SERIALIZABLE");
       expect(qr.manager.find).toHaveBeenNthCalledWith(3, FileEntity, {
@@ -259,12 +269,12 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("fails closed and rolls back when any subtree mirror is missing", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({ id: 4, userId: 1 });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 4, userId: 1 });
       setSubtree(qr, [4, 5], [], [
-        { id: 901, folderId: 4, userId: 1, isFolder: true },
+        { ...trashFields, id: 901, folderId: 4, userId: 1, isFolder: true },
       ]);
 
-      await expect(service.deleteFolderPermanently(1, 4)).rejects.toThrow(
+      await expect(service.deleteFolderPermanently(1, 4, trashGeneration)).rejects.toThrow(
         "Folder mirror not found",
       );
       expect(mockUsersService.decrementStorageUsed).not.toHaveBeenCalled();
@@ -276,7 +286,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("rolls back without physical deletion when folder delete fails", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({ id: 4, userId: 1 });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 4, userId: 1 });
       setSubtree(qr, [4], [
         { id: 20, userId: 1, parentId: 4, isFolder: false, size: 5, storagePath: "/s/a" },
       ]);
@@ -284,7 +294,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
         .mockResolvedValueOnce({ affected: 2 })
         .mockRejectedValueOnce(new Error("folder delete failed"));
 
-      await expect(service.deleteFolderPermanently(1, 4)).rejects.toThrow(
+      await expect(service.deleteFolderPermanently(1, 4, trashGeneration)).rejects.toThrow(
         "folder delete failed",
       );
       expect(qr.rollbackTransaction).toHaveBeenCalledTimes(1);
@@ -297,7 +307,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
       qr.startTransaction.mockRejectedValue(new Error("start failed"));
 
-      await expect(service.deleteFolderPermanently(1, 4)).rejects.toThrow("start failed");
+      await expect(service.deleteFolderPermanently(1, 4, trashGeneration)).rejects.toThrow("start failed");
       expect(qr.rollbackTransaction).not.toHaveBeenCalled();
       expect(qr.release).toHaveBeenCalledTimes(1);
     });
@@ -310,11 +320,11 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
     it("should delete file and decrement storage in transaction", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
 
-      qr.manager.findOne.mockResolvedValue({
+      qr.manager.findOne.mockResolvedValue({ ...trashFields,
         id: 1, userId: 1, name: "test.txt", size: 1024, storagePath: "/s/test.txt",
       });
 
-      await service.deleteFilePermanently(1, 1);
+      await service.deleteFilePermanently(1, 1, trashGeneration);
 
       expect(mockStorageService.deleteFile).toHaveBeenCalledWith("/s/test.txt");
       expect(mockUsersService.decrementStorageUsed).toHaveBeenCalledWith(1, 1024, qr.manager);
@@ -326,27 +336,27 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       const qr = mockFileRepository.manager.connection.createQueryRunner();
       qr.manager.findOne.mockResolvedValue(null);
 
-      await expect(service.deleteFilePermanently(1, 999)).rejects.toThrow(NotFoundException);
+      await expect(service.deleteFilePermanently(1, 999, trashGeneration)).rejects.toThrow(NotFoundException);
     });
 
     it("should rollback on error", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({
+      qr.manager.findOne.mockResolvedValue({ ...trashFields,
         id: 1, userId: 1, name: "test.txt", size: 100, storagePath: "/s/test.txt",
       });
       qr.manager.delete.mockRejectedValue(new Error("DB error"));
 
-      await expect(service.deleteFilePermanently(1, 1)).rejects.toThrow("DB error");
+      await expect(service.deleteFilePermanently(1, 1, trashGeneration)).rejects.toThrow("DB error");
       expect(qr.rollbackTransaction).toHaveBeenCalled();
     });
 
     it("should handle zero-byte file", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({
+      qr.manager.findOne.mockResolvedValue({ ...trashFields,
         id: 1, userId: 1, name: "empty.txt", size: 0, storagePath: "/s/empty.txt",
       });
 
-      await service.deleteFilePermanently(1, 1);
+      await service.deleteFilePermanently(1, 1, trashGeneration);
 
       expect(mockUsersService.decrementStorageUsed).toHaveBeenCalledWith(1, 0, qr.manager);
     });
@@ -361,15 +371,15 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
       qr.manager.query.mockResolvedValue([{ id: 10 }]);
       qr.manager.find
-        .mockResolvedValueOnce([{ id: 10, userId: 1, isDeleted: true }])
+        .mockResolvedValueOnce([{ id: 10, userId: 1, ...trashFields }])
         .mockResolvedValueOnce([
-          { id: 1, userId: 1, isDeleted: true, isFolder: false, size: 100, storagePath: "/s/a.txt" },
-          { id: 2, userId: 1, isDeleted: true, isFolder: false, size: 200, storagePath: "/s/b.txt" },
+          { id: 1, userId: 1, ...trashFields, isFolder: false, size: 100, storagePath: "/s/a.txt" },
+          { id: 2, userId: 1, ...trashFields, isFolder: false, size: 200, storagePath: "/s/b.txt" },
         ])
         .mockResolvedValueOnce([])
-        .mockResolvedValueOnce([{ id: 501, folderId: 10, userId: 1, isFolder: true }]);
+        .mockResolvedValueOnce([{ ...trashFields, id: 501, folderId: 10, userId: 1, isFolder: true }]);
 
-      await service.emptyTrash(1);
+      await service.emptyTrash(1, snapshot([1, 2], [10]));
 
       expect(qr.startTransaction).toHaveBeenCalledWith("SERIALIZABLE");
       // Total size: 100 + 200 = 300
@@ -382,12 +392,12 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
     it("should rollback on error", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
       qr.manager.find.mockResolvedValueOnce([
-        { id: 1, userId: 1, isDeleted: true, isFolder: false, size: 50, storagePath: "/s/a.txt" },
+        { id: 1, userId: 1, ...trashFields, isFolder: false, size: 50, storagePath: "/s/a.txt" },
       ]);
       qr.manager.query.mockResolvedValue([]);
       qr.manager.delete.mockRejectedValue(new Error("DB error"));
 
-      await expect(service.emptyTrash(1)).rejects.toThrow("DB error");
+      await expect(service.emptyTrash(1, snapshot([1]))).rejects.toThrow("DB error");
       expect(qr.rollbackTransaction).toHaveBeenCalled();
     });
 
@@ -396,7 +406,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       qr.manager.find.mockResolvedValueOnce([]);
       qr.manager.query.mockResolvedValue([]);
 
-      await service.emptyTrash(1);
+      await service.emptyTrash(1, snapshot([]));
 
       expect(mockUsersService.decrementStorageUsed).toHaveBeenCalledWith(1, 0, qr.manager);
       expect(qr.manager.delete).not.toHaveBeenCalled();
@@ -404,21 +414,21 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("recursively deletes folder contents and mirrors without double-counting quota", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
-      const duplicate = { id: 20, userId: 1, isDeleted: true, isFolder: false, size: 200, storagePath: "/s/a" };
+      const duplicate = { id: 20, userId: 1, ...trashFields, isFolder: false, size: 200, storagePath: "/s/a" };
       qr.manager.query.mockResolvedValue([{ id: 10 }, { id: 11 }]);
       qr.manager.find
-        .mockResolvedValueOnce([{ id: 10, userId: 1 }, { id: 11, userId: 1 }])
+        .mockResolvedValueOnce([{ id: 10, userId: 1, ...trashFields }, { id: 11, userId: 1 }])
         .mockResolvedValueOnce([duplicate])
         .mockResolvedValueOnce([
           duplicate,
           { id: 21, userId: 1, isFolder: false, size: 300, storagePath: "/s/b" },
         ])
         .mockResolvedValueOnce([
-          { id: 701, folderId: 10, userId: 1, isFolder: true },
+          { ...trashFields, id: 701, folderId: 10, userId: 1, isFolder: true },
           { id: 702, folderId: 11, userId: 1, isFolder: true },
         ]);
 
-      await service.emptyTrash(1);
+      await service.emptyTrash(1, snapshot([20], [10]));
 
       expect(mockUsersService.decrementStorageUsed).toHaveBeenCalledWith(1, 500, qr.manager);
       expect(qr.manager.delete).toHaveBeenNthCalledWith(1, FileEntity, [20, 21, 701, 702]);
@@ -431,12 +441,12 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       const qr = mockFileRepository.manager.connection.createQueryRunner();
       qr.manager.query.mockResolvedValue([{ id: 10 }]);
       qr.manager.find
-        .mockResolvedValueOnce([{ id: 10, userId: 1 }])
+        .mockResolvedValueOnce([{ id: 10, userId: 1, ...trashFields }])
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([]);
 
-      await expect(service.emptyTrash(1)).rejects.toThrow("Folder mirror not found");
+      await expect(service.emptyTrash(1, snapshot([], [10]))).rejects.toThrow("Folder mirror not found");
       expect(qr.manager.delete).not.toHaveBeenCalled();
       expect(qr.commitTransaction).not.toHaveBeenCalled();
       expect(qr.rollbackTransaction).toHaveBeenCalledTimes(1);
@@ -447,7 +457,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       const qr = mockFileRepository.manager.connection.createQueryRunner();
       qr.startTransaction.mockRejectedValue(new Error("start failed"));
 
-      await expect(service.emptyTrash(1)).rejects.toThrow("start failed");
+      await expect(service.emptyTrash(1, snapshot([]))).rejects.toThrow("start failed");
       expect(qr.rollbackTransaction).not.toHaveBeenCalled();
       expect(qr.release).toHaveBeenCalledTimes(1);
     });
@@ -600,7 +610,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       );
       qr.manager.save.mockImplementation((entity: any) => Promise.resolve(entity));
       qr.manager.query.mockImplementation((sql: string) =>
-        Promise.resolve(sql.includes('SELECT id FROM folders') ? [{ id: 3 }] : []),
+        Promise.resolve(sql.includes('ancestor_chain') ? [{ visible: true, depth: 1 }] : sql.includes('WITH RECURSIVE subtree') ? [{ depth: 1 }] : sql.includes('SELECT id FROM folders') ? [{ id: 3 }] : []),
       );
       (service as any).assertNoCycle = jest.fn().mockResolvedValue(undefined);
 
@@ -628,11 +638,11 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("deleteFilePermanently should delete physical file AFTER commit", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({
+      qr.manager.findOne.mockResolvedValue({ ...trashFields,
         id: 1, userId: 1, name: "test.txt", size: 1024, storagePath: "/s/test.txt",
       });
 
-      await service.deleteFilePermanently(1, 1);
+      await service.deleteFilePermanently(1, 1, trashGeneration);
 
       expect(qr.commitTransaction).toHaveBeenCalled();
       // Physical deletion happens after commit — check it was called
@@ -641,16 +651,16 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("deleteFolderPermanently should delete physical files AFTER commit", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1, name: "Root" });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1, name: "Root" });
       qr.manager.query.mockResolvedValue([{ id: 1 }]);
       qr.manager.find
         .mockResolvedValueOnce([{ id: 1, userId: 1 }])
         .mockResolvedValueOnce([
           { id: 10, userId: 1, parentId: 1, isFolder: false, size: 100, storagePath: "/s/1/a.txt" },
         ])
-        .mockResolvedValueOnce([{ id: 101, folderId: 1, userId: 1, isFolder: true }]);
+        .mockResolvedValueOnce([{ ...trashFields, id: 101, folderId: 1, userId: 1, isFolder: true }]);
 
-      await service.deleteFolderPermanently(1, 1);
+      await service.deleteFolderPermanently(1, 1, trashGeneration);
 
       expect(qr.commitTransaction).toHaveBeenCalled();
       expect(mockStorageService.deleteFile).toHaveBeenCalledWith("/s/1/a.txt");
@@ -659,11 +669,11 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
     it("emptyTrash should delete physical files AFTER commit", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
       qr.manager.find.mockResolvedValueOnce([
-        { id: 1, userId: 1, isDeleted: true, isFolder: false, size: 100, storagePath: "/s/a.txt" },
+        { id: 1, userId: 1, ...trashFields, isFolder: false, size: 100, storagePath: "/s/a.txt" },
       ]);
       qr.manager.query.mockResolvedValue([]);
 
-      await service.emptyTrash(1);
+      await service.emptyTrash(1, snapshot([1]));
 
       expect(qr.commitTransaction).toHaveBeenCalled();
       expect(mockStorageService.deleteFile).toHaveBeenCalledWith("/s/a.txt");
@@ -671,12 +681,12 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("deleteFilePermanently should NOT delete physical file on rollback", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({
+      qr.manager.findOne.mockResolvedValue({ ...trashFields,
         id: 1, userId: 1, name: "test.txt", size: 100, storagePath: "/s/test.txt",
       });
       qr.manager.delete.mockRejectedValue(new Error("DB error"));
 
-      await expect(service.deleteFilePermanently(1, 1)).rejects.toThrow("DB error");
+      await expect(service.deleteFilePermanently(1, 1, trashGeneration)).rejects.toThrow("DB error");
 
       expect(qr.rollbackTransaction).toHaveBeenCalled();
       expect(mockStorageService.deleteFile).not.toHaveBeenCalled();
@@ -684,7 +694,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("deleteFilePermanently awaits physical deletion after commit", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({
+      qr.manager.findOne.mockResolvedValue({ ...trashFields,
         id: 1, userId: 1, size: 100, storagePath: "/s/a.txt",
       });
       const deletion = controlledDeletion();
@@ -698,7 +708,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       });
 
       let settled = false;
-      const result = service.deleteFilePermanently(1, 1).then(() => {
+      const result = service.deleteFilePermanently(1, 1, trashGeneration).then(() => {
         settled = true;
       });
       await started;
@@ -713,7 +723,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("deleteFolderPermanently awaits deletion and contains failures after commit", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1 });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1 });
       qr.manager.query.mockResolvedValue([{ id: 1 }]);
       qr.manager.find
         .mockResolvedValueOnce([{ id: 1, userId: 1 }])
@@ -722,7 +732,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
           { id: 11, size: 20, storagePath: "/s/b" },
         ])
         .mockResolvedValueOnce([
-          { id: 101, folderId: 1, userId: 1, isFolder: true },
+          { ...trashFields, id: 101, folderId: 1, userId: 1, isFolder: true },
         ]);
       const error = new Error("unlink failed");
       mockStorageService.deleteFile
@@ -732,7 +742,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
         .spyOn((service as any).logger, "error")
         .mockImplementation();
 
-      await expect(service.deleteFolderPermanently(1, 1)).resolves.toEqual({
+      await expect(service.deleteFolderPermanently(1, 1, trashGeneration)).resolves.toEqual({
         message: "Folder deleted permanently",
       });
 
@@ -747,13 +757,13 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("deleteFolderPermanently waits for a successful physical deletion", async () => {
       const qr = mockFolderRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({ id: 1, userId: 1 });
+      qr.manager.findOne.mockResolvedValue({ ...trashFields, id: 1, userId: 1 });
       qr.manager.query.mockResolvedValue([{ id: 1 }]);
       qr.manager.find
         .mockResolvedValueOnce([{ id: 1, userId: 1 }])
         .mockResolvedValueOnce([{ id: 10, size: 10, storagePath: "/s/a" }])
         .mockResolvedValueOnce([
-          { id: 101, folderId: 1, userId: 1, isFolder: true },
+          { ...trashFields, id: 101, folderId: 1, userId: 1, isFolder: true },
         ]);
       const deletion = controlledDeletion();
       let deletionStarted!: () => void;
@@ -766,7 +776,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       });
 
       let settled = false;
-      const result = service.deleteFolderPermanently(1, 1).then(() => {
+      const result = service.deleteFolderPermanently(1, 1, trashGeneration).then(() => {
         settled = true;
       });
       await started;
@@ -780,7 +790,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
 
     it("deleteFilePermanently logs and contains a post-commit deletion failure", async () => {
       const qr = mockFileRepository.manager.connection.createQueryRunner();
-      qr.manager.findOne.mockResolvedValue({
+      qr.manager.findOne.mockResolvedValue({ ...trashFields,
         id: 1, userId: 1, size: 100, storagePath: "/s/a.txt",
       });
       const error = new Error("unlink failed");
@@ -789,7 +799,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
         .spyOn((service as any).logger, "error")
         .mockImplementation();
 
-      await expect(service.deleteFilePermanently(1, 1)).resolves.toEqual({
+      await expect(service.deleteFilePermanently(1, 1, trashGeneration)).resolves.toEqual({
         message: "File deleted permanently",
       });
 
@@ -804,8 +814,8 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       const qr = mockFileRepository.manager.connection.createQueryRunner();
       qr.manager.query.mockResolvedValue([]);
       qr.manager.find.mockResolvedValueOnce([
-        { id: 1, size: 10, storagePath: "/s/a", isFolder: false },
-        { id: 2, size: 20, storagePath: "/s/b", isFolder: false },
+        { id: 1, size: 10, storagePath: "/s/a", ...trashFields, isFolder: false },
+        { id: 2, size: 20, storagePath: "/s/b", ...trashFields, isFolder: false },
       ]);
       const first = controlledDeletion();
       const second = controlledDeletion();
@@ -835,7 +845,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       });
 
       let settled = false;
-      const result = service.emptyTrash(1).then(() => {
+      const result = service.emptyTrash(1, snapshot([1,2])).then(() => {
         settled = true;
       });
       await firstStart;
@@ -859,8 +869,8 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       const qr = mockFileRepository.manager.connection.createQueryRunner();
       qr.manager.query.mockResolvedValue([]);
       qr.manager.find.mockResolvedValueOnce([
-        { id: 1, size: 10, storagePath: "/s/a", isFolder: false },
-        { id: 2, size: 20, storagePath: "/s/b", isFolder: false },
+        { id: 1, size: 10, storagePath: "/s/a", ...trashFields, isFolder: false },
+        { id: 2, size: 20, storagePath: "/s/b", ...trashFields, isFolder: false },
       ]);
       const error = new Error("unlink failed");
       mockStorageService.deleteFile
@@ -870,7 +880,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
         .spyOn((service as any).logger, "error")
         .mockImplementation();
 
-      await expect(service.emptyTrash(1)).resolves.toEqual({
+      await expect(service.emptyTrash(1, snapshot([1,2]))).resolves.toEqual({
         message: "Trash emptied",
       });
 

@@ -1006,6 +1006,42 @@ describe('UploadQueue', () => {
     expect(server.creates()).toBe(0)
   })
 
+  it.each(['Finalization parent unavailable', 'Destination folder unavailable'])('retains the same accepted session on blocked destination: %s', async message => {
+    const server=fixture(), saved=window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42',JSON.stringify([{id:'destination',name:'artifact.bin',size:3,uploadId:'existing',parentId:7,committedBytes:3}]))
+    server.sessions.set('existing',{uploadId:'existing',filename:'artifact.bin',totalSize:3,chunkSize:3,totalChunks:1,uploadedSize:3,parentId:7,status:'uploading',expiresAt:'2030-01-01T00:00:00Z',chunks:[{chunkIndex:0,byteSize:3,sha256:await hash(Uint8Array.from([0,1,2]).buffer)}]})
+    let hidden=true
+    server.onComplete=async session=>{if(hidden){session.status='uploading';throw new ApiError(message,'unknown',404)}}
+    const q=queue(saved)
+    q.resume('destination')
+    await vi.waitFor(()=>expect(state(q,'destination')).toMatchObject({state:'needs-file',canFinishWithoutSource:true,committedBytes:3}))
+    expect(state(q,'destination').error).toContain('Восстановите исходную папку')
+    expect(state(q,'destination').error).toContain('отмените')
+    expect(state(q,'destination').error).not.toContain('новой загрузкой')
+    expect(server.calls.filter(c=>c.url?.endsWith('/complete'))).toHaveLength(1)
+    hidden=false
+    q.resume('destination')
+    await vi.waitFor(()=>expect(state(q,'destination').state).toBe('completed'))
+    expect(server.calls.filter(c=>c.url?.endsWith('/complete'))).toHaveLength(2)
+    expect(server.creates()).toBe(0)
+    expect(server.chunkIndexes()).toEqual([])
+  })
+
+  it('cancels the same blocked destination session without a replacement admission', async () => {
+    const server=fixture(), saved=window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42',JSON.stringify([{id:'destination',name:'artifact.bin',size:3,uploadId:'existing',parentId:7,committedBytes:3}]))
+    server.sessions.set('existing',{uploadId:'existing',filename:'artifact.bin',totalSize:3,chunkSize:3,totalChunks:1,uploadedSize:3,parentId:7,status:'uploading',expiresAt:'2030-01-01T00:00:00Z',chunks:[{chunkIndex:0,byteSize:3,sha256:await hash(Uint8Array.from([0,1,2]).buffer)}]})
+    server.onComplete=async session=>{session.status='uploading';throw new ApiError('Finalization parent unavailable','unknown',404)}
+    const q=queue(saved)
+    q.resume('destination')
+    await vi.waitFor(()=>expect(state(q,'destination')).toMatchObject({state:'needs-file',canFinishWithoutSource:true,committedBytes:3}))
+    q.cancel('destination')
+    await vi.waitFor(()=>expect(state(q,'destination')).toMatchObject({state:'cancelled',committedBytes:0}))
+    expect(server.calls.filter(c=>c.method==='DELETE').map(c=>c.url)).toEqual(['/uploads/session/existing'])
+    expect(server.creates()).toBe(0)
+    expect(server.chunkIndexes()).toEqual([])
+  })
+
   it('large legacy namesakes require explicit source selection, and switching users during discovery never enqueues bytes', async () => {
     const server = fixture(), gate = deferred(), saved = window.localStorage
     saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'legacy', name: 'large.bin', size: 130000,

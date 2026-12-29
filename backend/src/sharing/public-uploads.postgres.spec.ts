@@ -977,11 +977,13 @@ pg(
     it("keeps public targets immutable while migrated FK deletion invalidates orphan sessions", async () => {
       const f = await fixture(),
         session = await start(f);
+      await files.removeFolder(f.user.id, f.mirror.folderId!);
+      const generation = (await files.getTrash(f.user.id)).folders.find(folder => folder.id === f.mirror.folderId)!.trashGeneration;
       const migration = new PublicUploadParentInvalidation1746825230000();
       await db.transaction((manager) => migration.down(manager.queryRunner!));
       try {
         await expect(
-          files.deleteFolderPermanently(f.user.id, f.mirror.folderId!),
+          files.deleteFolderPermanently(f.user.id, f.mirror.folderId!, generation),
         ).rejects.toThrow("immutable");
       } finally {
         await db.transaction((manager) => migration.up(manager.queryRunner!));
@@ -999,7 +1001,7 @@ pg(
           [session.uploadId, outside.folderId],
         ),
       ).rejects.toThrow("immutable");
-      await files.deleteFolderPermanently(f.user.id, f.mirror.folderId!);
+      await files.deleteFolderPermanently(f.user.id, f.mirror.folderId!, generation);
       const orphan = await db
         .getRepository(UploadSessionEntity)
         .findOneByOrFail({ uploadId: session.uploadId });
@@ -1840,10 +1842,11 @@ pg(
             await files.updateFolder(f.user.id, child.folderId!, {
               parentId: null,
             });
-          if (mode === "delete")
-            await bounded(
-              files.deleteFolderPermanently(f.user.id, f.mirror.folderId!),
-            );
+          if (mode === "delete") {
+            await files.removeFolder(f.user.id, f.mirror.folderId!);
+            const generation = (await files.getTrash(f.user.id)).folders.find(folder => folder.id === f.mirror.folderId)!.trashGeneration;
+            await bounded(files.deleteFolderPermanently(f.user.id, f.mirror.folderId!, generation));
+          }
           if (mode === "proof")
             jest.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
           barrier.resume();

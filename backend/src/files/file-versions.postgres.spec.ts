@@ -30,7 +30,7 @@ postgres("File version persistence boundaries", () => {
     admin = await new DataSource({ type: "postgres", url }).initialize();
     await admin.query(`CREATE SCHEMA "${schema}"`);
     const migrations = await Promise.all(readdirSync(path.join(__dirname, "../migrations"))
-      .filter((name) => /^\d{13}-.*\.ts$/.test(name) && Number(name.slice(0,13)) <= 1792833710000)
+      .filter((name) => /^\d{13}-.*\.ts$/.test(name) && (Number(name.slice(0,13)) <= 1792833710000 || name.startsWith("1792834700000-")))
       .sort().map(async (name) => Object.values(await import(path.join(__dirname, "../migrations", name)))
         .find((value: unknown) => typeof value === "function" && typeof value.prototype?.up === "function") as new () => MigrationInterface));
     db = await new DataSource({ type: "postgres", url, schema, migrations, extra: { options: `-c search_path=${schema}` } }).initialize();
@@ -58,6 +58,7 @@ postgres("File version persistence boundaries", () => {
     expect(await db.query(`SELECT "fileVersionLimit" FROM users WHERE id=1`)).toEqual([{fileVersionLimit:2}]);
   });
   it("reverts only an empty version schema without touching existing current files", async () => {
+    await db.undoLastMigration(); // ordinary owner cancellation extension
     await db.undoLastMigration();
     await db.undoLastMigration();
     expect(await db.query(`SELECT name,size FROM files WHERE id=1`)).toEqual([{name:"current.bin",size:"12"}]);
@@ -73,6 +74,7 @@ postgres("File version persistence boundaries", () => {
     await expect(history("1/mismatch",5,"a".repeat(64),4)).rejects.toMatchObject({code:"23514"});
     await expect(db.query(`UPDATE file_versions SET size=9 WHERE id=$1`,[versionId])).rejects.toThrow("immutable");
     await expect(db.query(`DELETE FROM files WHERE id=1`)).rejects.toMatchObject({code:"23503"});
+    await db.undoLastMigration(); // ordinary owner cancellation extension
     await expect(db.undoLastMigration()).rejects.toThrow("nonempty file version state");
   });
   it("reserves one active replacement per target and associates terminal receipts with a generation", async () => {

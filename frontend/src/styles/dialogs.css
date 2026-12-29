@@ -1646,3 +1646,17 @@ and (min-width: 601px) {
 }
 .liquid-icon-control > svg {width:var(--control-icon-size);height:var(--control-icon-size);}
 @media (prefers-reduced-motion:reduce){.liquid-icon-control{transition:none;}}
+
+.ux-v2 .trash-original-path { overflow-wrap: anywhere; min-width: 0; }
+.ux-v2 .trash-restore-location > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+
+/* Keep controls together but give distinguishing metadata the full width of
+   the card on a narrow phone or Mac window. Do not truncate folder paths. */
+@container trash-list (max-width: 430px) {
+  .ux-v2 .trash-page .trash-card .trash-details { display: contents; }
+  .ux-v2 .trash-page .trash-card .item-name { grid-column: 3; grid-row: 1; margin: 0; align-self: center; }
+  .ux-v2 .trash-page .trash-card .trash-details > p { grid-column: 3 / -1; margin: 0; font-size: 11px; line-height: 1.4; }
+  .ux-v2 .trash-page .trash-card .trash-original-path { grid-row: 2; }
+  .ux-v2 .trash-page .trash-card .trash-details > p:last-child { grid-row: 3; }
+  .ux-v2 .trash-page .trash-card .trash-details .mono { font-size: 11px; }
+}

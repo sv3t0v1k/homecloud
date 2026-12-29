@@ -124,6 +124,19 @@ postgres("public folder creation — PostgreSQL", () => {
     );
   }
 
+  it("does not create beyond the existing public 128-level path bound", async () => {
+    await db.query(`INSERT INTO folders(id,name,"userId","parentId")
+      SELECT n,'level-'||n,1,CASE WHEN n=1000 THEN 10 ELSE n-1 END
+      FROM generate_series(1000,1126) n`);
+    await db.query(`INSERT INTO files(id,name,"userId","parentId","isFolder","folderId",version)
+      SELECT id+2000,name,1,"parentId",true,id,1 FROM folders WHERE id>=1000`);
+    const auth = await proof();
+    const key = randomUUID();
+    await expect(service.createFolder(token,auth,key,{parentId:1126,name:"too deep"})).rejects.toMatchObject({status:400});
+    expect(await count()).toBe(127);
+    expect(await db.query('SELECT id FROM public_share_operations WHERE "idempotencyKey"=$1',[key])).toEqual([]);
+  });
+
   it("creates nested folders, preserves old objects, resolves collisions and retries", async () => {
     const auth = await proof();
     const key = randomUUID();

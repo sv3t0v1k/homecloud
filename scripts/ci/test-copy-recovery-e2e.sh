@@ -945,7 +945,7 @@ validator_sql -c "
 test "$(validator_sql -c \
   "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
 
-echo "=== VALIDATOR CASE 2: CURRENT 40-TABLE SCHEMA ==="
+echo "=== VALIDATOR CASE 2: CURRENT 41-TABLE SCHEMA ==="
 
 validate_restored_database current
 
@@ -1037,7 +1037,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 64
+    "SELECT count(*) FROM migrations;")" = 66
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1092,25 +1092,52 @@ docker exec "$DB_CID" \
   validator_refuses current "NFS capture catalog differs from confirmed schema"
   validator_sql -c 'ALTER TABLE nfs_append_operations ENABLE TRIGGER hc_nfs_capture_identity' >/dev/null
   validate_restored_database current
+  # Validate the new schema, not just its migration names. The cloned replay
+  # contains no cancellation requests; downgrades must not affect the live fixture.
+  validator_sql -c 'ALTER TABLE ssd_finalization_operations DISABLE TRIGGER hc_ssd_owner_cancel_commit' >/dev/null
+  validator_refuses current "HomeCloud 1.1.2 catalog differs from trusted definition"
+  validator_sql -c 'ALTER TABLE ssd_finalization_operations ENABLE TRIGGER hc_ssd_owner_cancel_commit' >/dev/null
+  validator_sql -c 'ALTER TABLE files RENAME COLUMN "trashGeneration" TO "unknownTrashGeneration"' >/dev/null
+  validator_refuses current "HomeCloud 1.1.2 catalog differs from trusted definition"
+  validator_sql -c 'ALTER TABLE files RENAME COLUMN "unknownTrashGeneration" TO "trashGeneration"' >/dev/null
+  validate_restored_database current
+  test "$VALIDATION_DB" = "$REPLAY_DB"
+  for migration in EnableOwnerSsdCancellation1792834700000 AddTrashGeneration1792834600000; do
+    docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
+      --user 1001:1001 --entrypoint node \
+      -e STORAGE_PATH=/storage -e DATABASE_URL="${DB_URL%/*}/$REPLAY_DB" \
+      "$IMAGE" -e '
+      const assert=require("node:assert/strict"); const {DataSource}=require("typeorm");
+      const db=new DataSource(require("./dist/data-source.js").default.options);
+      (async()=>{await db.initialize();try {
+        const [row]=await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(row.name,process.argv[1]);
+        await db.undoLastMigration({transaction:"all"});
+      } finally {await db.destroy()}})().catch(e=>{console.error(e);process.exit(1)})' "$migration"
+    validate_restored_database historical
+    validator_refuses current "Migration compatibility failed: expected current 41-table schema"
+  done
+  test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 64
+  echo "HOTFIX_SCHEMA_64_65_HISTORICAL_GATES_PASS"
   validator_sql -c "DROP TRIGGER hc_nfs_capture_identity ON nfs_append_operations; DROP FUNCTION public.hc_nfs_capture_identity(); ALTER TABLE nfs_append_operations DROP CONSTRAINT nfs_append_capture_shape, DROP COLUMN capture, DROP COLUMN protocol; DELETE FROM migrations WHERE timestamp=1792834500000 AND name='AddNfsResumableCapture1792834500000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 63
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 41-table schema"
   validator_sql -c "DROP TABLE private_share_grants; DELETE FROM migrations WHERE timestamp=1792834400000 AND name='CreatePrivateShareGrants1792834400000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 62
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 41-table schema"
   validator_sql -c "DROP TABLE storage_history_samples; DELETE FROM migrations WHERE timestamp=1792834300000 AND name='CreateStorageHistorySamples1792834300000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 61
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 41-table schema"
 
   # A previous signed TEST backup had the exact preceding schema. It passes
   # historical preflight but must still migrate before current-schema use.
   validator_sql -c "DROP TABLE external_library_replacement_captures; DELETE FROM migrations WHERE timestamp=1792834200000 AND name='ExternalLibraryReplacementCapture1792834200000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 60
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 41-table schema"
   validator_sql -c "ALTER TABLE external_libraries DROP CONSTRAINT external_libraries_management_pending_fk;
     DROP TABLE external_library_management_operations,external_library_management_refusals;
     ALTER TABLE external_libraries DROP COLUMN management_pending,DROP COLUMN management_enabled;
@@ -1118,12 +1145,12 @@ docker exec "$DB_CID" \
     DELETE FROM migrations WHERE (timestamp=1792834000000 AND name='ExternalLibraryManagement1792834000000') OR (timestamp=1792834100000 AND name='ExternalLibraryReplacement1792834100000')" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 58
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 41-table schema"
   validator_sql -c "ALTER TABLE external_libraries DROP COLUMN enabled;
     DELETE FROM migrations WHERE timestamp=1792833900000 AND name='ExternalLibraryEnabled1792833900000'" >/dev/null
   test "$(validator_sql -c 'SELECT count(*) FROM migrations')" = 57
   validate_restored_database historical
-  validator_refuses current "Migration compatibility failed: expected current 40-table schema"
+  validator_refuses current "Migration compatibility failed: expected current 41-table schema"
   echo "EXTERNAL_LIBRARY_ENABLED_HISTORICAL_57_ACCEPTED_CURRENT_REJECTED"
 )
 
@@ -1440,8 +1467,8 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "AddNfsResumableCapture1792834500000");
-        for (const migration of ["AddNfsResumableCapture1792834500000", "CreatePrivateShareGrants1792834400000", "CreateStorageHistorySamples1792834300000", "ExternalLibraryReplacementCapture1792834200000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryManagement1792834000000", "ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
+        assert.equal(row.name, "EnableOwnerSsdCancellation1792834700000");
+        for (const migration of ["EnableOwnerSsdCancellation1792834700000", "AddTrashGeneration1792834600000", "AddNfsResumableCapture1792834500000", "CreatePrivateShareGrants1792834400000", "CreateStorageHistorySamples1792834300000", "ExternalLibraryReplacementCapture1792834200000", "ExternalLibraryReplacement1792834100000", "ExternalLibraryManagement1792834000000", "ExternalLibraryEnabled1792833900000", "StorageAnalyzerIndexes1792833800000", "EnableSsdVersionPublication1792833710000", "CreateFileVersions1792833700000", "CreateFileActivity1792833600000", "SearchMetadataIndexes1792833500000"]) {
           const [current] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
           assert.equal(current.name, migration);
           await db.undoLastMigration({ transaction: "all" });
@@ -1585,7 +1612,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 64
+    'SELECT count(*) FROM public.migrations')" = 66
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1607,7 +1634,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_64_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_66_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1624,7 +1651,7 @@ echo "=== VALIDATOR CASE 7: HISTORICAL IS NOT CURRENT ==="
 
 validator_refuses \
   current \
-  "Migration compatibility failed: expected current 40-table schema"
+  "Migration compatibility failed: expected current 41-table schema"
 
 echo "=== VERIFY ORIGINAL E2E DATABASE UNCHANGED ==="
 
@@ -1635,7 +1662,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 64
+  "SELECT count(*) FROM migrations")" = 66
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

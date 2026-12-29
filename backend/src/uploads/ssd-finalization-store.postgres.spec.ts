@@ -557,6 +557,9 @@ postgres(
             `INSERT INTO folders(id,name,"userId") VALUES (1,'owned',1)`,
           );
           await db.query(
+            `INSERT INTO files(name,"userId","isFolder","folderId") VALUES ('owned',1,true,1)`,
+          );
+          await db.query(
             `UPDATE upload_sessions SET "parentId"=1 WHERE id=$1`,
             [sessionId],
           );

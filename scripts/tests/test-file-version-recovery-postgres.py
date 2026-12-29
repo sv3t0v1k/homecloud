@@ -34,7 +34,7 @@ CREATE TABLE public.file_version_cleanup(id uuid,"storageLocationId" uuid,"relat
     def sql(self,body,ok):
         result=subprocess.run([str(PG/'psql'),'-X','-qAt','-v','ON_ERROR_STOP=1','-h',str(self.socket),'-p',self.port,'-U','fixture','-d','postgres'],input=b'BEGIN;\n'+body+self.guard+b'ROLLBACK;\n',capture_output=True,timeout=15)
         self.assertEqual(result.returncode==0,ok,result.stderr.decode())
-        if not ok: self.assertTrue(b'file version' in result.stderr.lower() or b'unsupported pending ssd' in result.stderr.lower(), result.stderr.decode())
+        if not ok: self.assertTrue(b'file version' in result.stderr.lower() or b'unsupported pending ssd' in result.stderr.lower() or b'owner ssd cancellation' in result.stderr.lower(), result.stderr.decode())
     def test_historical_schema_still_valid(self): self.sql(b'',True)
     def test_migration_without_tables_blocks(self): self.sql(self.inventory,False)
     def test_partial_tables_without_migration_blocks(self): self.sql(b'CREATE TABLE public.file_versions(id uuid,"storageLocationId" uuid,"relativeObjectKey" text,"storagePath" text);\n',False)
@@ -89,5 +89,21 @@ INSERT INTO public.ssd_finalization_operations VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-
     def test_new_owner_bad_migration(self): self.sql(self.cancel_fixture()+b"UPDATE public.migrations SET name='wrong' WHERE timestamp=1792833710000;\n",False)
     def test_new_owner_retained_target(self): self.sql(self.cancel_fixture()+b"INSERT INTO public.file_versions VALUES(gen_random_uuid(),'f2f5c4b0-8d57-4c49-9f8c-0d095b344601','1/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.ssd-finalized','/storage/1/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.ssd-finalized');\n",False)
     def test_new_owner_remaining_chunk(self): self.sql(self.cancel_fixture()+b'INSERT INTO public.upload_chunks VALUES(7);\n',False)
+
+    def ordinary_owner_fixture(self, receipt=True):
+        ddl=self.cancel_fixture(receipt=False)+b"""INSERT INTO public.migrations VALUES (1792834700000,'EnableOwnerSsdCancellation1792834700000');
+CREATE TABLE public.ssd_owner_cancellation_requests("operationId" uuid,"sessionId" int,"userId" int);
+"""
+        if receipt:
+            ddl+=b"""INSERT INTO public.ssd_owner_cancellation_requests VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',7,1);
+"""
+        return ddl
+
+    def test_exact_ordinary_owner_receipt(self): self.sql(self.ordinary_owner_fixture(),True)
+    def test_ordinary_owner_missing_receipt(self): self.sql(self.ordinary_owner_fixture(False),False)
+    def test_ordinary_owner_wrong_user(self): self.sql(self.ordinary_owner_fixture()+b'UPDATE public.ssd_owner_cancellation_requests SET "userId"=2;',False)
+    def test_ordinary_owner_bad_migration(self): self.sql(self.ordinary_owner_fixture()+b"UPDATE public.migrations SET name='wrong' WHERE timestamp=1792834700000;",False)
+    def test_ordinary_owner_remaining_chunk(self): self.sql(self.ordinary_owner_fixture()+b'INSERT INTO public.upload_chunks VALUES(7);',False)
+    def test_ordinary_owner_retained_target(self): self.sql(self.ordinary_owner_fixture()+b"INSERT INTO public.file_versions VALUES(gen_random_uuid(),'f2f5c4b0-8d57-4c49-9f8c-0d095b344601','1/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.ssd-finalized','/storage/1/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.ssd-finalized');",False)
 
 if __name__=='__main__': unittest.main()

@@ -8,6 +8,7 @@ import { useDialogFocus } from './accessibility/useDialogFocus'
 import { LoginPage } from './auth/LoginPage'
 import { useSession } from './auth/SessionContext'
 import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider, TransferCenter, TransferLauncher } from './files/FileBrowserPage'
+import type { FileTarget } from './files/fileBatch'
 import { TrashPage } from './files/TrashPage'
 import { ProtectedRoute } from './routing/ProtectedRoute'
 import { Icon } from './ui/Icon'
@@ -170,7 +171,7 @@ function FileBrowserLayout() {
           {!received&&<button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>}
         </div>
       </div>
-      {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}
+      {trashOpen ? <TrashDialog onClose={closeTrash} onOpenDestination={(parentId, target) => { setTrashOpen(false); setRevision(value => value + 1); navigate(parentId === null ? "/files" : `/files/folders/${parentId}`, { state: { target } }) }} /> : null}
       {collection === "activity" ? <ActivityPage onClose={() => setCollection(null)} /> : null}
       {collection === "favorites" ? <FavoritesPage onClose={() => setCollection(null)} /> : null}
       {transferVisited ? <TransferCenter ownerId={session.user?.id} open={collection === "transfers"} onClose={() => setCollection(null)} /> : null}
@@ -181,7 +182,7 @@ function FileBrowserLayout() {
   </PreviewLayerProvider></FavoritesProvider></FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
 }
 
-function TrashDialog({ onClose }: { onClose(): void }) {
+function TrashDialog({ onClose, onOpenDestination }: { onClose(): void; onOpenDestination(parentId: number | null, target: FileTarget): void }) {
   const [confirming, setConfirming] = useState(false)
   const ref = useDialogFocus(onClose, undefined, !confirming)
   const closingAnimation = useRef<Animation | null>(null)
@@ -213,7 +214,7 @@ function TrashDialog({ onClose }: { onClose(): void }) {
   }, [])
   return <div className="dialog-overlay"><div aria-label="Корзина" aria-modal="true" className="dialog-surface trash-dialog" ref={ref} role="dialog" tabIndex={-1}>
     <div className="dialog-header"><h2 id="trash-dialog-heading">Корзина</h2><LiquidCloseButton aria-label="Закрыть корзину" onClick={onClose} /></div>
-    <TrashPage embedded onConfirmationChange={setConfirming} onAutoClose={animateClose} />
+    <TrashPage embedded onConfirmationChange={setConfirming} onAutoClose={animateClose} onOpenDestination={onOpenDestination} />
   </div></div>
 }
 
