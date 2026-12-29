@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom'
 import { Icon } from './Icon'
 import { ObjectActionSheet } from './ObjectActionSheet'
 import { touchObjectActions } from './objectActionMode'
+import { useCollectionMenuHost } from './CollectionMenuLayer'
+import { menuCoordinateSpace } from './menuPosition'
 
 export interface ContextMenuItem {
   label: string
@@ -26,14 +28,15 @@ interface ContextMenuProps {
 }
 
 export function ContextMenu(props: ContextMenuProps) {
+  const collectionHost = useCollectionMenuHost()
   if (props.objectName && touchObjectActions()) {
     return <ObjectActionSheet name={props.objectName} items={props.items} onClose={props.onClose} />
   }
-  const popup = <PointerContextMenu {...props} />
-  return props.objectName ? createPortal(popup, document.body) : popup
+  const popup = <PointerContextMenu {...props} collectionHost={collectionHost} />
+  return collectionHost || props.objectName ? createPortal(popup, collectionHost ?? document.body) : popup
 }
 
-function PointerContextMenu({ label, x, y, items, onClose }: ContextMenuProps) {
+function PointerContextMenu({ label, x, y, items, onClose, collectionHost }: ContextMenuProps & { collectionHost: HTMLElement | null }) {
   const menu = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<CSSProperties>({
     position: 'fixed', left: x, top: y,
@@ -43,21 +46,32 @@ function PointerContextMenu({ label, x, y, items, onClose }: ContextMenuProps) {
   useLayoutEffect(() => {
     const element = menu.current
     if (!element) return
-    const margin = 8
-    const bounds = element.getBoundingClientRect()
-    const maxHeight = Math.max(0, window.innerHeight - margin * 2)
-    const maxWidth = Math.max(0, window.innerWidth - margin * 2)
-    const contentHeight = bounds.height + Math.max(0, element.scrollHeight - element.clientHeight)
-    const height = Math.min(contentHeight, maxHeight)
-    const width = Math.min(bounds.width, maxWidth)
-    setPosition({
-      position: 'fixed',
-      left: Math.max(margin, Math.min(x, window.innerWidth - margin - width)),
-      top: Math.max(margin, Math.min(y, window.innerHeight - margin - height)),
-      maxHeight,
-      maxWidth,
-    })
-  }, [x, y])
+    function updatePosition() {
+      if (!element) return
+      const margin = 8
+      const bounds = element.getBoundingClientRect()
+      const maxHeight = Math.max(0, window.innerHeight - margin * 2)
+      const maxWidth = Math.max(0, window.innerWidth - margin * 2)
+      const coordinates = menuCoordinateSpace(collectionHost)
+      const contentHeight = bounds.height + Math.max(0, element.scrollHeight - element.clientHeight) * coordinates.scaleY
+      const height = Math.min(contentHeight, maxHeight)
+      const width = Math.min(bounds.width, maxWidth)
+      setPosition(coordinates.style(
+        Math.max(margin, Math.min(x, window.innerWidth - margin - width)),
+        Math.max(margin, Math.min(y, window.innerHeight - margin - height)),
+        maxWidth, maxHeight,
+      ))
+    }
+    updatePosition()
+    let frame = 0
+    const animations = collectionHost?.parentElement?.getAnimations?.() ?? []
+    function followOpening() {
+      updatePosition()
+      if (animations.some(a => a.playState === 'running' || a.pending)) frame = requestAnimationFrame(followOpening)
+    }
+    if (animations.some(a => a.playState === 'running' || a.pending)) frame = requestAnimationFrame(followOpening)
+    return () => cancelAnimationFrame(frame)
+  }, [x, y, collectionHost])
 
   useEffect(() => {
     menu.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()

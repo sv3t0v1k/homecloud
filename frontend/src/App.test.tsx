@@ -139,6 +139,8 @@ describe('authentication UX', () => {
     const menuButton = await screen.findByRole('button', { name: 'Действия: Report.txt' })
     await user.click(menuButton)
     expect(screen.getByRole('menuitem', { name: 'Просмотр' })).toHaveFocus()
+    expect(screen.getByRole('menu').parentElement).toBe(dialog.querySelector('.collection-menu-layer'))
+    expect(screen.getByRole('menu').closest('.collection-body')).toBeNull()
     await user.keyboard('{Escape}')
     expect(dialog).toBeInTheDocument()
     expect(menuButton).toHaveFocus()
@@ -153,6 +155,29 @@ describe('authentication UX', () => {
     expect(dialog).toContainElement(document.activeElement as HTMLElement)
     await user.keyboard('{Escape}')
     expect(opener).toHaveFocus()
+  })
+
+  it('keeps favorite action and right-click menus inside the dialog but outside its scrollable body', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    const item = {key:'f-7',source:'owner',kind:'file',fileId:7,name:'Report.txt',size:'15',mimeType:'text/plain',updatedAt:'2026-12-27T00:00:00Z'}
+    apiClient.defaults.adapter = async config => config.url === '/favorites' ? response(config,{success:true,data:[item]}) : config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    renderApp('/files')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button',{name:'Избранное'}))
+    const dialog=screen.getByRole('dialog',{name:'Избранное'})
+    const trigger=await screen.findByRole('button',{name:'Действия: Report.txt'})
+    await user.click(trigger)
+    const layer=dialog.querySelector('.collection-menu-layer')
+    expect(screen.getByRole('menu').parentElement).toBe(layer)
+    expect(screen.getByRole('menuitem',{name:'Просмотр'})).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(trigger).toHaveFocus()
+    fireEvent.contextMenu(dialog.querySelector('.favorite-row')!,{clientX:500,clientY:100})
+    expect(screen.getByRole('menu').parentElement).toBe(layer)
+    expect(screen.getByRole('menu').closest('.collection-body')).toBeNull()
+    await user.keyboard('{Escape}')
+    expect(dialog).toBeInTheDocument()
   })
 
   it('hides the own trash launcher only within the received read-only workspace and restores it on return', async()=>{
