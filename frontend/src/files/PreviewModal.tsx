@@ -16,6 +16,7 @@ import { downloadOriginalFile } from './download'
 import { safeOperationError } from './operationErrors'
 import { Icon } from '../ui/Icon'
 import { PreviewTitlebar } from './PreviewTitlebar'
+import { PreviewLayer } from '../ui/PreviewLayer'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { PdfViewer } from './PdfViewer'
 import { fetchOfficePdf, isOfficeCandidate, OFFICE_PREVIEW_LIMIT_TEXT, OFFICE_SOURCE_MAX } from './officePreview'
@@ -723,7 +724,7 @@ export function PreviewModal({
   ])
 
   return (
-    <div
+    <PreviewLayer><div
       aria-labelledby="preview-title"
       aria-modal="true"
       className="dialog-overlay preview-overlay"
@@ -982,7 +983,7 @@ export function PreviewModal({
         </div>
 
       </div>
-    </div>
+    </div></PreviewLayer>
   )
 }
 

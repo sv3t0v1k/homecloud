@@ -179,6 +179,21 @@ describe('PDF page viewer', () => {
     expect(canvasWidth()).toBe(800)
   })
 
+  it('fits a complete page into the short viewport in automatic mode, preserving fit-to-width', async () => {
+    const { pdf } = fixture()
+    const { container } = render(<PdfViewer pdf={pdf} onError={vi.fn()} />)
+    const surface = screen.getByRole('region', {name:'Область страниц PDF'})
+    Object.defineProperties(surface,{clientWidth:{configurable:true,value:1400},clientHeight:{configurable:true,value:424}})
+    fireEvent(window,new Event('resize'))
+    await screen.findByRole('img',{name:'Страница PDF 1'})
+    const canvas=()=>container.querySelector('canvas')!
+    expect(parseFloat(canvas().style.height)).toBeLessThanOrEqual(400)
+    fireEvent.click(screen.getByRole('button',{name:/Настройки вида/}))
+    fireEvent.click(screen.getByRole('button',{name:'По ширине'}))
+    await screen.findByRole('img',{name:'Страница PDF 1'})
+    expect(parseFloat(canvas().style.width)).toBe(1376)
+  })
+
   it('supports direct page navigation and rejects invalid input', async () => {
     const { pdf, getPage } = fixture()
 

@@ -41,6 +41,42 @@ describe('authentication UX', () => {
     }
   })
 
+  it.each([
+    ['/files/personal', 'Просмотреть sample.txt', 'Просмотр: sample.txt'],
+    ['/files/received', 'Предпросмотр: sample.txt', 'Просмотр: sample.txt'],
+    ['/files/libraries/library', 'Просмотреть sample.txt', 'sample.txt'],
+  ])('opens a viewport-level preview outside the glass panel: %s', async (route, action, title) => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    const stamp = '2026-12-28T00:00:00Z'
+    const own = { id: 7, name: 'sample.txt', mimeType:'text/plain', size:'10', isDeleted:false, isStarred:false, parentId:null, updatedAt:stamp }
+    const grant = { ...own, id:'c0d0e0f0-1234-4abc-8def-123456789abc', fileId:7, folderId:null, ownerName:'Владелец', isFolder:false, createdAt:stamp, revokedAt:null, canPreview:true }
+    apiClient.defaults.adapter = async config => {
+      const wrap = (data:unknown) => response(config,{success:true,data})
+      if(config.url==='/files')return wrap([own])
+      if(config.url==='/private-shares/incoming')return wrap({items:[grant],nextCursor:null})
+      if(config.url==='/external-libraries')return wrap([{id:'library',name:'Архив',available:true}])
+      if(config.url==='/external-libraries/library/entries')return wrap({entries:[{id:'a'.repeat(64),name:'sample.txt',kind:'file',bytes:'10'}],nextOffset:null,canUpload:false,canPublish:false})
+      if(config.url==='/previews/7')return wrap({type:'text',content:'sample',mimeType:'text/plain'})
+      if(config.url==='/favorites'||config.url==='/uploads/sessions'||isDirectoryRequest(config.url))return emptyDirectoryResponse(config)
+      return userResponse(config)
+    }
+    renderApp(route)
+    const user = userEvent.setup()
+    const opener = await screen.findByRole('button',{name:action})
+    await user.click(opener)
+    const dialog = await screen.findByRole('dialog',{name:title})
+    const overlay = dialog.closest('.dialog-overlay')
+    expect(overlay?.parentElement).toBe(document.querySelector('.preview-layer'))
+    expect(overlay?.closest('.workspace-glass-panel')).toBeNull()
+    expect(overlay?.closest('.app-shell')).toBeInTheDocument()
+    expect(dialog).toContainElement(document.activeElement as HTMLElement)
+    await user.keyboard('{Escape}')
+    expect(dialog).not.toBeInTheDocument()
+    expect(opener).toHaveFocus()
+    expect(document.querySelector('.workspace-glass-panel')).toBeInTheDocument()
+  })
+
   it.each([['Избранное', 'Избранное', 'Сохраните нужное под рукой'], ['Недавние и история', 'Активность', 'Недавних просмотров пока нет']])('opens %s as a compact panel and preserves the workspace', async (launcher, title, empty) => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
@@ -109,6 +145,7 @@ describe('authentication UX', () => {
     await user.click(screen.getByRole('button', { name: 'Просмотреть Report.txt' }))
     const preview = await screen.findByRole('dialog', { name: 'Просмотр: Report.txt' })
     expect(preview).toContainElement(document.activeElement as HTMLElement)
+    expect(preview.closest('.dialog-overlay')?.parentElement).toBe(document.querySelector('.preview-layer'))
     expect(dialog).not.toHaveAttribute('aria-modal')
     await user.keyboard('{Escape}')
     expect(dialog).toBeInTheDocument()
