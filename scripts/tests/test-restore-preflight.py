@@ -22,7 +22,7 @@ PREVIEW = COPY_CURRENT + ' user_deletion_operations'
 VIEWER = PREVIEW + ' viewer_capabilities'
 PREVIOUS = VIEWER + ' public_share_appearance public_folder_showcase external_libraries external_library_nodes external_library_acl external_library_links external_library_uploads owner_admission_receipts upload_admission_settings user_favorites nfs_append_operations file_activity recent_files file_versions file_version_operations file_version_cleanup'
 HISTORY = PREVIOUS + ' external_library_management_operations external_library_management_refusals external_library_replacement_captures storage_history_samples'
-CURRENT = HISTORY + ' private_share_grants'
+CURRENT = HISTORY + ' private_share_grants ssd_owner_cancellation_requests'
 MIGRATIONS = []
 for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     timestamp = path.name.split('-', 1)[0]
@@ -30,7 +30,7 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 64 or MIGRATIONS[-23:] != [
+if len(MIGRATIONS) != 66 or MIGRATIONS[-25:] != [
     "1792832400000:PublicShareAppearance1792832400000",
     "1792832500000:FinalizeOwnerSsdFilename1792832500000",
     "1792832600000:PublicFolderShowcase1792832600000",
@@ -54,6 +54,8 @@ if len(MIGRATIONS) != 64 or MIGRATIONS[-23:] != [
     "1792834300000:CreateStorageHistorySamples1792834300000",
     "1792834400000:CreatePrivateShareGrants1792834400000",
     "1792834500000:AddNfsResumableCapture1792834500000",
+    "1792834600000:AddTrashGeneration1792834600000",
+    "1792834700000:EnableOwnerSsdCancellation1792834700000",
 ]:
     raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -82,6 +84,7 @@ if MIGRATIONS[40] != '1792832300000:CancelPublicSsdFinalization1792832300000':
 PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
 
 RELEASE_CATALOG = "e686745983fc79b4c0b186d865765b32000375136e6c692123603193551e7d8a"
+HOTFIX_CATALOG = "bd394379cfed8ee41ac3350d569f0fa84ea3378806216f3771939e7575465b2c"
 RELEASE_PREVIEW_CATALOG = PREVIEW_CATALOG.replace("42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a", "32c8541ea71e180f556af0339894f8a8d6398a3336a451044e0c3c2da937a0f9")
 
 def inventory(rows):
@@ -124,13 +127,13 @@ class RestorePreflight(unittest.TestCase):
                                     legacy_session else tables),
                        TEST_MIGRATIONS=inventory((MIGRATIONS[:40] + MIGRATIONS[-1:]) if missing_ssd_migration else MIGRATIONS),
                        TEST_CURRENT=CURRENT,
-                       TEST_HISTORY_MIGRATIONS=inventory(MIGRATIONS[:-2]),
+                       TEST_HISTORY_MIGRATIONS=inventory(MIGRATIONS[:62]),
                        TEST_PRIVATE_GRANT_CATALOG_FAIL=str(int(private_grant_catalog_fail)),
-                       TEST_PRIOR_RELEASE_MIGRATIONS=inventory(MIGRATIONS[:-6]),
-                       TEST_MANAGEMENT_MIGRATIONS=inventory(MIGRATIONS[:-5]),
-                       TEST_REPLACEMENT_MIGRATIONS=inventory(MIGRATIONS[:-4]),
+                       TEST_PRIOR_RELEASE_MIGRATIONS=inventory(MIGRATIONS[:58]),
+                       TEST_MANAGEMENT_MIGRATIONS=inventory(MIGRATIONS[:59]),
+                       TEST_REPLACEMENT_MIGRATIONS=inventory(MIGRATIONS[:60]),
                        TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
-                       TEST_RELEASE_PREVIEW_CATALOG=RELEASE_PREVIEW_CATALOG, TEST_RELEASE_CATALOG=RELEASE_CATALOG,
+                       TEST_RELEASE_PREVIEW_CATALOG=RELEASE_PREVIEW_CATALOG, TEST_RELEASE_CATALOG=RELEASE_CATALOG, TEST_HOTFIX_CATALOG=HOTFIX_CATALOG,
                        TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
                        TEST_VIEWER_RESET_FAIL=str(int(viewer_reset_fail)),
                        TEST_EXTERNAL_RESET_FAIL=str(int(external_reset_fail)),
@@ -141,7 +144,7 @@ class RestorePreflight(unittest.TestCase):
                            MIGRATIONS[:35] if legacy_preview else
                            MIGRATIONS[:37] if legacy_viewer else
                            MIGRATIONS[:38] if legacy_bound_viewer else
-                           MIGRATIONS[:-6] if legacy_112 else MIGRATIONS[:-2] if legacy_history else MIGRATIONS
+                           MIGRATIONS[:58] if legacy_112 else MIGRATIONS[:62] if legacy_history else MIGRATIONS
                        ),
                        TEST_REPLAY_FAIL=str(int(replay_fail)), TEST_PENDING_FAIL=str(int(pending_fail)),
                        TEST_OWNERSHIP_FAIL=str(int(ownership_fail)), TEST_MIGRATION_FAIL=str(int(migration_fail)),
@@ -206,7 +209,7 @@ docker() {
         *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
         *"Exact private share grant catalog"*) if [ "$TEST_PRIVATE_GRANT_CATALOG_FAIL" = 1 ]; then printf 'invalid\n'; else printf 'c038c45c9e5380b228c2835ab81ff219fe9fab10fdc60116bb10ddc5e117c151\n'; fi ;;
         *"Exact HomeCloud 1.1.3 storage history catalog"*) printf '6ee13eb7661ff314facca604102a8599d9ddc2eceec99d87cc830ac19528b560\n' ;;
-        *"Exact HomeCloud 1.1.2 activity and version catalog"*) printf '%s\n' "$TEST_RELEASE_CATALOG" ;;
+        *"Exact HomeCloud 1.1.2 activity and version catalog"*) if [ -f "$TEST_TMP/migrated" ] || [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MIGRATIONS" ]; then printf '%s\n' "$TEST_HOTFIX_CATALOG"; else printf '%s\n' "$TEST_RELEASE_CATALOG"; fi ;;
         *"Exact active session management catalog"*) printf 't\n' ;;
         *"Exact NFS append operation catalog"*) if [ -f "$TEST_TMP/migrated" ] || [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MIGRATIONS" ]; then printf '54961118c1428da9a1c79dab6f5a9ef1735893028391aa7e499294c5a0c51574\n'; else printf '06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514\n'; fi ;;
         *"Exact user favorites catalog"*) printf '758e7c3f76c05f5de3a1c8756e6696e7360950ee8ee88d46210167228ba0f590\n' ;;
