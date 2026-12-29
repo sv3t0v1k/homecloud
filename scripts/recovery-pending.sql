@@ -12,6 +12,7 @@ DECLARE
   version_migration_count bigint := 0;
   version_tables integer;
   has_version_publication boolean := false;
+  has_owner_cancellation boolean := false;
   terminal_sql text;
 BEGIN
   -- Historical schemas are supported; a partially restored version journal is
@@ -59,6 +60,40 @@ BEGIN
       $version_publication_exact$ INTO has_version_publication;
       IF NOT has_version_publication THEN RAISE EXCEPTION 'Invalid file version publication identity'; END IF;
     END IF;
+  END IF;
+  -- Ordinary cancellation receipts are a separate exact schema authority.
+  -- A corrupt/partial restore must never be treated as an empty receipt set.
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $owner_cancel_inventory$
+      SELECT count(*) FROM public.migrations WHERE timestamp=1792834700000 OR name='EnableOwnerSsdCancellation1792834700000'
+    $owner_cancel_inventory$ INTO pending_count;
+    IF pending_count <> 0 THEN
+      IF pending_count <> 1 OR NOT has_version_publication OR to_regclass('public.ssd_owner_cancellation_requests') IS NULL THEN
+        RAISE EXCEPTION 'Invalid owner SSD cancellation inventory';
+      END IF;
+      EXECUTE $owner_cancel_exact$
+        SELECT count(*)=1 FROM public.migrations WHERE timestamp=1792834700000 AND name='EnableOwnerSsdCancellation1792834700000'
+      $owner_cancel_exact$ INTO has_owner_cancellation;
+      IF NOT has_owner_cancellation THEN RAISE EXCEPTION 'Invalid owner SSD cancellation identity'; END IF;
+    ELSIF to_regclass('public.ssd_owner_cancellation_requests') IS NOT NULL THEN
+      RAISE EXCEPTION 'Unqualified owner SSD cancellation journal';
+    END IF;
+  ELSIF to_regclass('public.ssd_owner_cancellation_requests') IS NOT NULL THEN
+    RAISE EXCEPTION 'Missing owner SSD cancellation inventory';
+  END IF;
+  IF has_owner_cancellation THEN
+    EXECUTE $owner_cancel_terminal$
+      SELECT count(*) FROM public.ssd_owner_cancellation_requests c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM public.ssd_finalization_operations j
+        JOIN public.upload_sessions s ON s.id=j."sessionId"
+        WHERE j.id=c."operationId" AND j."sessionId"=c."sessionId" AND j."userId"=c."userId"
+          AND j.state='cancelled' AND j."cleanupState"='cleaned' AND j."fileId" IS NULL
+          AND s.origin='owner' AND s.status='aborted' AND s."userId"=c."userId"
+          AND NOT EXISTS (SELECT 1 FROM public.file_version_operations v WHERE v."sessionId"=c."sessionId")
+      )
+    $owner_cancel_terminal$ INTO pending_count;
+    IF pending_count <> 0 THEN RAISE EXCEPTION 'Unsupported pending SSD owner cancellation'; END IF;
   END IF;
   -- A reference-only archive cannot recover an uncertain NAS side effect.
   -- Support historical pre-v3 schemas, never accept a v3 migration/table mismatch.
@@ -216,6 +251,26 @@ BEGIN
                 AND c."relativeObjectKey" IN (o.binding->>'relativeObjectKey',o."userId"::text || '/.' || o.id::text || '.assembling')))
           ))) IS NOT TRUE
         $version_terminal$);
+      END IF;
+      IF has_owner_cancellation THEN
+        -- Extend only the exact owner predicate. Public and version cancellation
+        -- remain constrained by their original session/placement checks.
+        terminal_sql := replace(terminal_sql, $owner_origin$
+          (s.origin='public' OR (s.origin='owner' AND EXISTS (
+            SELECT 1 FROM public.file_version_operations v
+            WHERE v."sessionId"=o."sessionId" AND v."userId"=o."userId"
+              AND v.kind='replace' AND v.state='cancelled' AND v."resultGeneration" IS NULL
+          )))
+        $owner_origin$, $ordinary_origin$
+          (s.origin='public' OR (s.origin='owner' AND (
+            EXISTS (SELECT 1 FROM public.file_version_operations v
+              WHERE v."sessionId"=o."sessionId" AND v."userId"=o."userId"
+                AND v.kind='replace' AND v.state='cancelled' AND v."resultGeneration" IS NULL)
+            OR EXISTS (SELECT 1 FROM public.ssd_owner_cancellation_requests c
+              WHERE c."operationId"=o.id AND c."sessionId"=o."sessionId" AND c."userId"=o."userId"
+              AND NOT EXISTS (SELECT 1 FROM public.file_version_operations v WHERE v."sessionId"=c."sessionId"))
+          )))
+        $ordinary_origin$);
       END IF;
       EXECUTE terminal_sql INTO pending_count;
     ELSIF has_cleanup THEN

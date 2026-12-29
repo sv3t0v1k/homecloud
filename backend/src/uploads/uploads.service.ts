@@ -271,14 +271,14 @@ export class UploadsService {
     const chain: { id: number; parentId: number | null }[] = await manager.query(
       `WITH RECURSIVE ancestors AS (
         SELECT f.id,f."parentId",ARRAY[f.id] AS path FROM folders f
-        JOIN files m ON m."folderId"=f.id AND m."userId"=$2 AND m."isFolder" AND NOT m."isDeleted"
+        JOIN files m ON m."folderId"=f.id AND m."userId"=$2 AND m."isFolder" AND NOT m."isDeleted" AND m."parentId" IS NOT DISTINCT FROM f."parentId"
         WHERE f.id=$1 AND f."userId"=$2 AND NOT f."isDeleted"
         UNION ALL
         SELECT f.id,f."parentId",a.path||f.id FROM folders f
         JOIN ancestors a ON a."parentId"=f.id
-        JOIN files m ON m."folderId"=f.id AND m."userId"=$2 AND m."isFolder" AND NOT m."isDeleted"
+        JOIN files m ON m."folderId"=f.id AND m."userId"=$2 AND m."isFolder" AND NOT m."isDeleted" AND m."parentId" IS NOT DISTINCT FROM f."parentId"
         WHERE f."userId"=$2 AND NOT f."isDeleted" AND NOT f.id=ANY(a.path)
-          AND cardinality(a.path)<128
+          AND cardinality(a.path)<256
       ) SELECT id,"parentId" FROM ancestors`, [parentId, userId]);
     if (!chain.length || !chain.some(folder => folder.parentId === null))
       throw new NotFoundException("Destination folder unavailable");

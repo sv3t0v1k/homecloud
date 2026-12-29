@@ -721,10 +721,10 @@ export class SsdUploadsService {
       }
     }
     if (this.store.versioningEnabled) {
-      const replacementCancellation=await this.store.versionCancellationCandidate();
-      if(replacementCancellation) {
-        try { await SsdFinalizationRecovery.cancelPublic(replacementCancellation,this.store,this.filesystem()); cleaned++; }
-        catch { this.logger.warn("SSD replacement cancellation retained; busy or inspection required"); }
+      const ownerCancellation=await this.store.versionCancellationCandidate();
+      if(ownerCancellation) {
+        try { await SsdFinalizationRecovery.cancelPublic(ownerCancellation,this.store,this.filesystem()); cleaned++; }
+        catch { this.logger.warn("Owner SSD cancellation retained; busy or inspection required"); }
       }
     }
     const sessions = await this.db.getRepository(UploadSessionEntity).find({ where: { workspaceId: SSD_UPLOAD_WORKSPACE.id, status: In(["pending", "uploading"]), expiresAt: LessThanOrEqual(new Date()) }, take: 128 });
@@ -741,7 +741,7 @@ export class SsdUploadsService {
       try {
         const cancellation=await this.store.versionCancellationCandidate();
         if(cancellation) await SsdFinalizationRecovery.cancelPublic(cancellation,this.store,this.filesystem());
-      } catch { this.logger.warn("SSD replacement cancellation retained for inspection"); }
+      } catch { this.logger.warn("Owner SSD cancellation retained for inspection"); }
     }
     // One bounded pass. Historical journals rejected by SSD store remain barriers.
     const rows = await this.db.query(`SELECT op.id FROM ssd_finalization_operations op

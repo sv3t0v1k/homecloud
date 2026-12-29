@@ -225,6 +225,32 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
     }
   }, 10000);
 
+  it("rejects publication when the ancestor mirror is detached during assembly", async () => {
+    const owner = await user();
+    const ancestor = await folder(owner.id);
+    const target = await folder(owner.id, ancestor);
+    const { session, bytes } = await staged(owner.id, target);
+    const barrier = pauseBeforePublication(session);
+    const completion = uploads.completeUpload(owner.id, session.uploadId).catch((error: unknown) => error);
+    try {
+      await barrier.entered;
+      await source.query(`UPDATE files SET "parentId"=NULL WHERE "folderId"=$1`, [target]);
+      barrier.release();
+      expect(await bounded(completion)).toMatchObject({ status:404 });
+      expect(await source.getRepository(FileEntity).countBy({ uploadId: session.uploadId })).toBe(0);
+      expect(await used(owner.id)).toBe(0);
+      // Correcting metadata may restore visibility; retry preserves source bytes.
+      await source.query(`UPDATE files SET "parentId"=$2 WHERE "folderId"=$1`, [target, ancestor]);
+      const result = await bounded(uploads.completeUpload(owner.id,session.uploadId));
+      await assertPublished(session,bytes,result);
+      expect(await used(owner.id)).toBe(bytes.length);
+    } finally {
+      barrier.release();
+      await bounded(completion);
+      barrier.restore();
+    }
+  }, 10000);
+
   it("fences concurrent complete, abort, chunk and reconcile; expiry cleanup skips an active assembly", async () => {
     const owner = await user();
     const { session } = await staged(owner.id);

@@ -9,6 +9,7 @@ import type { PublicUploadAccess } from "./public-upload-access";
 import type { UploadSessionEntity } from "../entities/upload-session.entity";
 import { FileEntity } from "../entities/file.entity";
 import { allocateNamespaceName } from "../files/namespace-name";
+import { assertVisibleAncestors } from "../files/file-visibility";
 import {
   LEGACY_UPLOAD_WORKSPACE_ID,
   SSD_UPLOAD_WORKSPACE_ID,
@@ -418,8 +419,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
 
   get versioningEnabled(): boolean { return this.versionPublication && this.mode==="ssd" && !this.access; }
 
-  /** Explicit owner cancellation, or expiry cleanup, only for the exact pending
-   * replacement journal. The durable flag precedes any filesystem removal. */
+  /** Explicit owner cancellation, or expiry cleanup, of an exact pending
+   * journal. Durable intent precedes all filesystem removal and fences commit. */
   async requestVersionCancellation(userId:number,sessionId:number,expiredOnly:boolean): Promise<string | undefined> {
     if (!this.versioningEnabled) return undefined;
     return this.db.transaction(async manager => {
@@ -428,8 +429,17 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
       if(!journal || journal.state==="committed") return undefined;
       const [session]=await manager.query(`SELECT "expiresAt"<=clock_timestamp() AS expired FROM upload_sessions WHERE id=$1 AND "userId"=$2 AND origin='owner' AND status IN ('pending','uploading') FOR UPDATE`,[sessionId,userId]);
       const [intent]=await manager.query(`SELECT id,"cancelRequested" FROM file_version_operations WHERE "sessionId"=$1 AND "userId"=$2 AND kind='replace' AND state='reserved' FOR UPDATE`,[sessionId,userId]);
-      if(!session || !intent || (expiredOnly && !session.expired)) return undefined;
-      if(!intent.cancelRequested) await manager.query(`UPDATE file_version_operations SET "cancelRequested"=true,"updatedAt"=now() WHERE id=$1`,[intent.id]);
+      if(!session || (expiredOnly && !session.expired)) return undefined;
+      if (intent) {
+        if(!intent.cancelRequested) await manager.query(`UPDATE file_version_operations SET "cancelRequested"=true,"updatedAt"=now() WHERE id=$1`,[intent.id]);
+      } else {
+        // A separate immutable receipt authorizes only this ordinary SSD
+        // operation. A replacement must continue through its version intent.
+        const [other] = await manager.query(`SELECT id FROM file_version_operations WHERE "sessionId"=$1`, [sessionId]);
+        if (other) throw new ConflictException("Version cancellation state unavailable");
+        await manager.query(`INSERT INTO ssd_owner_cancellation_requests ("operationId","sessionId","userId")
+          VALUES ($1,$2,$3) ON CONFLICT ("operationId") DO NOTHING`, [journal.id,sessionId,userId]);
+      }
       return journal.id;
     });
   }
@@ -437,9 +447,12 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
   async versionCancellationCandidate(): Promise<string | undefined> {
     if(!this.versioningEnabled) return undefined;
     const [row]=await this.db.query(`SELECT j.id FROM ssd_finalization_operations j JOIN upload_sessions s ON s.id=j."sessionId"
-      JOIN file_version_operations v ON v."sessionId"=s.id AND v."userId"=s."userId" JOIN users u ON u.id=s."userId"
-      WHERE j."cleanupState"='pending' AND j.state<>'committed' AND s.origin='owner' AND v.kind='replace' AND v.state='reserved'
-        AND (j.state='cancelling' OR v."cancelRequested" OR s."expiresAt"<=clock_timestamp() OR NOT u."isActive") LIMIT 1`);
+      LEFT JOIN file_version_operations v ON v."sessionId"=s.id AND v."userId"=s."userId" JOIN users u ON u.id=s."userId"
+      WHERE j."cleanupState"='pending' AND j.state<>'committed' AND s.origin='owner'
+        AND ((v.kind='replace' AND v.state='reserved' AND
+          (j.state='cancelling' OR v."cancelRequested" OR s."expiresAt"<=clock_timestamp() OR NOT u."isActive"))
+          OR (v.id IS NULL AND EXISTS (SELECT 1 FROM ssd_owner_cancellation_requests c
+            WHERE c."operationId"=j.id AND c."sessionId"=s.id AND c."userId"=s."userId"))) LIMIT 1`);
     return row?.id;
   }
 
@@ -464,8 +477,16 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     if (session.origin==="owner") {
       const [version]=await manager.query(`SELECT v."cancelRequested",u."isActive" FROM file_version_operations v JOIN users u ON u.id=v."userId"
         WHERE v."sessionId"=$1 AND v."userId"=$2 AND v.kind='replace' AND v.state='reserved' FOR UPDATE OF v,u`,[row.sessionId,row.userId]);
-      if(!version || (row.state!=="cancelling" && !version.cancelRequested && !session.expired && version.isActive))
-        throw new Error("Owner replacement may still resume");
+      if (version) {
+        if (row.state!=="cancelling" && !version.cancelRequested && !session.expired && version.isActive)
+          throw new Error("Owner replacement may still resume");
+      } else {
+        const [request] = await manager.query(`SELECT "operationId" FROM ssd_owner_cancellation_requests
+          WHERE "operationId"=$1 AND "sessionId"=$2 AND "userId"=$3
+          AND NOT EXISTS (SELECT 1 FROM file_version_operations WHERE "sessionId"=$2)`,
+          [row.id,row.sessionId,row.userId]);
+        if (!request) throw new Error("Owner upload may still resume");
+      }
     } else if (row.state !== "cancelling" && !session.expired) {
       const [share] = await manager.query(
         `SELECT id FROM share_links WHERE id=$1 AND "userId"=$2
@@ -785,7 +806,17 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         [parentId],
       );
       if (!parent || parent.userId !== userId || parent.isDeleted)
-        throw new Error("Finalization parent unavailable");
+        throw new NotFoundException("Finalization parent unavailable");
+      // All owner namespace writers hold the user row first. Check exactly
+      // the same root-reachable, live-mirror chain as ordinary file reads,
+      // both before reserving the journal and at metadata publication.
+      try {
+        await assertVisibleAncestors(manager, userId, parentId);
+      } catch (error) {
+        if (error instanceof NotFoundException)
+          throw new NotFoundException("Finalization parent unavailable");
+        throw error;
+      }
     }
   }
 
@@ -834,6 +865,11 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         row.userId,
         session,
       );
+      if (this.versioningEnabled) {
+        const [request] = await manager.query(`SELECT 1 FROM ssd_owner_cancellation_requests
+          WHERE "operationId"=$1 AND "sessionId"=$2 AND "userId"=$3`, [row.id,row.sessionId,row.userId]);
+        if (request) throw new ConflictException("Upload cancellation requested");
+      }
       // The session reservation is already part of the shared accounting;
       // commit only transfers it into storageUsed, so the guard checks
       // total commitment coverage (uploads and copies included).
