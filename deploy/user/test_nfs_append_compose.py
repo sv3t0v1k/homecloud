@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pure v3 rendered authority tests; no Docker, NAS or live host writes."""
-import copy, importlib.util, json, pathlib, unittest
+import copy, hashlib, importlib.util, json, pathlib, unittest
 
 def load(path):
     s=importlib.util.spec_from_file_location(path.stem,path);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
@@ -27,6 +27,32 @@ def rendered():
 class AppendComposeTests(unittest.TestCase):
     def test_exact_v3_only_projection_normalizes_to_original(self):
         self.assertEqual(c.without_qualified_append_external(rendered(),backend,writer),base)
+    def test_capture_requires_exact_paired_descriptor_and_rejects_all_unqualified_env(self):
+        reader_capture='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES'
+        writer_capture='HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES'
+        fields=('rootHandleSha256','markerHandleSha256','markerSha256','stagingHandleSha256','uploadHandleSha256')
+        payload=['nfs-append-v1']+[source[k] for k in ('version','kind','key','server','exportPath','filesystemRoot','minor','security','rootHandleSha256','markerHandleSha256','markerSha256','stagingHandleSha256','uploadDirectory','uploadHandleSha256')]+['.homecloud-nfs-staging',1001,65533]
+        identity='nfs-append-v1:'+hashlib.sha256(json.dumps(payload,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+        descriptor={'protocol':'append-resumable-v1','sourceIdentity':identity,**{k:source[k] for k in fields}}
+        encoded=json.dumps([descriptor],sort_keys=True,separators=(',',':'))
+        b,w=copy.deepcopy(backend),copy.deepcopy(writer)
+        b['environment'][reader_capture]=encoded;w['environment'][writer_capture]=encoded
+        p=rendered();p['services']['backend']['environment'][reader_capture]=encoded;p['services'][role]['environment'][writer_capture]=encoded
+        self.assertEqual(c.without_qualified_append_external(p,b,w),base)
+        for env_key in (reader_capture,writer_capture):
+            foreign=copy.deepcopy(base);foreign['services']['db']['environment'][env_key]=encoded
+            with self.assertRaises(c.Incompatible):c.without_qualified_external(foreign,None)
+            foreign=copy.deepcopy(p);foreign['services']['db']['environment'][env_key]=encoded
+            with self.assertRaises(c.Incompatible):c.without_qualified_append_external(foreign,b,w)
+        for wrong in ('[]',json.dumps([{**descriptor,'rootHandleSha256':'0'*64}],sort_keys=True,separators=(',',':')),json.dumps([descriptor,descriptor]),json.dumps([descriptor])):
+            bf,wf,pf=copy.deepcopy(b),copy.deepcopy(w),copy.deepcopy(p)
+            bf['environment'][reader_capture]=wrong;wf['environment'][writer_capture]=wrong;pf['services']['backend']['environment'][reader_capture]=wrong;pf['services'][role]['environment'][writer_capture]=wrong
+            with self.assertRaises(c.Incompatible):c.without_qualified_append_external(pf,bf,wf)
+        for side in ('reader','writer'):
+            bf,wf,pf=copy.deepcopy(b),copy.deepcopy(w),copy.deepcopy(p)
+            if side=='reader':bf['environment'].pop(reader_capture);pf['services']['backend']['environment'].pop(reader_capture)
+            else:wf['environment'].pop(writer_capture);pf['services'][role]['environment'].pop(writer_capture)
+            with self.assertRaises(c.Incompatible):c.without_qualified_append_external(pf,bf,wf)
     def test_writer_cannot_inherit_network_or_rw_root_or_capabilities(self):
         for field,value in [('image','wrong'),('network_mode','bridge'),('cap_drop',[]),('read_only',False),('mem_limit','1g'),('entrypoint',['/bin/sh']),('healthcheck',{'test':['CMD','false']}),('privileged',True),('environment',{'JWT_SECRET':'leak'}),('volumes',[bind('/store','/storage',False)])]:
             with self.subTest(field=field),self.assertRaises(c.Incompatible):

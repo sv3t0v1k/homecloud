@@ -114,11 +114,11 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
     // Fail setup if the complete migration inventory is not
     // installed. Do not use Jest assertions outside test blocks.
     if (
-      applied.length !== 61 ||
-      applied.at(-1)?.name !== "ExternalLibraryReplacementCapture1792834200000"
+      applied.length !== 64 ||
+      applied.at(-1)?.name !== "AddNfsResumableCapture1792834500000"
     ) {
       throw new Error(
-        `Expected 61 migrations ending in ExternalLibraryReplacementCapture, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
+        `Expected 64 migrations ending in AddNfsResumableCapture, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
       );
     }
 

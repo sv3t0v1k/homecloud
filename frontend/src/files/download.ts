@@ -1,3 +1,5 @@
+import { tokenStorage } from '../auth/tokenStorage'
+import { downloadHandoffs } from './transferHandoffs'
 import { ApiError } from '../api/errors'
 import { API_BASE_URL, apiRequest } from '../api/client'
 import type { FileItem } from '../types/files'
@@ -5,12 +7,14 @@ import type { FileItem } from '../types/files'
 // Only tiny JSON capability preparation enters JavaScript. The file response
 // belongs to the browser download manager, never Axios/Blob/object URLs.
 export async function downloadOriginalFile(file: Pick<FileItem, 'id' | 'name' | 'size'>, signal?: AbortSignal): Promise<void> {
+  const generation = tokenStorage.getOwnerGeneration()
   const size = Number(file.size)
   if (!Number.isSafeInteger(size) || size < 0) throw new RangeError('Invalid file size')
   const result = await apiRequest<{ downloadPath: string }>({ method: 'POST', url: `/native-downloads/${file.id}/prepare`, withCredentials: true, signal })
-  if (signal?.aborted) throw new DOMException('Download aborted', 'AbortError')
+  if (generation !== tokenStorage.getOwnerGeneration() || signal?.aborted) throw new DOMException('Download aborted', 'AbortError')
   if (result.downloadPath !== `/native-downloads/${file.id}`) throw new Error('Invalid download endpoint')
   handOffToBrowser(result.downloadPath)
+  downloadHandoffs.record(file.name, generation)
 }
 
 /** Бинарный предпросмотр (PDF, аудио) не должен тянуть в память огромные файлы. */
@@ -52,13 +56,16 @@ export async function downloadSelectionArchive(items: ArchiveSelection[]): Promi
   if (items.length < 2 || items.some((item) => !Number.isSafeInteger(item.id) || item.id <= 0 || !['file', 'folder'].includes(item.kind))) {
     throw new RangeError('Invalid archive selection')
   }
+  const generation = tokenStorage.getOwnerGeneration()
   const result = await apiRequest<{ downloadPath: string }>({
     method: 'POST', url: '/files/download-archives/prepare', data: { items }, withCredentials: true,
   })
   // Accept only an opaque archive capability on the expected native endpoint.
   // Do not let an unexpected server response navigate the browser elsewhere.
   if (!/^\/native-download-archives\/[a-f0-9]{32}$/.test(result.downloadPath)) throw new Error('Invalid archive download endpoint')
+  if (generation !== tokenStorage.getOwnerGeneration()) throw new DOMException('Download aborted', 'AbortError')
   handOffToBrowser(result.downloadPath)
+  downloadHandoffs.record('ZIP-архив', generation)
 }
 
 function handOffToBrowser(path: string): void {

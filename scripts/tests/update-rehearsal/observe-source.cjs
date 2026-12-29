@@ -36,7 +36,7 @@ async function main() {
       if (u.origin !== origin) return route.abort();
       if (['GET','HEAD'].includes(rq.method())) return relayLocalResponse(route);
       if (rq.method() === 'POST' && !u.search &&
-          ['/api/v1/auth/login','/api/v1/auth/refresh'].includes(u.pathname)) return relayLocalResponse(route);
+          ['/api/v1/auth/login','/api/v1/auth/refresh','/api/v1/auth/browser/login','/api/v1/auth/browser/refresh'].includes(u.pathname)) return relayLocalResponse(route);
       if (u.pathname.startsWith('/api/v1/updates/')) blockedUpdate = true;
       return route.abort();
     });
@@ -47,7 +47,7 @@ async function main() {
     await page.getByLabel('Электронная почта',{exact:true}).fill('hc-ui-update-'+p.fixtureId+'@example.test');
     await page.getByLabel('Пароль',{exact:true}).fill(password);
     await Promise.all([
-      page.waitForURL(origin+'/files',{waitUntil:'domcontentloaded'}),
+      page.waitForURL(url=>url.origin===origin&&['/files','/files/home'].includes(url.pathname),{waitUntil:'domcontentloaded'}),
       page.getByRole('button',{name:'Войти',exact:true}).click(),
     ]);
     await page.getByRole('button',{name:/^Открыть аккаунт:/}).click();

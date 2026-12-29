@@ -193,6 +193,33 @@ postgres("Real PostgreSQL session concurrency", () => {
     return { user, issued };
   }
 
+  it("browser refresh binds rotation to the expected device family and preserves other sessions", async () => {
+    const {user,issued}=await createUser();
+    const browser=await auth.browserLogin(user.email,OLD_PASSWORD,"test browser");
+    expect(browser.expiresAt.getTime()).toBeGreaterThan(Date.now()+6*86400000);
+    const other=await auth.browserLogin(user.email,OLD_PASSWORD,"other device");
+    await expect(auth.browserRefresh(other.refreshToken,browser.familyId)).rejects.toThrow();
+    await expect(auth.browserLogout(other.refreshToken,browser.familyId)).rejects.toThrow();
+    await validateAccess(other.accessToken);await validateAccess(issued.accessToken);
+    const next=await auth.browserRefresh(browser.refreshToken,browser.familyId);
+    expect(next.familyId).toBe(browser.familyId);expect(next.refreshToken).not.toBe(browser.refreshToken);
+    await validateAccess(browser.accessToken);await validateAccess(next.accessToken);
+    await auth.browserLogout(next.refreshToken,browser.familyId);
+    await expect(validateAccess(next.accessToken)).rejects.toThrow();
+    await expect(auth.browserRefresh(next.refreshToken,browser.familyId)).rejects.toThrow();
+    await validateAccess(other.accessToken);await validateAccess(issued.accessToken);
+  });
+
+  it("switching accounts in the browser closes only its prior device family",async()=>{
+    const first=await createUser();const second=await createUser();
+    const browser=await auth.browserLogin(first.user.email,OLD_PASSWORD,"test browser");
+    const another=await auth.browserLogin(second.user.email,OLD_PASSWORD,"test browser",browser.refreshToken);
+    await expect(validateAccess(browser.accessToken)).rejects.toThrow();
+    await validateAccess(first.issued.accessToken);await validateAccess(second.issued.accessToken);await validateAccess(another.accessToken);
+    await expect(auth.browserRefresh(another.refreshToken,browser.familyId)).rejects.toThrow();
+    await validateAccess(another.accessToken);
+  });
+
   async function activeTokenCount(userId: number) {
     return tokens().countBy({
       userId,

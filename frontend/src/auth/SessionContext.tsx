@@ -9,6 +9,7 @@ import {
 } from 'react'
 
 import { apiRequest, clearSession, refreshSession } from '../api/client'
+import { canUseBrowserAuth } from './browserSession'
 import type { Tokens, User } from '../types/auth'
 import { login as loginRequest, logout as logoutRequest } from './api'
 import { subscribeToSessionExpired } from './sessionEvents'
@@ -56,13 +57,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   })
 
   const loadUser = useCallback(async () => {
+    const owner=tokenStorage.getOwnerGeneration()
     const user = await apiRequest<User>({ method: 'GET', url: '/users/me' })
+    if(!tokenStorage.verifyBrowserOwner()||owner!==tokenStorage.getOwnerGeneration())throw new Error('The session changed while loading the profile')
     dispatch({ type: 'AUTHENTICATED', user })
   }, [])
 
   const bootstrap = useCallback(async () => {
     dispatch({ type: 'BOOTSTRAP' })
-    if (!tokenStorage.getRefreshToken()) {
+    if(canUseBrowserAuth())tokenStorage.restoreBrowserSession()
+    if (!tokenStorage.hasRefreshCredential()) {
       dispatch({ type: 'ANONYMOUS' })
       return
     }
@@ -72,7 +76,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       await loadUser()
     } catch {
       dispatch({
-        type: tokenStorage.getRefreshToken() ? 'UNAVAILABLE' : 'ANONYMOUS',
+        type: tokenStorage.hasRefreshCredential() ? 'UNAVAILABLE' : 'ANONYMOUS',
       })
     }
   }, [loadUser])
@@ -105,8 +109,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         dispatch({ type: 'ANONYMOUS' })
       },
       async login(email, password) {
-        const tokens = await loginRequest({ email, password })
-        tokenStorage.set(tokens)
+        await loginRequest({ email, password })
         try {
           await loadUser()
         } catch (error) {

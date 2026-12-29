@@ -1,3 +1,6 @@
+import { NfsCaptureCenter } from '../external-libraries/NfsCaptureCenter'
+import { externalTransfers } from './externalTransferStatus'
+import { CollectionDialog } from '../ui/CollectionDialog'
 import { FileVersionPanel } from "./FileVersionPanel"
 import { supportsThumbnail } from './previewPng'
 import { canPreviewOwnedFile } from './previewCapability'
@@ -13,7 +16,8 @@ import { useFavorites } from '../favorites/FavoritesContext'
 import { ownFavoriteKey } from '../favorites/favoriteTypes'
 import { ActionMenu } from '../ui/ActionMenu'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
-import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom'
+import { WorkspaceDirectoryToolbar, WorkspaceEmptyState, WorkspaceNameFilter, WorkspacePageHeader } from '../workspace/WorkspaceSectionChrome'
 
 import { ApiError } from '../api/errors'
 import { DestinationBranch } from './DestinationBranch'
@@ -214,6 +218,7 @@ function useTreeRecoveryScope(queue: UploadQueue, destination: number | null | u
 
 function FileBrowserContent({ revision, rootContent }: { revision: number; rootContent?: ReactNode }) {
   const { undoRevision } = useFileWorkspace()
+  const workspaceMode = Boolean(useOutletContext<{hubMode?:boolean} | null>()?.hubMode)
   const { folderId: folderIdParam } = useParams()
   const location = useLocation()
   const target = locatedTarget(location.state)
@@ -309,7 +314,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
   }
 
   return (
-    <section aria-labelledby="files-heading" className={`files-page${dragging ? ' files-page--drop' : ''}`}
+    <section aria-labelledby="files-heading" className={`files-page workspace-section-page${dragging ? ' files-page--drop' : ''}`}
       onDragEnter={(event) => { if (!Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); dragDepth.current += 1; setDragging(true) }}
       onDragOver={(event) => { if (!Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = readyPage ? 'copy' : 'none' }}
       onDragLeave={(event) => { event.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false) }}
@@ -383,12 +388,9 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
       ) : null}
       {dropError ? <p className="inline-alert" role="alert">{dropError}</p> : null}
       {collecting ? <p role="status">Добавляем папки и файлы…</p> : null}
-      <Breadcrumbs key={folderId ?? 'root'} crumbs={crumbs} onChanged={refresh} dropLock={dropLock} />
+      {folderIdParam !== undefined || !workspaceMode ? <Breadcrumbs key={folderId ?? 'root'} crumbs={crumbs} onChanged={refresh} dropLock={dropLock} /> : null}
       {searchBack ? <div className="located-object-note"><Link className="text-link" to={searchBack}><Icon name="arrow-left" />Вернуться к результатам поиска</Link>{readyPage && target ? <span role="status">{(target.kind === 'file' ? readyPage.contents.files : readyPage.contents.folders).some(item => item.id === target.id) ? 'Объект найден в этой папке.' : 'Расположение изменилось или объект больше недоступен. Повторите поиск.'}</span> : null}</div> : null}
-      <div className="files-page-header">
-      <div className="page-heading"><h2 id="files-heading">{title}</h2></div>
-      {folderIdParam === undefined || folderId !== null ? (
-        <div className="files-toolbar">
+      <WorkspacePageHeader id="files-heading" title={title} description={folderIdParam === undefined ? 'Личное хранилище' : 'Личная папка'} actions={folderIdParam === undefined || folderId !== null ? (
           <UploadControl
             enabled={readyPage !== null}
             queue={queue}
@@ -397,9 +399,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
             onUploaded={() => setReloadKey((key) => key + 1)}
             parentId={folderId ?? undefined}
           />
-        </div>
-      ) : null}
-      </div>
+        ) : null}/>
       {folderIdParam === undefined ? rootContent : null}
       {page.status === 'loading' ? (
         <div aria-live="polite" className="directory-loading" role="status"><p className="sr-only">Загрузка файлов…</p>{[1, 2, 3, 4].map((row) => <div aria-hidden="true" className="skeleton-row" key={row}><span className="skeleton-icon" /><span className="skeleton-line" /><span className="skeleton-line skeleton-short" /></div>)}</div>
@@ -1182,11 +1182,8 @@ function DirectoryTable({
   }
   return (
     <div onKeyDown={onShortcut} ref={directoryRef}>
-      <div className="directory-controls">
-        <div className="directory-toolbar">
-          <p className="muted">Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</p>
-          <div className="directory-tools" data-compact={compactTools}>
-            <label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder={compactTools ? "Фильтр" : "Фильтр по имени"} type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label>
+      <WorkspaceDirectoryToolbar summary={<>Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</>} compact={compactTools}>
+            <WorkspaceNameFilter label="Фильтр по имени в этой папке" value={filter} onChange={setFilter} compact={compactTools}/>
             <div className={`directory-sort${view === 'grid' ? ' directory-sort--grid' : ''}`}>
               <DirectorySortMenu sortKey={sort.key} direction={sort.direction} compact={compactTools} onChange={changeSort} onDirectionChange={changeDirection} />
               {!compactTools && <button className="icon-button" type="button" aria-label={sort.direction === 'asc' ? 'По возрастанию. Сменить направление' : 'По убыванию. Сменить направление'} onClick={() => changeSort(sort.key)}>
@@ -1200,9 +1197,7 @@ function DirectoryTable({
               <span className="view-switch-icon" data-active={view === 'grid'} aria-hidden="true"><Icon name="grid" /></span>
             </button>
             <button aria-label="Горячие клавиши" className="icon-button shortcuts-trigger" onClick={() => setShortcutsOpen(true)} title="Горячие клавиши (?)" type="button"><Icon name="keyboard" /></button>
-          </div>
-        </div>
-      </div>
+      </WorkspaceDirectoryToolbar>
       {selection.size ? <><WorkspaceDockItem><div
         className="selection-toolbar liquid-selection-dock"
         data-has-archive={visibleSelection.length >= 2}
@@ -1347,8 +1342,9 @@ function DirectoryTable({
         </SmallDialog>
       ) : null}
       {shortcutsOpen ? <SmallDialog title="Горячие клавиши" onClose={() => setShortcutsOpen(false)}><ul className="shortcuts-list">{DIRECTORY_SHORTCUTS.map((hint) => <li key={hint.keys}><kbd>{hint.keys}</kbd><span>{hint.description}</span></li>)}</ul></SmallDialog> : null}
-      {trulyEmpty ? <div className="empty-state"><Icon name="folder" /><h3>В этой папке пока пусто</h3><p>Перетащите файлы сюда или воспользуйтесь кнопкой «Добавить».</p></div> : empty ? (
-        <div className="empty-state" role="status"><Icon name="search" /><h3>По фильтру ничего не найдено</h3><p>В этой папке нет имён, содержащих «{filter.trim()}».</p><button className="text-link" onClick={() => setFilter('')} type="button">Сбросить фильтр</button></div>
+      <div className="workspace-section-body">
+      {trulyEmpty ? <WorkspaceEmptyState icon="folder" title="В этой папке пока пусто" description="Перетащите файлы сюда или воспользуйтесь кнопкой «Добавить»."/> : empty ? (
+        <WorkspaceEmptyState icon="search" title="По фильтру ничего не найдено" description={`В этой папке нет имён, содержащих «${filter.trim()}».`} status action={<button className="text-link" onClick={() => setFilter('')} type="button">Сбросить фильтр</button>}/>
       ) : (
         <table
           className={view === 'grid' ? 'directory-list directory-grid' : 'directory-list'}
@@ -1388,6 +1384,7 @@ function DirectoryTable({
           </tbody>
         </table>
       )}
+      </div>
       {!action && !bulk && pending ? <p className="muted" role="status">Операция продолжается…</p> : null}
       {!action && error ? <p className="inline-alert" role="alert">{error}</p> : null}
       {versionDialog!==null?<SmallDialog title="Версии файла" onClose={()=>setVersionDialog(null)}><FileVersionPanel fileId={versionDialog} currentUpdatedAt={contents.files.find(file=>file.id===versionDialog)?.updatedAt} queue={queue} destinationPath={destinationPath} onChanged={()=>onChanged()} onClose={()=>setVersionDialog(null)} /></SmallDialog>:null}
@@ -1530,7 +1527,7 @@ function CreateFolderControl({ enabled, parentId, onCreated, open, setOpen, onBu
 
 const UploadQueueContext = createContext<UploadQueue | null>(null)
 
-export function UploadQueueProvider({ ownerId, children }: { ownerId: number; children: ReactNode }) {
+export function UploadQueueProvider({ ownerId, children, centerMode = false }: { ownerId: number; children: ReactNode; centerMode?: boolean }) {
   const [queue] = useState(() => new UploadQueue(ownerId))
   const motionHistory = useRef<string | null>(null)
   const [discoveryError, setDiscoveryError] = useState(false)
@@ -1541,8 +1538,56 @@ export function UploadQueueProvider({ ownerId, children }: { ownerId: number; ch
     return () => { window.removeEventListener('online', online); queue.dispose() }
   }, [queue])
   return <DirectoryMotionContext.Provider value={motionHistory}>
-    <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}<WorkspaceDockItem><UploadManager queue={queue} /></WorkspaceDockItem></UploadQueueContext.Provider>
+    <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}{!centerMode && <WorkspaceDockItem><UploadManager queue={queue} /></WorkspaceDockItem>}</UploadQueueContext.Provider>
     </DirectoryMotionContext.Provider>
+}
+
+type TransferTab = 'active' | 'attention' | 'finished'
+function transferTab(item: UploadQueueItem): TransferTab {
+  if (['completed', 'cancelled'].includes(item.state)) return 'finished'
+  if (item.state === 'error' || item.state === 'unavailable' || item.state === 'paused' || item.needsFile || item.cancellationPending) return 'attention'
+  return 'active'
+}
+
+export function TransferLauncher({ onOpen, expanded = false }: { onOpen(): void; expanded?: boolean }) {
+  const queue = useContext(UploadQueueContext)
+  if (!queue) throw new Error('Transfer launcher requires an upload queue')
+  const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
+  const external = useSyncExternalStore(externalTransfers.subscribe, externalTransfers.getSnapshot)
+  const pending = items.filter(item => transferTab(item) !== 'finished').length + external.length
+  return <button className="button button--ghost liquid-topbar-button liquid-topbar-transfers" type="button" aria-label="Передачи" aria-haspopup="dialog" aria-expanded={expanded} onClick={event => { onOpen(); event.currentTarget.focus() }}>
+    <span className="transfer-launcher-icon" aria-hidden="true"><Icon name="sort" />{pending > 0 && <span className="transfer-badge">{Math.min(pending, 99)}{pending > 99 ? '+' : ''}</span>}</span>
+    <span className="liquid-topbar-label" aria-hidden="true">Передачи</span>
+  </button>
+}
+
+export function TransferCenter({ onClose, ownerId, open = true }: { onClose(): void; ownerId?: number; open?: boolean }) {
+  const queue = useContext(UploadQueueContext)
+  if (!queue) throw new Error('Transfer center requires an upload queue')
+  const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
+  const external = useSyncExternalStore(externalTransfers.subscribe, externalTransfers.getSnapshot)
+  const speed = useQueueUploadSpeed(items)
+  const destinations = useUploadDestinations(items)
+  const recovery = useSyncExternalStore(queue.subscribe, queue.getTreeRecovery, queue.getTreeRecovery)
+  const durability = useSyncExternalStore(queue.subscribe, queue.getTreeDurability, queue.getTreeDurability)
+  const activeRecovery = recovery?.isCurrent() ? recovery : null
+  const active = items.filter(item => transferTab(item) === 'active')
+  const attention = items.filter(item => transferTab(item) === 'attention')
+  const rows = (group: UploadQueueItem[]) => <ul className="upload-queue">{group.map(item => <UploadRow center key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
+  return <CollectionDialog kind="transfers" open={open} onClose={onClose}>
+    <div className="transfer-center">
+      {(active.length > 0 || external.length > 0) && <div className="transfer-center-summary"><div><strong>Личные загрузки в работе: {active.length}</strong></div>
+        {external.length > 0 && <div><strong>Внешние операции в работе: {external.length}</strong></div>}
+        {speed && <div><strong>{formatUploadSpeed(speed.bytesPerSecond)}</strong>{speed.etaSeconds != null && <small>До конца передачи {formatEta(speed.etaSeconds)}</small>}</div>}</div>}
+      {(activeRecovery || durability) && <div className="inline-alert" role="status"><p>{activeRecovery?.message ?? durability}</p>{activeRecovery && <><p>Папка назначения: <strong>{activeRecovery.destination}</strong></p><button className="button button--ghost" type="button" onClick={() => { queue.offerTreeRecovery(null); void activeRecovery.run().catch((error: unknown) => {if (!queue.getTreeRecovery()) queue.warnTreeDurability(error instanceof Error ? error.message : 'Не удалось продолжить папку.')}) }}>{activeRecovery.label}</button></>}</div>}
+      {!active.length && !attention.length && !external.length && <div className="empty-state transfer-empty"><Icon name="sort"/><h3>Нет текущих передач</h3><p className="muted">Новые загрузки появятся здесь.</p></div>}
+      {active.length > 0 && <section className="transfer-group" aria-label="В работе"><h3>В работе <span>{active.length}</span></h3>{rows(active)}</section>}
+      {attention.length > 0 && <section className="transfer-group transfer-attention" aria-label="Требуют действия"><h3>Требуют действия <span>{attention.length}</span></h3>{rows(attention)}
+      {attention.some(item => item.state === 'error' && item.canRetry && !item.cancellationPending) && <button className="button button--ghost" type="button" onClick={() => queue.retryFailed()}>Повторить временные сбои</button>}</section>}
+      {external.length > 0 && <section className="transfer-downloads" aria-label="Внешние операции"><h3>Внешние операции</h3><ul>{external.map((operation, index) => <li key={index}><Icon name="server"/><strong>{operation.label}</strong><span>В работе</span></li>)}</ul></section>}
+      {ownerId && <NfsCaptureCenter key={ownerId} ownerId={String(ownerId)} />}
+    </div>
+  </CollectionDialog>
 }
 
 function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath, makeResolver }: { destinationPath: string; enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue; makeResolver(): NewOwnerUploadResolver }) {
@@ -1731,7 +1776,7 @@ function useUploadDestinations(items: readonly UploadQueueItem[]) {
   return paths
 }
 
-function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue: UploadQueue; destination: string }) {
+function UploadRow({ item, queue, destination, center = false }: { item: UploadQueueItem; queue: UploadQueue; destination: string; center?: boolean }) {
   const canPause = item.maintenanceWaiting || ['queued', 'preparing', 'hashing', 'uploading', 'retrying', 'waiting-hdd'].includes(item.state)
   const canResume = ['paused', 'error'].includes(item.state) && !item.maintenanceWaiting && !item.needsFile && !item.cancellationPending && !item.canFinishWithoutSource
   const canCancel = !['completed', 'cancelled', 'cancelling', 'completing', 'unavailable'].includes(item.state)
@@ -1747,7 +1792,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
     : completed ? 'Готово' : item.canFinishWithoutSource && ['needs-file', 'paused', 'error'].includes(item.state) ? 'Все части переданы' : uploadStateLabels[item.state]
   const checking = item.state === 'hashing' && !item.maintenanceWaiting
   const percent = checking ? item.hashPercent ?? 0 : completed ? 100 : item.percent
-  const allAccepted = item.committedBytes === item.size && !completed && !['unavailable', 'cancelled'].includes(item.state) && !item.cancellationPending
+  const allAccepted = Number.isSafeInteger(item.size) && item.size > 0 && Boolean(item.uploadId) && item.committedBytes === item.size && !completed && !['unavailable', 'cancelled'].includes(item.state) && !item.cancellationPending
   const visibleError = item.error ?? (item.needsFile ? reselectionError : null)
   const showMeter = item.state !== 'unavailable' && item.state !== 'cancelled' && item.size > 0
   const percentText = checking ? `${percent}% проверено` : `${percent}% передано`
@@ -1783,7 +1828,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
         </div>
       </div>
 
-      {!completed && showMeter ? (
+      {!completed && showMeter && !(center && allAccepted) ? (
         <span
           aria-hidden="true"
           className="upload-file-percent"
@@ -1793,7 +1838,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
       ) : null}
     </div>
 
-    {showMeter ? <progress
+    {center && allAccepted ? <><div className="transfer-stage">Передача: подтверждено {formatBytes(item.committedBytes)} из {formatBytes(item.size)}</div>{item.state === 'completing' && <progress aria-label={`Сохранение: ${item.name}`} className="upload-progress-bar" max={100} />}</> : showMeter ? <progress
       aria-label={`Прогресс: ${item.name}`}
       aria-valuetext={completed ? "Файл сохранён" : percentText}
       className="upload-progress-bar"
@@ -1805,12 +1850,12 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
 
     {!completed ? (
       <div className="upload-details muted">
-        <p>{checking
+        {!(center && allAccepted) && <p>{checking
           ? `Проверено ${formatBytes(item.hashedBytes ?? 0)} из ${formatBytes(item.size)}`
           : ['unavailable', 'cancelled'].includes(item.state) ? `Размер файла: ${formatBytes(item.size)}` : `Передано ${formatBytes(sentBytes)} из ${formatBytes(item.size)}`}
           {speedReading && !allAccepted ? ` · ${formatUploadSpeed(speedReading.bytesPerSecond)}` : ''}
           {speedReading?.etaSeconds != null && !allAccepted ? ` · осталось ${formatEta(speedReading.etaSeconds)}` : ''}
-        </p>
+        </p>}
         {!checking && sentBytes > item.committedBytes ? <p>Подтверждено сервером: {formatBytes(item.committedBytes)}</p> : null}
         {item.maintenanceWaiting ? <p>Продолжим автоматически, когда сервер откроет приём загрузок.</p> : null}
         {allAccepted ? <p className="upload-save-note">Сохранение ещё не подтверждено.</p> : null}

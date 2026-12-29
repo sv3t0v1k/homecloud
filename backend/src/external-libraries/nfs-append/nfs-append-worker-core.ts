@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
 import {
+  parseCaptureCursor,
+  classifyCaptureChunk,
+  nextCaptureCursor,
+  verifyCaptureChunkBytes,
+  type CaptureCursor,
+} from "./nfs-append-capture-cursor";
+import {
   NFS_APPEND_GID,
   NFS_APPEND_UID,
   NFS_APPEND_STAGING,
@@ -798,5 +805,231 @@ export function inspectReservedAppend(
       return { state: "hold" };
     fresh(profile, mountId, io, a);
     return { state: "prepared", prepared: prepareAppend(profile, r, current) };
+  });
+}
+
+// Internal capture-only IO. No caller may reach these transitions without a
+// separately qualified capability and the matching reaped-worker journal claim.
+export interface NfsAppendCaptureWorkerIo extends NfsAppendWorkerIo {
+  openCaptureStage(parent: number, name: string, handle: string): number;
+  allocateCapture(
+    parent: number,
+    name: string,
+    source: number,
+    size: number,
+  ): void;
+  writeCapturePart(
+    parent: number,
+    name: string,
+    source: number,
+    size: number,
+    offset: number,
+    bytes: Buffer,
+  ): void;
+  cancelCaptureStage(parent: number, name: string, source: number): void;
+}
+function captureHandle(profile: NfsAppendSource, handle: string) {
+  check(
+    typeof handle === "string" &&
+      sha.test(handle) &&
+      ![
+        profile.rootHandleSha256,
+        profile.markerHandleSha256,
+        profile.stagingHandleSha256,
+        profile.uploadHandleSha256,
+      ].includes(handle),
+  );
+}
+function captureSnapshot(
+  io: NfsAppendCaptureWorkerIo,
+  profile: NfsAppendSource,
+  fd: number,
+  a: Authority,
+  handle: string,
+  sizes: readonly string[],
+): NfsAppendSnapshot {
+  captureHandle(profile, handle);
+  const observed = snap(io, fd, a.mount, "file");
+  check(
+    observed.handleSha256 === handle &&
+      service(observed) &&
+      (observed.mode & 0o7777) === 0o600 &&
+      observed.nlink === 1 &&
+      sizes.includes(observed.size),
+  );
+  return observed;
+}
+function captureNamed(
+  profile: NfsAppendSource,
+  mountId: string,
+  io: NfsAppendCaptureWorkerIo,
+  a: Authority,
+  fd: number,
+  stageName: string,
+  expected: NfsAppendSnapshot,
+): void {
+  fresh(profile, mountId, io, a, (visible, own) => {
+    const named = io.openFile(visible.stage, stageName);
+    check(named !== null);
+    own(named);
+    check(same(expected, snap(io, named, visible.mount, "file")));
+  });
+  check(same(expected, snap(io, fd, a.mount, "file")));
+}
+export function createCaptureStage(
+  profile: NfsAppendSource,
+  mountId: string,
+  input: unknown,
+  io: NfsAppendCaptureWorkerIo,
+): string {
+  const r = parseAppendReservation(profile, input);
+  check(Number(r.size) > 0);
+  return authority(profile, mountId, io, (a, own) => {
+    fresh(profile, mountId, io, a);
+    // O_EXCL only; an unknown creation acknowledgement may never adopt an
+    // existing name. Return the actual FH before allocation is even allowed.
+    const fd = own(io.createStage(a.stage, r.stageName));
+    const handle = snap(io, fd, a.mount, "file").handleSha256;
+    const created = captureSnapshot(io, profile, fd, a, handle, ["0"]);
+    io.sync(fd);
+    io.sync(a.stage);
+    captureNamed(profile, mountId, io, a, fd, r.stageName, created);
+    return handle;
+  });
+}
+export function allocateCaptureStage(
+  profile: NfsAppendSource,
+  mountId: string,
+  input: unknown,
+  handle: string,
+  io: NfsAppendCaptureWorkerIo,
+): void {
+  const r = parseAppendReservation(profile, input);
+  check(Number(r.size) > 0);
+  captureHandle(profile, handle);
+  authority(profile, mountId, io, (a, own) => {
+    const fd = own(io.openCaptureStage(a.stage, r.stageName, handle));
+    const before = captureSnapshot(io, profile, fd, a, handle, ["0", r.size]);
+    captureNamed(profile, mountId, io, a, fd, r.stageName, before);
+    io.allocateCapture(a.stage, r.stageName, fd, Number(r.size));
+    const allocated = captureSnapshot(io, profile, fd, a, handle, [r.size]);
+    captureNamed(profile, mountId, io, a, fd, r.stageName, allocated);
+  });
+}
+export function writeCaptureChunk(
+  profile: NfsAppendSource,
+  mountId: string,
+  input: unknown,
+  handle: string,
+  current: unknown,
+  part: unknown,
+  bytes: Buffer,
+  io: NfsAppendCaptureWorkerIo,
+): CaptureCursor {
+  const r = parseAppendReservation(profile, input),
+    cursor = parseCaptureCursor(current);
+  check(cursor.size === r.size);
+  captureHandle(profile, handle);
+  verifyCaptureChunkBytes(part, bytes);
+  const disposition = classifyCaptureChunk(cursor, part),
+    next = nextCaptureCursor(cursor, part);
+  const receipt = next.last;
+  check(receipt);
+  return authority(profile, mountId, io, (a, own) => {
+    const fd = own(io.openCaptureStage(a.stage, r.stageName, handle));
+    const before = captureSnapshot(io, profile, fd, a, handle, [r.size]);
+    captureNamed(profile, mountId, io, a, fd, r.stageName, before);
+    if (disposition === "write") {
+      // native primitive returns only after exact positioned write + fsync
+      io.writeCapturePart(
+        a.stage,
+        r.stageName,
+        fd,
+        Number(r.size),
+        Number(receipt.offset),
+        bytes,
+      );
+    } else {
+      // Repeated durable ACK is read-only. Revalidate actual persisted bytes
+      // rather than rewriting confirmed content or advancing twice.
+      let pos = 0;
+      while (pos < bytes.length) {
+        const length = Math.min(NFS_APPEND_CHUNK_LIMIT, bytes.length - pos);
+        check(
+          io
+            .read(fd, Number(receipt.offset) + pos, length)
+            .equals(bytes.subarray(pos, pos + length)),
+        );
+        pos += length;
+      }
+    }
+    const after = captureSnapshot(io, profile, fd, a, handle, [r.size]);
+    if (disposition === "replay") check(same(before, after));
+    captureNamed(profile, mountId, io, a, fd, r.stageName, after);
+    return next;
+  });
+}
+export function verifyCaptureStage(
+  profile: NfsAppendSource,
+  mountId: string,
+  input: unknown,
+  handle: string,
+  current: unknown,
+  io: NfsAppendCaptureWorkerIo,
+): PreparedAppend {
+  const r = parseAppendReservation(profile, input),
+    cursor = parseCaptureCursor(current);
+  check(cursor.size === r.size && cursor.offset === r.size);
+  captureHandle(profile, handle);
+  return authority(profile, mountId, io, (a, own) => {
+    const staged = evidence(
+      io,
+      a.stage,
+      r.stageName,
+      handle,
+      a.mount,
+      r.size,
+      own,
+    );
+    const prepared = prepareAppend(profile, r, staged.proof);
+    check(staged.fd !== null && staged.snapshot);
+    captureNamed(
+      profile,
+      mountId,
+      io,
+      a,
+      staged.fd,
+      r.stageName,
+      staged.snapshot,
+    );
+    return prepared;
+  });
+}
+export function cancelCaptureStage(
+  profile: NfsAppendSource,
+  mountId: string,
+  input: unknown,
+  handle: string,
+  io: NfsAppendCaptureWorkerIo,
+): void {
+  const r = parseAppendReservation(profile, input);
+  captureHandle(profile, handle);
+  authority(profile, mountId, io, (a) => {
+    // No publication intent may exist when the journal authorizes cancel.
+    // All file FDs must close before ENOENT is accepted (NFS silly-rename).
+    scope(io, (own) => {
+      const fd = own(io.openCaptureStage(a.stage, r.stageName, handle));
+      const before = captureSnapshot(io, profile, fd, a, handle, ["0", r.size]);
+      captureNamed(profile, mountId, io, a, fd, r.stageName, before);
+      io.cancelCaptureStage(a.stage, r.stageName, fd);
+    });
+    io.sync(a.stage);
+    fresh(profile, mountId, io, a, (visible, own) => {
+      const named = io.openFile(visible.stage, r.stageName);
+      if (named !== null) {
+        own(named);
+        unavailable();
+      }
+    });
   });
 }

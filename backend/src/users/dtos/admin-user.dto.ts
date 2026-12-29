@@ -338,3 +338,8 @@ export function parseAdminChangeStatus(
 
   return { isActive: input.isActive };
 }
+
+export function parseAdminPrivateShareRevocation(value: unknown): string {
+  const input = fields(value, ["confirmationEmail"]);
+  return emailValue(input.confirmationEmail);
+}

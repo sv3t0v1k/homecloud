@@ -1638,6 +1638,121 @@ except Exception:sys.exit(2)
 '''
 
 
+# This proof is deliberately separate from ordinary v3 enrollment and
+# offline qualification. Only an explicit, stopped-stack activation caller
+# may request it. All writes happen in private staging, not the upload target.
+_EXT_CAPTURE_PROBE_PROGRAM=_EXT_APPEND_PROBE_COMMON+r'''
+CAPTURE_PROBE_SIZE=8*1024*1024
+CAPTURE_SPACE_FLOOR=64*1024*1024
+
+def capture_allocated(fd,expected,reader,handle):
+    observed=append_snapshot(fd,'file',expected,reader)
+    require(observed[0]==handle and observed[1]==CAPTURE_PROBE_SIZE
+            and observed[3]==1 and observed[4:6]==(1001,65533)
+            and stat.S_IMODE(observed[2])==0o600)
+    value=Statx();mask=APPEND_MASK|0x400 # STATX_BLOCKS
+    require(libc.statx(fd,C.c_char_p(b''),AT_EMPTY_PATH|AT_STATX_FORCE_SYNC,mask,C.byref(value))==0
+            and value.mask&mask==mask and value.size==CAPTURE_PROBE_SIZE
+            and value.blocks>=(CAPTURE_PROBE_SIZE+511)//512)
+    require(append_snapshot(fd,'file',expected,reader)==observed)
+    return observed
+
+def capture_probe(w,r,expected):
+    name='hc-capture-probe-'+os.urandom(16).hex()
+    space=os.fstatvfs(w)
+    require(space.f_frsize>0 and space.f_bavail >= (CAPTURE_PROBE_SIZE+CAPTURE_SPACE_FLOOR+space.f_frsize-1)//space.f_frsize)
+    how=OpenHow(os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_CLOEXEC,0o600,SAFE|NO_XDEV)
+    fd=libc.syscall(437,w,name.encode('ascii'),C.byref(how),C.c_size_t(C.sizeof(how)))
+    require(fd>=0);fd=int(fd)
+    handle=None
+    try:
+        initial=append_snapshot(fd,'file',expected['writer'],False)
+        require(initial[1]==0 and initial[3]==1 and initial[4:6]==(1001,65533) and stat.S_IMODE(initial[2])==0o600)
+        handle=initial[0]
+        # libc.fallocate is the exact native syscall wrapper; unlike
+        # posix_fallocate it does not emulate allocation with zero writes.
+        libc.fallocate.argtypes=[C.c_int,C.c_int,C.c_int64,C.c_int64]
+        require(libc.fallocate(fd,0,0,CAPTURE_PROBE_SIZE)==0)
+        os.fsync(fd);capture_allocated(fd,expected['writer'],False,handle)
+        first,last=os.urandom(4096),os.urandom(4096)
+        require(os.pwrite(fd,first,0)==len(first)
+                and os.pwrite(fd,last,CAPTURE_PROBE_SIZE-len(last))==len(last))
+        os.fsync(fd);os.fsync(w)
+        wanted=hashlib.sha256(first+b'\0'*(CAPTURE_PROBE_SIZE-len(first)-len(last))+last).digest()
+        expected_snapshot=capture_allocated(fd,expected['writer'],False,handle)
+        # See exactly the same file via the independent read-only VFS
+        # projection, not the writer descriptor or a client-side file path.
+        read=safe_open(r,name,os.O_RDONLY|os.O_CLOEXEC,SAFE|NO_XDEV)
+        try:
+            require(capture_allocated(read,expected['reader'],True,handle)==expected_snapshot)
+            digest=hashlib.sha256()
+            for offset in range(0,CAPTURE_PROBE_SIZE,1024*1024):
+                data=os.pread(read,1024*1024,offset);require(len(data)==1024*1024);digest.update(data)
+            require(digest.digest()==wanted and capture_allocated(read,expected['reader'],True,handle)==expected_snapshot)
+        finally:os.close(read)
+        require(capture_allocated(fd,expected['writer'],False,handle)==expected_snapshot)
+    finally:
+        os.close(fd)
+        # Close all data FDs before cleanup. If identity cannot be proved
+        # leave the scratch quarantined and refuse capability. Never scan.
+        if handle is not None:
+            anchor=safe_open(w,name,os.O_PATH|os.O_CLOEXEC,SAFE|NO_XDEV)
+            try:
+                current=append_snapshot(anchor,'file',expected['writer'],False)
+                require(current[0]==handle and 0<=current[1]<=CAPTURE_PROBE_SIZE and current[3]==1
+                        and current[4:6]==(1001,65533) and stat.S_IMODE(current[2])==0o600)
+                os.unlink(name,dir_fd=w)
+            finally:os.close(anchor)
+            os.fsync(w)
+            for stage in (w,r):
+                how=OpenHow(os.O_PATH|os.O_CLOEXEC,0,SAFE|NO_XDEV)
+                visible=libc.syscall(437,stage,name.encode('ascii'),C.byref(how),C.c_size_t(C.sizeof(how)))
+                if visible>=0:os.close(int(visible));require(False)
+                require(C.get_errno()==errno.ENOENT)
+
+def capture_main():
+    check_privilege()
+    request=json.loads(sys.argv[1]);source=request['source'];expected=request['physicalMounts']
+    require(expected['writer'] is not None and expected['reader'] is not None)
+    paths=(request['writerWrapper'],request['readerWrapper'],request['ipc'])
+    def opened(stack):
+        fds=[]
+        for path,opener in zip(paths,(wrapper_fd,wrapper_fd,append_ipc_fd)):
+            fd=opener(path);stack.callback(os.close,fd);fds.append(fd)
+        return tuple(fds)
+    def prove(fds):
+        a=append_physical_probe(fds[0],source,expected['writer'],False)
+        b=append_physical_probe(fds[1],source,expected['reader'],True)
+        require(a==b);return a
+    with contextlib.ExitStack() as stack:
+        fds=opened(stack);authority=tuple(wrapper_signature(fd) for fd in fds);proof=prove(fds)
+        with contextlib.ExitStack() as scratch:
+            stages=[]
+            for fd,role in ((fds[0],'writer'),(fds[1],'reader')):
+                reader=role=='reader'
+                root=safe_open(fd,'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE);scratch.callback(os.close,root)
+                require(append_snapshot(root,'directory',expected[role],reader)[0]==proof[0])
+                append_marker(root,source,expected[role],reader)
+                stage=append_directory(root,'.homecloud-nfs-staging',source['stagingHandleSha256'],expected[role],reader,True)
+                scratch.callback(os.close,stage);stages.append(stage)
+            capture_probe(*stages,expected)
+        with contextlib.ExitStack() as fresh:
+            current=opened(fresh)
+            require(tuple(wrapper_signature(fd) for fd in current)==authority and prove(current)==proof)
+        with contextlib.ExitStack() as fresh:
+            visible=opened(fresh)
+            require(tuple(wrapper_signature(fd) for fd in visible)==authority)
+            for fd,role in ((visible[0],'writer'),(visible[1],'reader')):
+                root=safe_open(fd,'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE)
+                try:require(append_snapshot(root,'directory',expected[role],role=='reader')[0]==proof[0])
+                finally:os.close(root)
+    sys.stdout.write('NFS_CAPTURE_PROBE_OK\n')
+
+try:capture_main()
+except Exception:sys.exit(2)
+'''
+
+
 def _ext_locked_nfs_child(lock_path, program, request):
     import fcntl
     lock_marker = b"homecloud-nfs-probe-v1\n"
@@ -2239,7 +2354,7 @@ _EXT_APPEND_OBSERVATION_PROFILE=Path('/etc/homecloud/external-libraries-nfs-appe
 _EXT_APPEND_OBSERVATION_LOCK=Path('/etc/homecloud/external-nfs-probe.lock')
 
 
-def _ext_append_observation_config_mounts(mountinfo):
+def _ext_append_observation_config_mounts(mountinfo, *, additional_profiles=()):
     # Before reading either path, prove their fixed operator authority is on
     # unstacked local storage. No alternate profile/lock or file bind: the
     # same bounded child lease must survive a hard NFS deadline for all calls.
@@ -2250,7 +2365,7 @@ def _ext_append_observation_config_mounts(mountinfo):
         left,right=line.split(' - ',1);fields,fs=left.split(),right.split()
         if len(fields)<6 or len(fs)!=3:raise ValueError("Invalid NFS append observation mount table")
         point=Path(_ext_decode(fields[4]))
-        if point in (_EXT_APPEND_OBSERVATION_PROFILE,_EXT_APPEND_OBSERVATION_LOCK):
+        if point in (_EXT_APPEND_OBSERVATION_PROFILE,_EXT_APPEND_OBSERVATION_LOCK,*additional_profiles):
             raise ValueError("NFS append observation profile and lock must not be separate mounts")
         if point==parent or point in parent.parents:
             if point in seen or fs[0] not in ('ext4','xfs') or not _ext_decode(fs[1]).startswith('/dev/'):
@@ -2302,6 +2417,75 @@ def observe_nfs_append_source(pending_profile,key):
             or _ext_read_profile(profile)!=raw):
         raise ValueError("NFS append observation authority changed")
     return result
+
+
+EXTERNAL_NFS_CAPTURE_PROFILE_PROTOCOL = 'external-nfs-resumable-capture-v1'
+_EXT_CAPTURE_PROFILE=Path('/etc/homecloud/external-libraries-nfs-append.json')
+
+def observe_nfs_capture_capability(append_profile,key):
+    """Explicit local proof only; does not activate or write an approval."""
+    if os.geteuid()!=0 or platform.system()!='Linux':
+        raise ValueError("NFS capture capability requires local root Linux")
+    profile=_ext_canonical_path(str(append_profile))
+    if profile!=_EXT_CAPTURE_PROFILE:
+        raise ValueError("NFS capture requires fixed active append approval")
+    def config_mounts(table):
+        return _ext_append_observation_config_mounts(table,additional_profiles=(profile,))
+    before=config_mounts(_ext_mountinfo())
+    raw=_ext_read_profile(profile);sources=_ext_parse_append_profile(raw)
+    if type(key) is not str or key not in sources:
+        raise ValueError("NFS capture source is not approved")
+    source=sources[key];current=_ext_mountinfo()
+    if config_mounts(current)!=before:
+        raise ValueError("NFS capture configuration mounts changed")
+    pair=_ext_append_mount_pair(source,current)
+    if pair['writer'] is None or pair['reader'] is None:
+        raise ValueError("NFS capture requires both live mounts")
+    output,code=_ext_locked_nfs_child(_EXT_APPEND_OBSERVATION_LOCK,_EXT_CAPTURE_PROBE_PROGRAM,{
+        "writerWrapper":str(_EXT_APPEND_BASE/key),"readerWrapper":str(_EXT_APPEND_READ_BASE/key),
+        "ipc":str(_EXT_APPEND_IPC),"source":source,"physicalMounts":pair})
+    if code!=0 or output!=b"NFS_CAPTURE_PROBE_OK\n":
+        raise ValueError("NFS native capture capability refused")
+    current=_ext_mountinfo()
+    if (config_mounts(current)!=before or _ext_append_mount_pair(source,current)!=pair or _ext_read_profile(profile)!=raw):
+        raise ValueError("NFS capture authority changed")
+    return {"format":"homecloud-nfs-capture-capability-v1","profileSha256":hashlib.sha256(raw).hexdigest(),
+            "sourceIdentity":_ext_append_identity(source),"allocation":"native-fallocate-statx-v1"}
+
+
+def project_qualified_capture_envelope(plan,append_raw,capability_raw):
+    """Pure projection of an independently read, root-owned capability receipt.
+
+    This does not read or publish an approval. The signed activation caller
+    must authenticate the receipt, stopped writer and prior overlay, and bind
+    both raw profile and receipt to the new authority before using this plan.
+    """
+    import copy
+    source=next(iter(_ext_parse_append_profile(append_raw).values()))
+    expected={"format":"homecloud-nfs-capture-capability-v1","profileSha256":hashlib.sha256(append_raw).hexdigest(),
+              "sourceIdentity":_ext_append_identity(source),"allocation":"native-fallocate-statx-v1"}
+    canonical=(json.dumps(expected,sort_keys=True,separators=(',',':'),ensure_ascii=True)+'\n').encode('ascii')
+    if type(capability_raw) is not bytes or capability_raw!=canonical:
+        raise ValueError("Invalid NFS capture capability receipt")
+    serialized=json.dumps([source],sort_keys=True,separators=(',',':'),ensure_ascii=True)
+    reader_key="HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES"
+    writer_key="HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES"
+    if (type(plan) is not dict or set(plan)!={"services"} or type(plan["services"]) is not dict
+            or set(plan["services"])!={"backend","nfs-append-writer"}):
+        raise ValueError("Invalid paired append plan")
+    roles=plan["services"]
+    for role,existing in (("backend",_EXT_APPEND_READER_ENV),("nfs-append-writer",_EXT_APPEND_WRITER_ENV)):
+        service=roles[role]
+        env=service.get("environment") if type(service) is dict else None
+        if type(env) is not dict or env.get(existing)!=serialized or reader_key in env or writer_key in env:
+            raise ValueError("NFS capture plan is not the exact unmodified append pair")
+    descriptor={"protocol":"append-resumable-v1","sourceIdentity":expected["sourceIdentity"],
+                **{field:source[field] for field in _EXT_APPEND_HANDLES+("markerSha256",)}}
+    value=json.dumps([descriptor],sort_keys=True,separators=(',',':'),ensure_ascii=True)
+    projected=copy.deepcopy(plan)
+    projected["services"]["backend"]["environment"][reader_key]=value
+    projected["services"]["nfs-append-writer"]["environment"][writer_key]=value
+    return projected
 
 
 def qualify_external_append_sources(local_profile,nfs_profile,append_profile,*,protected_paths=(),enrollment=False):

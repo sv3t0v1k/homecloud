@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,7 +49,7 @@ postgres("external guest links backed by PostgreSQL", () => {
     await db.query(`CREATE SCHEMA "${schema}"`);
     await db.transaction(async (manager) => {
       await manager.query(
-        'CREATE TABLE users (id integer PRIMARY KEY,email text NOT NULL,"sessionVersion" bigint NOT NULL,"isActive" boolean NOT NULL,role text NOT NULL)',
+        'CREATE TABLE users (id integer PRIMARY KEY,email text NOT NULL,"sessionVersion" bigint NOT NULL,"isActive" boolean NOT NULL,role text NOT NULL,"legacyAccessRevoked" boolean NOT NULL DEFAULT false)',
       );
       await createLibraryTables(manager);
       await createExternalDeliverySchema(manager);
@@ -118,6 +118,66 @@ postgres("external guest links backed by PostgreSQL", () => {
     });
     return { ...link, token: link.path.split("/").at(-1)! };
   }
+
+  it("manages own external links without recovering token or hashes; disabled links fail closed", async () => {
+    const link = await create(true,false);
+    const manager = guest as unknown as {managed(a:unknown,q:unknown):Promise<{items:Array<Record<string,unknown>>}>};
+    const result = await manager.managed(actor,{});
+    expect(result.items.find(row=>row.id===link.id)).toMatchObject({kind:"external",status:"active",downloadCount:null});
+    expect(JSON.stringify(result)).not.toContain(link.token);
+    expect(JSON.stringify(result)).not.toContain("token_hash");
+    await db.query("UPDATE external_libraries SET enabled=false WHERE id=$1",[id]);
+    try {
+      expect((await manager.managed(actor,{})).items.find(row=>row.id===link.id)).toMatchObject({status:"unavailable",name:null});
+    } finally {await db.query("UPDATE external_libraries SET enabled=true WHERE id=$1",[id]);}
+    await guest.revoke(actor,link.id);
+    expect((await manager.managed(actor,{})).items.find(row=>row.id===link.id)).toMatchObject({status:"revoked",revocable:false});
+    await db.query(`INSERT INTO users (id,email,"sessionVersion","isActive",role) VALUES (98765,$1,1,true,'ADMIN')`,["admin-isolated@example.test"]);
+    try {
+      expect((await manager.managed({...actor,userId:98765},{})).items).toEqual([]);
+    } finally {await db.query('DELETE FROM users WHERE id=98765');}
+    await expect(manager.managed({...actor,userId:9999},{})).rejects.toThrow();
+  });
+
+  it("reports effective read/deposit permissions after ACL or readiness change",async()=>{
+    const link=await create(true,true);
+    const get=async()=> (await guest.managed(actor,{})).items.find(item=>item.id===link.id);
+    expect(await get()).toMatchObject({status:"active",canRead:true,allowUpload:true});
+    await db.query("UPDATE external_library_links SET deposit_resume_at=NOW()+interval '1 day' WHERE id=$1",[link.id]);
+    expect(await get()).toMatchObject({status:"active",canRead:true,allowUpload:false});
+    await db.query("UPDATE external_library_links SET deposit_resume_at='-infinity' WHERE id=$1",[link.id]);
+    await db.query("UPDATE external_library_acl SET upload_users='{}' WHERE library_id=$1 AND path_key=decode($2,'hex')",[id,root]);
+    try {
+      expect(await get()).toMatchObject({status:"active",canRead:true,allowUpload:false});
+    } finally {await db.query("UPDATE external_library_acl SET upload_users=ARRAY[1] WHERE library_id=$1 AND path_key=decode($2,'hex')",[id,root]);}
+    await guest.revoke(actor,link.id);
+    expect(await get()).toMatchObject({status:"revoked",canRead:false,allowUpload:false});
+  });
+
+  it("scans bounded source pages past expired nonmatches",async()=>{
+    const link=await create(true,false);
+    const expiredIds=Array.from({length:5},()=>randomUUID());
+    try {
+      for(const rowId of expiredIds) await db.query(`
+        INSERT INTO external_library_links(id,library_id,folder_key,folder_identity,source_identity,created_by,token_hash,can_read,can_deposit,expires_at,created_at)
+        VALUES($1,$2,decode($3,'hex'),'example-volume','example-volume',1,$4,true,false,NOW()-interval '1 day',NOW()+interval '1 minute')`,[rowId,id,root,randomBytes(32)]);
+      const result=await guest.managed(actor,{limit:"2",status:"active",q:"Approved archive"});
+      expect(result.items.map(item=>item.id)).toContain(link.id);
+      // More than the hard scan cap: cursor follows the last inspected row,
+      // not the last matching result, so even an empty page can continue.
+      const extraIds=Array.from({length:96},()=>randomUUID());
+      expiredIds.push(...extraIds);
+      await db.query(`
+        INSERT INTO external_library_links(id,library_id,folder_key,folder_identity,source_identity,created_by,token_hash,can_read,can_deposit,expires_at,created_at)
+        SELECT x,$2,decode($3,'hex'),'example-volume','example-volume',1,decode(md5(x::text)||md5(x::text),'hex'),true,false,
+          NOW()-interval '1 day',NOW()+interval '2 minute' FROM unnest($1::uuid[]) x`,[extraIds,id,root]);
+      const first=await guest.managed(actor,{limit:"2",status:"active",q:"Approved archive"});
+      expect(first.items).toEqual([]);
+      expect(first.nextCursor).not.toBeNull();
+      const second=await guest.managed(actor,{limit:"2",status:"active",q:"Approved archive",cursor:first.nextCursor!});
+      expect(second.items.map(item=>item.id)).toContain(link.id);
+    } finally {await db.query("DELETE FROM external_library_links WHERE id=ANY($1::uuid[])",[expiredIds]);await guest.revoke(actor,link.id);}
+  });
 
   it("allows deposit-only discovery without disclosing library or file names", async () => {
     const link = await create(false, true);

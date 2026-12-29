@@ -437,7 +437,7 @@ interface NativeDownloadPolicy {
 }
 
 export async function streamOriginalDownload(
-  filesService: FilesService,
+  filesService: Pick<FilesService,"withVisibleContentFile">,
   storageService: StorageService,
   req: Pick<ExpressRequest, "method" | "headers"> & { user: { userId: number } },
   id: string,

@@ -5,6 +5,7 @@ import { hashNfsHandle } from "../nfs/nfs-native-port";
 import {
   NFS_APPEND_CHUNK_LIMIT,
   type NfsAppendWorkerIo,
+  type NfsAppendCaptureWorkerIo,
   type NfsAppendSnapshot,
 } from "./nfs-append-worker-core";
 // Deliberately only for a separate, bounded NFS subprocess. The addon is not
@@ -54,11 +55,16 @@ function readLocalMountInfo(): string {
     closeSync(fd);
   }
 }
-export function linuxNfsAppendIo(): NfsAppendWorkerIo {
+function loadNativeAppend(): NativeAppend {
   if (process.platform !== "linux") unavailable();
-  const native = createRequire(__filename)(
+  return createRequire(__filename)(
     join(__dirname, "../../../native/nfs-append.node"),
   ) as NativeAppend;
+}
+export function linuxNfsAppendIo(): NfsAppendWorkerIo {
+  return legacyIo(loadNativeAppend());
+}
+function legacyIo(native: NativeAppend): NfsAppendWorkerIo {
   return {
     readMountInfo: readLocalMountInfo,
     openRoot: native.openRoot,
@@ -111,5 +117,94 @@ export function linuxNfsAppendIo(): NfsAppendWorkerIo {
     unlinkOwnStage: native.unlinkOwnStage,
     unlinkConflictStage: native.unlinkConflictStage,
     close: closeSync,
+  };
+}
+
+interface MinimalCaptureNative {
+  openEntry(parent: number, name: string, directory: boolean): number | null;
+  snapshot(fd: number): { handleType: number; handle: Buffer };
+  openCaptureStage(
+    parent: number,
+    name: string,
+    type: number,
+    handle: Buffer,
+  ): number;
+}
+interface NativeCaptureAppend extends NativeAppend, MinimalCaptureNative {
+  snapshot(fd: number): RawSnapshot;
+  allocateCapture(
+    parent: number,
+    name: string,
+    source: number,
+    size: number,
+  ): void;
+  writeCapturePart(
+    parent: number,
+    name: string,
+    source: number,
+    size: number,
+    offset: number,
+    bytes: Buffer,
+  ): void;
+  cancelCaptureStage(parent: number, name: string, source: number): void;
+}
+// Derive the raw observation from the named read-only anchor, never from a
+// browser request or open-by-handle. Native checks the same raw FH when
+// opening writable, then JS rechecks the digest from the resulting FD.
+export function openObservedCaptureStage(
+  native: MinimalCaptureNative,
+  close: (fd: number) => void,
+  parent: number,
+  name: string,
+  expected: string,
+): number {
+  if (!/^[0-9a-f]{64}$/.test(expected)) unavailable();
+  const anchor = native.openEntry(parent, name, false);
+  if (anchor === null || !Number.isInteger(anchor) || anchor < 0) unavailable();
+  let writable: number | null = null;
+  try {
+    const { handleType, handle } = native.snapshot(anchor);
+    if (hashNfsHandle(handleType, handle) !== expected) unavailable();
+    const fd = native.openCaptureStage(parent, name, handleType, handle);
+    if (!Number.isInteger(fd) || fd < 0 || fd === anchor) unavailable();
+    writable = fd;
+    const reopened = native.snapshot(writable);
+    if (hashNfsHandle(reopened.handleType, reopened.handle) !== expected)
+      unavailable();
+  } catch (error) {
+    try {
+      if (writable !== null) close(writable);
+    } finally {
+      close(anchor);
+    }
+    throw error;
+  }
+  try {
+    close(anchor);
+  } catch (error) {
+    if (writable !== null) close(writable);
+    throw error;
+  }
+  if (writable === null) unavailable();
+  return writable;
+}
+// Only the separately authorized capture child may select this port. Legacy
+// writer retains linuxNfsAppendIo and cannot invoke the new methods.
+export function linuxNfsAppendCaptureIo(): NfsAppendCaptureWorkerIo {
+  const native = loadNativeAppend() as NativeCaptureAppend;
+  if (
+    typeof native.openCaptureStage !== "function" ||
+    typeof native.allocateCapture !== "function" ||
+    typeof native.writeCapturePart !== "function" ||
+    typeof native.cancelCaptureStage !== "function"
+  )
+    unavailable();
+  return {
+    ...legacyIo(native),
+    openCaptureStage: (parent, name, expected) =>
+      openObservedCaptureStage(native, closeSync, parent, name, expected),
+    allocateCapture: native.allocateCapture,
+    writeCapturePart: native.writeCapturePart,
+    cancelCaptureStage: native.cancelCaptureStage,
   };
 }

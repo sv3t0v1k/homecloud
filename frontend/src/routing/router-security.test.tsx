@@ -56,12 +56,12 @@ describe('HomeCloud login return navigation', () => {
   it.each([
     ['/files/folders/7', '/files/folders/7'],
     ['/files/trash', '/files/trash'],
-    ['//attacker.example', '/files'],
-    ['https://attacker.example', '/files'],
-    ['/\\attacker.example', '/files'],
-    ['\\/attacker.example', '/files'],
-    ['\\\\attacker.example', '/files'],
-    ['/\t/attacker.example', '/files'],
+    ['//attacker.example', '/files/home'],
+    ['https://attacker.example', '/files/home'],
+    ['/\\attacker.example', '/files/home'],
+    ['\\/attacker.example', '/files/home'],
+    ['\\\\attacker.example', '/files/home'],
+    ['/\t/attacker.example', '/files/home'],
     ['/files/search?q=report&offset=20', '/files/search'],
   ])('handles local return state %s without leaving the origin', async (from, expected) => {
     const origin = window.location.origin

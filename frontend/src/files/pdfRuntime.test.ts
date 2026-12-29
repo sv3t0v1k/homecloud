@@ -175,6 +175,15 @@ describe('PDF viewer runtime', () => {
     expect(session.close).toHaveBeenCalledOnce()
   })
 
+  it('accepts a grant-bound PDF range path only for the exact private scope', async () => {
+    const grantId='c0d0e0f0-1234-4abc-8def-123456789abc'
+    const contentUrl=new URL(`/api/v1/uploads/session/hc-private-v1-${grantId}.42.${SESSION}/complete`,window.location.origin).href
+    const scoped={...fixture({contentUrl}),privateGrantId:grantId,privateFileId:42,previewKind:'office' as const}
+    const handle=createPdfDocument(scoped);await handle.ready;handle.close();await flush()
+    expect(()=>createPdfDocument({...scoped,privateFileId:43})).toThrow(TypeError)
+    expect(()=>createPdfDocument({...scoped,privateGrantId:undefined})).toThrow(TypeError)
+  })
+
   it('rejects a capability URL containing a query', () => {
     const session = fixture()
 

@@ -1,3 +1,4 @@
+import { useExternalTransferStatus } from '../files/externalTransferStatus'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { apiRequest } from '../api/client'
 import { ApiError } from '../api/errors'
@@ -70,6 +71,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
   const [file,setFile]=useState<File|null>(null)
   const [busy,setBusy]=useState(false),[label,setLabel]=useState(''),[progress,setProgress]=useState<number|null>(null)
   const [error,setError]=useState('')
+  useExternalTransferStatus('Операция NAS', busy, false)
   const flight=useRef<AbortController|null>(null),mounted=useRef(true)
   const inputRef=useRef<HTMLInputElement>(null)
   const notify=useRef(onUploaded);notify.current=onUploaded

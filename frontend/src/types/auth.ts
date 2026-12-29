@@ -3,10 +3,9 @@ export interface LoginDto {
   password: string
 }
 
-export interface Tokens {
-  accessToken: string
-  refreshToken: string
-}
+export type Tokens =
+  | { accessToken: string; refreshToken: string; browserSessionId?: never }
+  | { accessToken: string; browserSessionId: string; refreshToken?: never }
 
 export interface User {
   id: number

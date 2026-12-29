@@ -16,7 +16,68 @@ import { publishSessionExpired } from './auth/sessionEvents'
 import { tokenStorage } from './auth/tokenStorage'
 
 describe('authentication UX', () => {
-  it.each([['Избранное', 'Избранное', 'Сохраните нужное под рукой'], ['Недавние и история', 'Активность', 'Недавних просмотров пока нет']])('opens %s as a modal and preserves the workspace', async (launcher, title, empty) => {
+  it('opens each workspace hub tile without merging sections or showing duplicate shelves', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    apiClient.defaults.adapter = async config => config.url === '/private-shares/incoming' ? response(config,{success:true,data:{items:[{id:'c0d0e0f0-1234-4abc-8def-123456789abc',fileId:7,folderId:null,name:'Sample.txt',isFolder:false,ownerName:'Владелец',revokedAt:null,canPreview:false,size:'10',mimeType:'text/plain',createdAt:'2026-12-28T00:00:00Z',updatedAt:'2026-12-28T00:00:00Z'}],nextCursor:null}}) : config.url === '/external-libraries' ? response(config,{success:true,data:[{id:'dev-library',name:'Архив',available:true}]}) : config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    renderApp('/files/home')
+    const user = userEvent.setup()
+    expect(await screen.findByRole('region', { name: 'Хранилище' })).toBeVisible()
+    expect(screen.queryByText('Выберите раздел')).not.toBeInTheDocument()
+    expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('data-active', 'true')
+    expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('aria-hidden', 'true')
+    expect(document.querySelector('.workspace')).toHaveClass('workspace--hub')
+    for (const [label, section] of [['Мои файлы','mine'],['Доступно мне','received'],['Библиотеки','libraries']]) {
+      await user.click(await screen.findByRole('link', {name:new RegExp(label)}))
+      expect(document.querySelector(`[data-workspace-panel="${section}"]`)).toBeInTheDocument()
+      expect(document.querySelector('.workspace-glass-grid')).not.toBeInTheDocument()
+      expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('data-active', 'false')
+      expect(document.querySelector('.workspace')).not.toHaveClass('workspace--hub')
+      if(section==='mine')expect(document.querySelector('.external-library-shelf')).not.toBeInTheDocument()
+      if(section==='libraries')expect(await screen.findByRole('link', {name:'Архив'})).toBeVisible()
+      await user.click(screen.getByRole('link', {name:'Хранилище'}))
+      expect(await screen.findByRole('region', {name:'Хранилище'})).toBeVisible()
+      expect(document.querySelector('.workspace-atmosphere')).toHaveAttribute('data-active', 'true')
+    }
+  })
+
+  it.each([
+    ['/files/personal', 'Просмотреть sample.txt', 'Просмотр: sample.txt'],
+    ['/files/received', 'Предпросмотр: sample.txt', 'Просмотр: sample.txt'],
+    ['/files/libraries/library', 'Просмотреть sample.txt', 'sample.txt'],
+  ])('opens a viewport-level preview outside the glass panel: %s', async (route, action, title) => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    const stamp = '2026-12-28T00:00:00Z'
+    const own = { id: 7, name: 'sample.txt', mimeType:'text/plain', size:'10', isDeleted:false, isStarred:false, parentId:null, updatedAt:stamp }
+    const grant = { ...own, id:'c0d0e0f0-1234-4abc-8def-123456789abc', fileId:7, folderId:null, ownerName:'Владелец', isFolder:false, createdAt:stamp, revokedAt:null, canPreview:true }
+    apiClient.defaults.adapter = async config => {
+      const wrap = (data:unknown) => response(config,{success:true,data})
+      if(config.url==='/files')return wrap([own])
+      if(config.url==='/private-shares/incoming')return wrap({items:[grant],nextCursor:null})
+      if(config.url==='/external-libraries')return wrap([{id:'library',name:'Архив',available:true}])
+      if(config.url==='/external-libraries/library/entries')return wrap({entries:[{id:'a'.repeat(64),name:'sample.txt',kind:'file',bytes:'10'}],nextOffset:null,canUpload:false,canPublish:false})
+      if(config.url==='/previews/7')return wrap({type:'text',content:'sample',mimeType:'text/plain'})
+      if(config.url==='/favorites'||config.url==='/uploads/sessions'||isDirectoryRequest(config.url))return emptyDirectoryResponse(config)
+      return userResponse(config)
+    }
+    renderApp(route)
+    const user = userEvent.setup()
+    const opener = await screen.findByRole('button',{name:action})
+    await user.click(opener)
+    const dialog = await screen.findByRole('dialog',{name:title})
+    const overlay = dialog.closest('.dialog-overlay')
+    expect(overlay?.parentElement).toBe(document.querySelector('.preview-layer'))
+    expect(overlay?.closest('.workspace-glass-panel')).toBeNull()
+    expect(overlay?.closest('.app-shell')).toBeInTheDocument()
+    expect(dialog).toContainElement(document.activeElement as HTMLElement)
+    await user.keyboard('{Escape}')
+    expect(dialog).not.toBeInTheDocument()
+    expect(opener).toHaveFocus()
+    expect(document.querySelector('.workspace-glass-panel')).toBeInTheDocument()
+  })
+
+  it.each([['Избранное', 'Избранное', 'Сохраните нужное под рукой'], ['Недавние и история', 'Активность', 'Недавних просмотров пока нет']])('opens %s as a compact panel and preserves the workspace', async (launcher, title, empty) => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
     apiClient.defaults.adapter = async config => config.url?.startsWith('/activity/') ? response(config, { success: true, data: { items: [], hasMore: false } }) : config.url === '/favorites' || config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
@@ -26,15 +87,67 @@ describe('authentication UX', () => {
     const workspace = document.querySelector('.workspace > .files-page') ?? document.querySelector('.workspace')
     await user.click(opener)
     const dialog = screen.getByRole('dialog', { name: title })
+    expect(opener).toHaveAttribute('aria-expanded', 'true')
     expect(await screen.findByText(empty)).toBeInTheDocument()
+    expect(dialog).toHaveClass('collection-popover')
     expect(workspace?.isConnected).toBe(true)
     expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(true)
     expect(dialog).toContainElement(document.activeElement as HTMLElement)
     await user.keyboard('{Escape}')
     expect(dialog).not.toBeInTheDocument()
     expect(opener).toHaveFocus()
+    expect(opener).toHaveAttribute('aria-expanded', 'false')
     expect(workspace?.isConnected).toBe(true)
     expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(false)
+  })
+
+  it('opens the transfer center from the workspace without remounting it or starting a transfer', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    apiClient.defaults.adapter = async config => config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    renderApp('/files')
+    const user = userEvent.setup()
+    const opener = await screen.findByRole('button', { name: 'Передачи' })
+    const workspace = document.querySelector('.workspace')
+    await user.click(opener)
+    const dialog = screen.getByRole('dialog', { name: 'Центр передач' })
+    expect(opener).toHaveAttribute('aria-expanded', 'true')
+    expect(dialog).toHaveTextContent('Нет текущих передач')
+    expect(dialog).toHaveClass('collection-popover')
+    expect(dialog).not.toHaveTextContent('Скачивания')
+    expect(screen.queryByRole('button', { name: /Завершены/ })).not.toBeInTheDocument()
+    expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(true)
+    await user.keyboard('{Escape}')
+    expect(dialog).not.toBeVisible()
+    expect(screen.queryByRole('dialog', { name: 'Центр передач' })).not.toBeInTheDocument()
+    expect(opener).toHaveFocus()
+    expect(opener).toHaveAttribute('aria-expanded', 'false')
+    expect(workspace?.isConnected).toBe(true)
+    expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(false)
+  })
+
+  it('keeps the single transfer launcher in the header on compact screens and after resize', async () => {
+    const listeners = new Set<(event: { matches: boolean }) => void>()
+    const media = { matches: true, addEventListener: (_: string, callback: (event: { matches: boolean }) => void) => listeners.add(callback), removeEventListener: (_: string, callback: (event: { matches: boolean }) => void) => listeners.delete(callback) }
+    const original = window.matchMedia
+    window.matchMedia = (query: string) => ({ ...media, matches: query === '(max-width: 900px)' && media.matches }) as unknown as MediaQueryList
+    try {
+      tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+      sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+      apiClient.defaults.adapter = async config => config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+      renderApp('/files')
+      const opener = await screen.findByRole('button', { name: 'Передачи' })
+      expect(opener.closest('.topbar')).not.toBeNull()
+      expect(opener.closest('.workspace-dock')).toBeNull()
+      expect(screen.getAllByRole('button', { name: 'Передачи' })).toHaveLength(1)
+      const user = userEvent.setup()
+      await user.click(opener)
+      expect(screen.getByRole('dialog', { name: 'Центр передач' })).toBeVisible()
+      await act(async () => { media.matches = false; listeners.forEach(callback => callback({ matches: false })) })
+      expect(screen.getByRole('button', { name: 'Передачи', hidden: true })).toBe(opener)
+      await user.keyboard('{Escape}')
+      expect(opener).toHaveFocus()
+    } finally { window.matchMedia = original }
   })
 
   it('keeps the activity modal open while its object menu and preview are dismissed', async () => {
@@ -50,12 +163,15 @@ describe('authentication UX', () => {
     const menuButton = await screen.findByRole('button', { name: 'Действия: Report.txt' })
     await user.click(menuButton)
     expect(screen.getByRole('menuitem', { name: 'Просмотр' })).toHaveFocus()
+    expect(screen.getByRole('menu').parentElement).toBe(dialog.querySelector('.collection-menu-layer'))
+    expect(screen.getByRole('menu').closest('.collection-body')).toBeNull()
     await user.keyboard('{Escape}')
     expect(dialog).toBeInTheDocument()
     expect(menuButton).toHaveFocus()
     await user.click(screen.getByRole('button', { name: 'Просмотреть Report.txt' }))
     const preview = await screen.findByRole('dialog', { name: 'Просмотр: Report.txt' })
     expect(preview).toContainElement(document.activeElement as HTMLElement)
+    expect(preview.closest('.dialog-overlay')?.parentElement).toBe(document.querySelector('.preview-layer'))
     expect(dialog).not.toHaveAttribute('aria-modal')
     await user.keyboard('{Escape}')
     expect(dialog).toBeInTheDocument()
@@ -63,6 +179,49 @@ describe('authentication UX', () => {
     expect(dialog).toContainElement(document.activeElement as HTMLElement)
     await user.keyboard('{Escape}')
     expect(opener).toHaveFocus()
+  })
+
+  it('keeps favorite action and right-click menus inside the dialog but outside its scrollable body', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    const item = {key:'f-7',source:'owner',kind:'file',fileId:7,name:'Report.txt',size:'15',mimeType:'text/plain',updatedAt:'2026-12-27T00:00:00Z'}
+    apiClient.defaults.adapter = async config => config.url === '/favorites' ? response(config,{success:true,data:[item]}) : config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    renderApp('/files')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button',{name:'Избранное'}))
+    const dialog=screen.getByRole('dialog',{name:'Избранное'})
+    const trigger=await screen.findByRole('button',{name:'Действия: Report.txt'})
+    await user.click(trigger)
+    const layer=dialog.querySelector('.collection-menu-layer')
+    expect(screen.getByRole('menu').parentElement).toBe(layer)
+    expect(screen.getByRole('menuitem',{name:'Просмотр'})).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(trigger).toHaveFocus()
+    fireEvent.contextMenu(dialog.querySelector('.favorite-row')!,{clientX:500,clientY:100})
+    expect(screen.getByRole('menu').parentElement).toBe(layer)
+    expect(screen.getByRole('menu').closest('.collection-body')).toBeNull()
+    await user.keyboard('{Escape}')
+    expect(dialog).toBeInTheDocument()
+  })
+
+  it('hides the own trash launcher only within the received read-only workspace and restores it on return', async()=>{
+    tokenStorage.set({accessToken:'stale',refreshToken:'refresh'})
+    sessionClient.defaults.adapter=async config=>response(config,{success:true,data:{accessToken:'access',refreshToken:'rotated'}})
+    const grantId='c0d0e0f0-1234-4abc-8def-123456789abc',stamp='2026-12-28T00:00:00Z'
+    const row={id:grantId,ownerName:'Владелец',fileId:12,folderId:34,name:'Проект',isFolder:true,mimeType:null,size:'0',createdAt:stamp,updatedAt:stamp,revokedAt:null,canPreview:false}
+    apiClient.defaults.adapter=async config=>config.url==='/private-shares/incoming'?response(config,{success:true,data:{items:[row],nextCursor:null}}):config.url===`/private-shares/${grantId}/children`?response(config,{success:true,data:{items:[],nextCursor:null,currentFolder:row,parentFolderId:null}}):isDirectoryRequest(config.url)?emptyDirectoryResponse(config):userResponse(config)
+    renderApp('/files')
+    const user=userEvent.setup()
+    expect(await screen.findByRole('button',{name:'Открыть корзину'})).toBeVisible()
+    await user.click(screen.getByRole('link',{name:/Доступно мне/}))
+    await screen.findByRole('button',{name:'Открыть папку: Проект'})
+    expect(screen.queryByRole('button',{name:'Открыть корзину'})).not.toBeInTheDocument()
+    expect(screen.getByRole('button',{name:'Передачи'})).toBeVisible()
+    await user.click(screen.getByRole('button',{name:'Открыть папку: Проект'}))
+    await screen.findByText('В папке нет доступных файлов.')
+    expect(screen.queryByRole('button',{name:'Открыть корзину'})).not.toBeInTheDocument()
+    await user.click(screen.getByRole('link',{name:'Мои файлы'}))
+    expect(await screen.findByRole('button',{name:'Открыть корзину'})).toBeVisible()
   })
 
   it('opens trash as a modal without a sidebar and restores focus on Escape', async () => {
@@ -298,7 +457,8 @@ describe('authentication UX', () => {
     }
     renderApp('/files/libraries')
     const user = userEvent.setup()
-    expect(await screen.findByRole('heading', { name: 'Мои файлы' })).toBeVisible()
+    expect(await screen.findByRole('heading', { name: /^Библиотеки$/ })).toBeVisible()
+    expect(await screen.findByText('Нет доступных библиотек')).toBeVisible()
     expect(screen.queryByRole('region', { name: 'Внешние библиотеки' })).toBeNull()
     await user.click(screen.getByRole('button', { name: 'Открыть аккаунт: Owner' }))
     await user.click(screen.getByRole('button', { name: 'Внешние библиотеки' }))
@@ -331,6 +491,8 @@ describe('authentication UX', () => {
     await user.type(screen.getByLabelText('Пароль'), 'correct-password')
     await user.click(screen.getByRole('button', { name: 'Войти' }))
 
+    expect(await screen.findByRole('region', { name: 'Хранилище' })).toBeVisible()
+    await user.click(screen.getByRole('link', {name:/Мои файлы/}))
     expect(await screen.findByRole('heading', { name: 'Мои файлы' })).toBeInTheDocument()
     expect(tokenStorage.getRefreshToken()).toBe('refresh')
   })

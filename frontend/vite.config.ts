@@ -1,6 +1,6 @@
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -103,6 +103,14 @@ export default defineConfig({
   plugins: [react(), localPdfAssets()],
   server: {
     port: 5173,
+    // Linked node_modules in a local worktree can resolve font CSS assets
+    // outside the workspace. Permit only these two package asset folders.
+    fs: {
+      allow: [
+        searchForWorkspaceRoot(fileURLToPath(new URL('.', import.meta.url))),
+        ...['manrope', 'jetbrains-mono'].map(name => realpathSync(fileURLToPath(new URL(`./node_modules/@fontsource-variable/${name}/files`, import.meta.url)))),
+      ],
+    },
     proxy: {
       '/api': {
         target: 'http://localhost:3000',

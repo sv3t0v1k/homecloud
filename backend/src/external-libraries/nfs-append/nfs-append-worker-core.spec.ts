@@ -1,3 +1,10 @@
+import { executeCaptureChild } from "./nfs-append-capture-child-entry";
+import {
+  captureClaimDigest,
+  parseCaptureJournal,
+  type CaptureAction,
+} from "./nfs-append-capture-journal";
+import { encodeFrame } from "./nfs-append-writer-wire";
 import { createHash } from "node:crypto";
 import { parseNfsAppendProfile } from "./nfs-append-profile";
 import {
@@ -12,7 +19,12 @@ import {
   reconcileAppend,
   reconcileAppendDetailed,
   discardConflictAppend,
-  type NfsAppendWorkerIo,
+  createCaptureStage,
+  allocateCaptureStage,
+  writeCaptureChunk,
+  verifyCaptureStage,
+  cancelCaptureStage,
+  type NfsAppendCaptureWorkerIo,
   type NfsAppendSnapshot,
 } from "./nfs-append-worker-core";
 
@@ -124,7 +136,7 @@ function fixture() {
   let lateAt = 3;
   let visibleRoot = root,
     beforeLink: (() => void) | undefined;
-  const io: NfsAppendWorkerIo = {
+  const io: NfsAppendCaptureWorkerIo = {
     readMountInfo: () =>
       `42 19 0:54 / ${profile.root} rw,nosuid,nodev,noexec - nfs4 10.77.0.1:/ rw,hard,vers=4.2,proto=tcp,sec=sys,addr=10.77.0.1,lookupcache=none\n`,
     openRoot: () => {
@@ -197,6 +209,44 @@ function fixture() {
       o.entries.set(name, file);
       events.push("create");
       return pin(file);
+    },
+    openCaptureStage(parent, name, handle) {
+      const file = get(parent).entries.get(name);
+      if (!file || file.meta.handleSha256 !== handle || file.meta.nlink !== 1)
+        throw Error("wrong capture stage");
+      return pin(file);
+    },
+    allocateCapture(parent, name, source, size) {
+      const file = get(source);
+      if (
+        get(parent).entries.get(name) !== file ||
+        file.meta.nlink !== 1 ||
+        (file.bytes.length !== 0 && file.bytes.length !== size)
+      )
+        throw Error("wrong allocation");
+      if (!file.bytes.length) file.bytes = Buffer.alloc(size);
+      file.meta = { ...file.meta, size: String(size) };
+      events.push("allocate");
+    },
+    writeCapturePart(parent, name, source, size, offset, bytes) {
+      const file = get(source);
+      if (
+        get(parent).entries.get(name) !== file ||
+        file.meta.nlink !== 1 ||
+        file.bytes.length !== size ||
+        offset + bytes.length > size
+      )
+        throw Error("wrong write");
+      bytes.copy(file.bytes, offset);
+      events.push("capture-write");
+    },
+    cancelCaptureStage(parent, name, source) {
+      const file = get(source);
+      if (get(parent).entries.get(name) !== file || file.meta.nlink !== 1)
+        throw Error("wrong cancel");
+      get(parent).entries.delete(name);
+      deferredUnlink.add(file);
+      events.push("capture-cancel");
     },
     write(fd, bytes) {
       const o = get(fd);
@@ -532,4 +582,203 @@ describe("isolated append worker protocol", () => {
     expect(f.events).not.toContain("unlink-stage");
     expect(f.fds.size).toBe(0);
   });
+});
+
+describe("capture worker transitions; no publication until full SHA verification", () => {
+  const cursor = { size: reservation.size, offset: "0", last: null };
+  const part = { offset: "0", bytes: data.length, sha256: hash(data) };
+  it("returns exact privately created identity before allocation, then durable chunk receipt and prepared proof", () => {
+    const f = fixture();
+    const identity = createCaptureStage(profile, "42", reservation, f.io);
+    expect(identity).toBe("6".repeat(64));
+    expect(f.events).not.toContain("allocate");
+    expect(f.stage.entries.get(reservation.stageName)?.meta.size).toBe("0");
+    allocateCaptureStage(profile, "42", reservation, identity, f.io);
+    expect(f.events).toContain("allocate");
+    expect(() =>
+      verifyCaptureStage(profile, "42", reservation, identity, cursor, f.io),
+    ).toThrow();
+    const next = writeCaptureChunk(
+      profile,
+      "42",
+      reservation,
+      identity,
+      cursor,
+      part,
+      data,
+      f.io,
+    );
+    expect(next.offset).toBe(reservation.size);
+    expect(f.events.filter((e) => e === "capture-write")).toHaveLength(1);
+    expect(
+      writeCaptureChunk(
+        profile,
+        "42",
+        reservation,
+        identity,
+        next,
+        part,
+        data,
+        f.io,
+      ),
+    ).toEqual(next);
+    expect(f.events.filter((e) => e === "capture-write")).toHaveLength(1);
+    expect(
+      verifyCaptureStage(profile, "42", reservation, identity, next, f.io),
+    ).toEqual({ reservation, stageHandleSha256: identity });
+    expect(f.target.entries.size).toBe(0);
+    expect(f.fds.size).toBe(0);
+  });
+  it("rejects unknown stage identity, corrupt part, changed mount or incomplete receipt without new writes", () => {
+    const f = fixture();
+    const identity = createCaptureStage(profile, "42", reservation, f.io);
+    expect(() =>
+      createCaptureStage(profile, "42", reservation, f.io),
+    ).toThrow();
+    expect(() =>
+      allocateCaptureStage(profile, "42", reservation, "7".repeat(64), f.io),
+    ).toThrow();
+    allocateCaptureStage(profile, "42", reservation, identity, f.io);
+    expect(() =>
+      writeCaptureChunk(
+        profile,
+        "42",
+        reservation,
+        identity,
+        cursor,
+        part,
+        Buffer.alloc(data.length),
+        f.io,
+      ),
+    ).toThrow();
+    f.overmount();
+    expect(() =>
+      writeCaptureChunk(
+        profile,
+        "42",
+        reservation,
+        identity,
+        cursor,
+        part,
+        data,
+        f.io,
+      ),
+    ).toThrow();
+    expect(f.events).not.toContain("capture-write");
+    expect(f.fds.size).toBe(0);
+  });
+  it("does not prepare inconsistent full-file digest even when all parts have receipts", () => {
+    const f = fixture();
+    const identity = createCaptureStage(profile, "42", reservation, f.io);
+    allocateCaptureStage(profile, "42", reservation, identity, f.io);
+    const wrongData = Buffer.alloc(data.length, 0x33);
+    const next = writeCaptureChunk(
+      profile,
+      "42",
+      reservation,
+      identity,
+      cursor,
+      { ...part, sha256: hash(wrongData) },
+      wrongData,
+      f.io,
+    );
+    expect(() =>
+      verifyCaptureStage(profile, "42", reservation, identity, next, f.io),
+    ).toThrow();
+    expect(f.target.entries.size).toBe(0);
+  });
+  it("cancels only exact private stage and verifies absence after descriptor closure", () => {
+    const f = fixture();
+    const identity = createCaptureStage(profile, "42", reservation, f.io);
+    allocateCaptureStage(profile, "42", reservation, identity, f.io);
+    expect(() =>
+      cancelCaptureStage(profile, "42", reservation, "7".repeat(64), f.io),
+    ).toThrow();
+    expect(f.stage.entries.has(reservation.stageName)).toBe(true);
+    cancelCaptureStage(profile, "42", reservation, identity, f.io);
+    expect(f.stage.entries.has(reservation.stageName)).toBe(false);
+    expect(f.fds.size).toBe(0);
+    expect(f.target.entries.size).toBe(0);
+  });
+});
+
+it("capture subprocess frame confirms durable bytes only after exact body and EOF", () => {
+  const f = fixture();
+  const { root, readRoot, identity, ...raw } = profile;
+  expect(root).toBeTruthy();
+  expect(readRoot).toBeTruthy();
+  const enrollment = {
+    protocol: "append-resumable-v1",
+    sourceIdentity: identity,
+    rootHandleSha256: profile.rootHandleSha256,
+    markerHandleSha256: profile.markerHandleSha256,
+    markerSha256: profile.markerSha256,
+    stagingHandleSha256: profile.stagingHandleSha256,
+    uploadHandleSha256: profile.uploadHandleSha256,
+  };
+  let capture = parseCaptureJournal(profile, reservation, {
+    stageHandleSha256: null,
+    allocated: false,
+    cursor: { size: reservation.size, offset: "0", last: null },
+    pendingPart: null,
+    cancelRequested: false,
+  });
+  const invoke = (action: CaptureAction, body = Buffer.alloc(0)) => {
+    const claim = {
+      claimId: "bab362c8-1959-448e-8b75-1c742c3647b2",
+      operationId: reservation.operationId,
+      ownerId: reservation.ownerId,
+      sourceIdentity: identity,
+      generationId: "bab362c8-1959-448e-8b75-1c742c3647b3",
+      revision: "1",
+      action,
+      intentDigest: captureClaimDigest(reservation, capture, action),
+    };
+    const frame = Buffer.concat([
+      encodeFrame({
+        v: 2,
+        profile: raw,
+        enrollment,
+        claim,
+        payload: { reservation, capture },
+      }),
+      body,
+    ]);
+    let at = 0;
+    return executeCaptureChild(f.io, (buffer, offset, n) => {
+      const count = Math.min(n, frame.length - at);
+      frame.copy(buffer, offset, at, at + count);
+      at += count;
+      return count;
+    }).result;
+  };
+  expect(() => invoke("capture-create", Buffer.from("extra"))).toThrow();
+  expect(f.stage.entries.size).toBe(0);
+  expect(invoke("capture-create")).toEqual({
+    state: "created",
+    stageHandleSha256: "6".repeat(64),
+  });
+  capture = { ...capture, stageHandleSha256: "6".repeat(64) };
+  expect(invoke("capture-allocate")).toEqual({ state: "allocated" });
+  const part = { offset: "0", bytes: data.length, sha256: hash(data) };
+  capture = { ...capture, allocated: true, pendingPart: part };
+  expect(() => invoke("capture-chunk", data.subarray(1))).toThrow();
+  expect(() =>
+    invoke("capture-chunk", Buffer.concat([data, Buffer.from("extra")])),
+  ).toThrow();
+  expect(() => invoke("capture-chunk", Buffer.alloc(data.length))).toThrow();
+  expect(f.events).not.toContain("capture-write");
+  const cursor = {
+    size: reservation.size,
+    offset: reservation.size,
+    last: part,
+  };
+  expect(invoke("capture-chunk", data)).toEqual({ state: "written", cursor });
+  capture = { ...capture, pendingPart: null, cursor };
+  expect(invoke("capture-verify")).toEqual({
+    state: "prepared",
+    prepared: { reservation, stageHandleSha256: "6".repeat(64) },
+  });
+  expect(f.target.entries.size).toBe(0);
+  expect(f.fds.size).toBe(0);
 });

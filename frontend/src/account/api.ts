@@ -12,6 +12,8 @@ export function createAdminUser(data: AdminCreateUserInput) { return apiRequest<
 export function updateAdminUser(id: number, data: AdminUpdateUserInput) { return apiRequest<AdminUser>({ method: 'PATCH', url: `/admin/users/${id}`, data }) }
 export function changeAdminUserPassword(id: number, newPassword: string) { return apiRequest<{ passwordChanged: true; sessionsRevoked: true }>({ method: 'PUT', url: `/admin/users/${id}/password`, data: { newPassword } }) }
 export function changeAdminUserStatus(id: number, isActive: boolean) { return apiRequest<AdminUser>({ method: 'PATCH', url: `/admin/users/${id}/status`, data: { isActive } }) }
+export function getAdminPrivateShareSummary(id: number, signal?: AbortSignal) { return apiRequest<{ activeOutgoing: number }>({ method: 'GET', url: `/admin/users/${id}/private-shares`, signal }) }
+export function revokeAdminPrivateShares(id: number, confirmationEmail: string) { return apiRequest<{ revokedCount: number }>({ method: 'POST', url: `/admin/users/${id}/private-shares/revoke-all`, data: { confirmationEmail } }) }
 export function deleteAdminUser(id: number) { return apiRequest<AdminDeleteUserResult>({ method: 'DELETE', url: `/admin/users/${id}` }) }
 export function updateProfile(name: string, avatar?: string) { return apiRequest<User>({ method: 'PATCH', url: '/users/me', data: { name, ...(avatar === undefined ? {} : { avatar }) } }) }
 export async function changePassword(oldPassword: string, newPassword: string) { await refreshSession(); return apiRequest<{ message: string }>({ method: 'POST', url: '/auth/change-password', data: { oldPassword, newPassword }, skipRefresh: true }) }

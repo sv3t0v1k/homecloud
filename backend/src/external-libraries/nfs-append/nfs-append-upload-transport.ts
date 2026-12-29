@@ -5,6 +5,10 @@ import {
 import type { Request } from "express";
 import { externalUploadMaxBytes } from "../library-publish-stream";
 import { appendRevision } from "./nfs-append-upload-api";
+import {
+  CAPTURE_CHUNK_BYTES,
+  type CapturePart,
+} from "./nfs-append-capture-cursor";
 import { uuid } from "./nfs-append-writer-wire";
 
 // The already-signed owner upload route has a 245-second upstream idle
@@ -15,12 +19,26 @@ const actionHeader = "x-homecloud-nfs-append-action";
 const operationHeader = "x-homecloud-nfs-append-operation";
 const revisionHeader = "x-homecloud-nfs-append-revision";
 const headers = [actionHeader, operationHeader, revisionHeader];
+const protocolHeader = "x-homecloud-nfs-append-protocol";
+const offsetHeader = "x-homecloud-nfs-append-offset";
+const shaHeader = "x-homecloud-nfs-append-part-sha256";
+const captureHeaders = [protocolHeader, offsetHeader, shaHeader];
 const legacyHeaders = ["x-upload-request", "x-upload-name"];
 
 type Selection =
-  | { action: "stage" | "advance"; operation: string; revision: string }
   | {
-      action: "cancel";
+      action: "stage" | "advance" | "capture-advance";
+      operation: string;
+      revision: string;
+    }
+  | {
+      action: "capture-chunk";
+      operation: string;
+      revision: string;
+      part: CapturePart;
+    }
+  | {
+      action: "cancel" | "capture-cancel";
       operation: string;
       revision: string;
       kind: "empty" | "discard-conflict";
@@ -42,7 +60,8 @@ function invalid(): never {
 /** No discriminator means exactly the legacy path; a malformed or mixed
  * discriminator is an error, never a fallback to any other write service. */
 export function appendOwnerTransport(req: Request): Selection | null {
-  if (!headers.some((name) => present(req, name))) return null;
+  if (![...headers, ...captureHeaders].some((name) => present(req, name)))
+    return null;
   if (
     headers.some((name) => occurrences(req, name) !== 1) ||
     legacyHeaders.some((name) => present(req, name)) ||
@@ -56,14 +75,46 @@ export function appendOwnerTransport(req: Request): Selection | null {
   const action = req.get(actionHeader),
     operation = req.get(operationHeader),
     rawRevision = req.get(revisionHeader);
-  if (
-    (action !== "stage" && action !== "advance" && action !== "cancel") ||
-    !uuid(operation)
+  const capture = present(req, protocolHeader);
+  if (capture) {
+    if (
+      occurrences(req, protocolHeader) !== 1 ||
+      req.get(protocolHeader) !== "append-resumable-v1" ||
+      (action !== "capture-chunk" &&
+        action !== "capture-advance" &&
+        action !== "capture-cancel")
+    )
+      invalid();
+  } else if (
+    captureHeaders.some((name) => present(req, name)) ||
+    (action !== "stage" && action !== "advance" && action !== "cancel")
   )
     invalid();
+  if (!uuid(operation)) invalid();
   const revision = appendRevision(rawRevision);
   const type = req.get("content-type"),
     length = req.get("content-length") ?? "";
+  if (action === "capture-chunk") {
+    const offset = req.get(offsetHeader),
+      sha256 = req.get(shaHeader),
+      bytes = Number(length);
+    if (
+      type !== "application/octet-stream" ||
+      !/^[1-9][0-9]{0,7}$/.test(length) ||
+      bytes > CAPTURE_CHUNK_BYTES ||
+      occurrences(req, offsetHeader) !== 1 ||
+      occurrences(req, shaHeader) !== 1 ||
+      typeof offset !== "string" ||
+      !/^(0|[1-9][0-9]{0,15})$/.test(offset) ||
+      !Number.isSafeInteger(Number(offset)) ||
+      Number(offset) % CAPTURE_CHUNK_BYTES !== 0 ||
+      typeof sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(sha256)
+    )
+      invalid();
+    return { action, operation, revision, part: { offset, bytes, sha256 } };
+  }
+  if (present(req, offsetHeader) || present(req, shaHeader)) invalid();
   if (action === "stage") {
     if (
       type !== "application/octet-stream" ||
@@ -92,10 +143,11 @@ export function appendOwnerTransport(req: Request): Selection | null {
   )
     invalid();
   const keys = Object.keys(body);
-  if (action === "advance") {
+  if (action === "advance" || action === "capture-advance") {
     if (keys.length !== 1) invalid();
     return { action, operation, revision };
   }
+  if (action !== "cancel" && action !== "capture-cancel") invalid();
   if (keys.length === 1) return { action, operation, revision, kind: "empty" };
   if (
     keys.length === 2 &&

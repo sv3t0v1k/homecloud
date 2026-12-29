@@ -1,3 +1,4 @@
+import { useExternalTransferStatus } from '../files/externalTransferStatus'
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { apiRequest } from '../api/client'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
@@ -28,6 +29,7 @@ function ManagementDialogShell({title,busy,close,children}:{title:string;busy:bo
 
 export function LibraryManagementDialog({libraryId,target,generation,revision,busy,current,submit,close,rejected,replacementProgress,resumable,cancelReplacement}:{libraryId:string;target:ManagementDialogTarget;generation:string;revision:string;busy:boolean;current:boolean;submit(command:ManagementCommand):void;close():void;rejected:boolean;replacementProgress?:ReplacementProgress;resumable?:boolean;cancelReplacement?:()=>void}){
   const {kind}=target
+  useExternalTransferStatus('Замена во внешней библиотеке', busy && kind === 'replace', false)
   const [name,setName]=useState(target.kind==='restore'?target.trash.name:'entry' in target?target.entry.name:'')
   const [destination,setDestination]=useState<ManagementFolder|null>(kind==='move'?null:kind==='restore'?{id:target.trash.destinationFolderId,name:target.trash.path.slice(0,-1).join(' / ')}:target.folder)
   const initial='entry' in target?target.entry.name:undefined

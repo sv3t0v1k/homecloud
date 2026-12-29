@@ -1,3 +1,7 @@
+import {
+  isCaptureAction,
+  type CaptureAction,
+} from "./nfs-append-capture-journal";
 import { isAppendOwnerId } from "./nfs-append-owner";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -5,7 +9,12 @@ import type { Writable } from "node:stream";
 import { isAbsolute } from "node:path";
 // Internal process lifetime contract. No route or driver registration.
 export type AppendWorkerAction =
-  "stage" | "inspect" | "link" | "reconcile" | "discard-conflict";
+  | "stage"
+  | "inspect"
+  | "link"
+  | "reconcile"
+  | "discard-conflict"
+  | CaptureAction;
 export interface AppendWorkerClaim {
   readonly claimId: string;
   readonly operationId: string;
@@ -84,7 +93,8 @@ export function parseAppendWorkerClaim(input: unknown): AppendWorkerClaim {
       c.action !== "inspect" &&
       c.action !== "link" &&
       c.action !== "reconcile" &&
-      c.action !== "discard-conflict") ||
+      c.action !== "discard-conflict" &&
+      !isCaptureAction(c.action)) ||
     (c.action === "stage" || c.action === "inspect"
       ? c.intentDigest !== null
       : typeof c.intentDigest !== "string" || !sha.test(c.intentDigest))
@@ -158,6 +168,7 @@ export class NfsAppendChildSupervisor {
     spec: AppendChildSpec,
     timeoutMs: number,
     stream?: AppendChildStream,
+    captureChannel = false,
   ): Promise<ReapedAppendChild> {
     const claim = parseAppendWorkerClaim(input);
     if (
@@ -176,7 +187,7 @@ export class NfsAppendChildSupervisor {
           stream.signal.aborted)) ||
       !Number.isSafeInteger(timeoutMs) ||
       timeoutMs < 1 ||
-      timeoutMs > 300_000 ||
+      timeoutMs > (captureChannel ? 7 * 24 * 60 * 60 * 1000 : 300_000) ||
       typeof spec.file !== "string" ||
       !isAbsolute(spec.file) ||
       spec.file.length > 4096 ||

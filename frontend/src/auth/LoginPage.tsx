@@ -117,7 +117,7 @@ function readReturnPath(state: unknown): string {
   ) {
     return state.from
   }
-  return '/files'
+  return '/files/home'
 }
 
 function loginErrorMessage(error: unknown): string {

@@ -1,5 +1,8 @@
 # Session & Refresh-Token Lifecycle — HomeCloud Phase 9
 
+> Historical Phase 9 baseline. For the current HTTPS browser cookie, device-family
+> revocation and origin-coordinated refresh, see the [current authentication contract](./auth-threat-model.md#current-authentication-and-account-lifecycle).
+
 ## 1. Scope and source of truth
 
 This document describes the **actually implemented** lifecycle of sessions and

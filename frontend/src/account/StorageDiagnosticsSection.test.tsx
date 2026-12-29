@@ -18,7 +18,7 @@ describe('storage diagnostics',()=>{
     expect(screen.getByText('SSD-режим выключен')).toBeInTheDocument()
     expect(screen.getByRole('progressbar',{name:'Занято на HDD'})).toHaveAttribute('value','50')
     await userEvent.click(screen.getByRole('button',{name:'Обновить показатели'}))
-    await waitFor(()=>expect(calls).toEqual(['get:/admin/storage-diagnostics','get:/admin/storage-diagnostics']))
+    await waitFor(()=>expect(calls.filter(c=>c==='get:/admin/storage-diagnostics')).toHaveLength(2))
   })
   it('clears private results on session owner change and rejects malformed data',async()=>{
     apiClient.defaults.adapter=async config=>({data:{success:true,data:fixture},status:200,statusText:'OK',headers:{},config})

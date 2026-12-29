@@ -1,0 +1,168 @@
+/* Workspace dock: the header and its artwork remain owned by the existing shell. */
+.workspace-hub,.workspace-panel-shell { min-width: 0; width: 100%; }
+/* Only the home route participates in the centered composition. The usual
+   workspace and its header/dock keep their existing layout. */
+.ux-v2 .workspace--hub {
+  min-height: calc(100dvh - 64px);
+  display: flex;
+  flex-direction: column;
+  padding-top: 20px;
+  padding-bottom: 84px;
+}
+.workspace-hub {
+  margin: auto;
+  max-width: 1040px;
+  position: relative;
+}
+.workspace-panel-shell { position: relative; }
+.workspace-atmosphere {
+  position: fixed;
+  inset: 64px 0 0;
+  background: var(--bg-app);
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 680ms cubic-bezier(.22,.75,.22,1);
+  z-index: 0;
+  --atmosphere-zone: 50%;
+  --atmosphere-light: 0;
+}
+.workspace-atmosphere[data-active='true'],
+html[data-workspace-direction="close"] .workspace-atmosphere { opacity: 1; }
+html[data-workspace-direction="open"] .workspace-atmosphere { opacity: 0; }
+.workspace-atmosphere-art {
+  position: absolute;
+  inset: -4%;
+  background: linear-gradient(180deg,var(--bg-app) 0%,transparent 18%,transparent 73%,var(--bg-app) 100%), url('./hub-atmosphere.webp') center / cover no-repeat;
+  opacity: .76;
+  transform: translate3d(var(--atmosphere-dx, 0px),var(--atmosphere-dy, 0px),0) scale(1.025);
+  transition: transform 1100ms cubic-bezier(.22,.75,.22,1);
+}
+.workspace-atmosphere-glow {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at var(--atmosphere-zone) 51%,rgb(217 250 150 / 23%),transparent 41%);
+  opacity: var(--atmosphere-light);
+  transition: opacity 600ms ease, background-position 600ms ease;
+}
+.workspace:has([data-workspace-tile="mine"]:is(:hover,:focus-visible)) .workspace-atmosphere,
+html[data-workspace-morph="mine"] .workspace-atmosphere { --atmosphere-zone: 19%; --atmosphere-light: 1; }
+.workspace:has([data-workspace-tile="received"]:is(:hover,:focus-visible)) .workspace-atmosphere,
+html[data-workspace-morph="received"] .workspace-atmosphere { --atmosphere-zone: 50%; --atmosphere-light: 1; }
+.workspace:has([data-workspace-tile="libraries"]:is(:hover,:focus-visible)) .workspace-atmosphere,
+html[data-workspace-morph="libraries"] .workspace-atmosphere { --atmosphere-zone: 81%; --atmosphere-light: 1; }
+.workspace-atmosphere-network { position:absolute; inset:0; width:100%; height:100%; opacity:.75; }
+.atmosphere-trace {
+  stroke: rgb(229 253 176 / 76%);
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-dasharray: 6 94;
+  stroke-dashoffset: 100;
+  opacity: .18;
+  transition: opacity 450ms ease;
+  animation: atmosphere-flow 10s linear infinite;
+  animation-play-state: paused;
+}
+.workspace-atmosphere[data-active='true'] .atmosphere-trace { animation-play-state: running; }
+.atmosphere-trace--received { animation-delay: -3.4s; }
+.atmosphere-trace--libraries { animation-delay: -6.8s; }
+.workspace:has([data-workspace-tile="mine"]:is(:hover,:focus-visible)) .atmosphere-trace--mine,
+.workspace:has([data-workspace-tile="received"]:is(:hover,:focus-visible)) .atmosphere-trace--received,
+.workspace:has([data-workspace-tile="libraries"]:is(:hover,:focus-visible)) .atmosphere-trace--libraries { opacity: .95; }
+@keyframes atmosphere-flow { to { stroke-dashoffset: 0; } }
+@media (max-width:900px) {
+  .ux-v2 .workspace--hub { min-height: 0; padding-block: 12px; }
+  .workspace-atmosphere { inset: 62px 0 0; }
+}
+@media (max-width:600px) {
+  .workspace-hub { max-width: 410px; }
+  .workspace-atmosphere-art { opacity: .7; }
+  .workspace:has([data-workspace-tile="mine"]:is(:hover,:focus-visible)) .workspace-atmosphere { --atmosphere-zone: 50%; }
+  .workspace:has([data-workspace-tile="libraries"]:is(:hover,:focus-visible)) .workspace-atmosphere { --atmosphere-zone: 50%; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .workspace-atmosphere, .workspace-atmosphere-art, .workspace-atmosphere-glow { transition:none; }
+  .workspace-atmosphere-art { transform:none; }
+  .workspace-atmosphere-network { display:none; }
+}
+@media (prefers-reduced-transparency:reduce),(forced-colors:active) { .workspace-atmosphere { display:none; } }
+.workspace-glass-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: clamp(10px,1.3vw,18px); margin-inline:auto; width:100%; }
+.workspace-glass-grid[data-count='1'] { grid-template-columns:minmax(0,1fr); max-width:clamp(280px,34%,342px); }
+.workspace-glass-grid[data-count='2'] { grid-template-columns:repeat(2,minmax(0,1fr)); max-width:clamp(560px,67%,694px); }
+.workspace-access-status { position:absolute; top:100%; margin:12px 0 0; width:100%; text-align:center; font-size:12px; color:var(--text-secondary); }
+.workspace:has(.workspace-glass-grid[data-count='1'] [data-workspace-tile]:is(:hover,:focus-visible)) .workspace-atmosphere { --atmosphere-zone:50%; }
+.workspace:has(.workspace-glass-grid[data-count='2'] [data-workspace-tile]:first-child:is(:hover,:focus-visible)) .workspace-atmosphere { --atmosphere-zone:35%; }
+.workspace:has(.workspace-glass-grid[data-count='2'] [data-workspace-tile]:last-child:is(:hover,:focus-visible)) .workspace-atmosphere { --atmosphere-zone:65%; }
+@media(max-width:600px){
+  .workspace-glass-grid[data-count='1'],.workspace-glass-grid[data-count='2'] { grid-template-columns:1fr; max-width:100%; }
+  .workspace:has(.workspace-glass-grid[data-count='2'] [data-workspace-tile]:is(:first-child,:last-child):is(:hover,:focus-visible)) .workspace-atmosphere { --atmosphere-zone:50%; }
+}
+.workspace-glass-tile,.workspace-glass-panel {
+  position: relative; isolation: isolate; box-sizing: border-box; min-width: 0;
+  color: var(--text-primary); border: 1px solid rgb(228 236 193 / 36%);
+  border-radius: 25px; background: var(--lg-sheen, none), linear-gradient(147deg,rgb(49 55 38 / 48%),rgb(24 27 21 / 91%));
+  box-shadow: inset 1px 1px 1px rgb(246 255 220 / 26%),inset -1px -1px 1px rgb(208 234 155 / 14%),0 10px 24px rgb(0 0 0 / 23%);
+}
+.workspace-glass-tile {
+  --light-x: 35%; --light-y: 10%; display: flex; flex-direction: column; justify-content: flex-end;
+  padding: clamp(15px,1.7vw,24px); min-height: 214px; height: 218px; overflow: hidden; text-decoration: none;
+  backdrop-filter: blur(15px) saturate(130%); -webkit-backdrop-filter: blur(15px) saturate(130%);
+  transition: border-radius 560ms cubic-bezier(.22,.75,.22,1), border-color 350ms ease, box-shadow 450ms ease, transform 450ms cubic-bezier(.22,.75,.22,1);
+}
+.workspace-glass-tile::before,.workspace-glass-tile::after {
+  content: ''; position: absolute; inset: 0; border-radius: inherit; z-index: -1; pointer-events: none;
+}
+.workspace-glass-tile::before { background: radial-gradient(ellipse at var(--light-x) var(--light-y),rgb(221 251 154 / 30%),transparent 65%),radial-gradient(ellipse at 82% 100%,rgb(149 185 70 / 17%),transparent 65%); opacity: .20; transition: opacity 450ms ease; }
+.workspace-glass-tile::after { inset: 2px; background: linear-gradient(116deg,transparent 11%,rgb(231 250 189 / 13%) 44%,transparent 68%); transform: translateX(-36%); opacity: .26; transition: transform 650ms cubic-bezier(.2,.8,.2,1),opacity 450ms ease; }
+.workspace-glass-relief { position: absolute; top: clamp(15px,1.8vw,25px); right: clamp(16px,1.7vw,24px); width: 90px; height: 90px; display:grid;place-items:center; }
+.workspace-glass-relief::before,.workspace-glass-relief::after { content:'';position:absolute;inset:10px;border:1px solid rgb(226 246 178 / 22%);border-radius:24px;transform:rotate(-15deg) translate(-5px,4px);background:linear-gradient(140deg,rgb(208 237 130 / 10%),transparent);box-shadow:inset 1px 1px 1px rgb(242 255 214 / 12%);transition:transform 500ms cubic-bezier(.2,.8,.2,1); }
+.workspace-glass-relief::after { transform:rotate(12deg) translate(6px,-3px);opacity:.68; }
+.workspace-glass-core { position:relative;z-index:1;display:grid;place-items:center;width:66px;height:66px;border-radius:22px;border:1px solid rgb(219 242 159 / 42%);background:radial-gradient(ellipse at 15% 0%,rgb(242 255 209 / 24%),transparent 62%),linear-gradient(140deg,rgb(103 131 48 / 35%),rgb(35 43 23 / 82%));box-shadow:inset 1px 1px 1px rgb(253 255 232 / 35%),0 8px 18px #0005;color:var(--accent);transition:transform 500ms cubic-bezier(.2,.8,.2,1),border-radius 500ms cubic-bezier(.2,.8,.2,1),color 350ms ease; }
+.workspace-glass-core svg { width:32px;height:32px; }
+.workspace-glass-copy { display:grid;gap:7px; padding-right:40px; min-width:0;position:relative; }
+.workspace-glass-copy strong { font-size:clamp(18px,2.05vw,25px);font-weight:640;letter-spacing:-.035em;line-height:1.15; }
+.workspace-glass-copy small { color:var(--text-secondary);font-size:12px;line-height:1.35; }
+.workspace-glass-arrow { position:absolute;bottom:clamp(15px,1.7vw,24px);right:clamp(15px,1.7vw,24px);width:35px;height:35px;display:grid;place-items:center;border-radius:50%;border:1px solid rgb(227 244 189 / 30%);background:var(--lg-sheen,none),rgb(33 35 28 / 72%);transition:background-color 350ms ease,border-color 350ms ease,color 350ms ease,transform 450ms ease; }
+.workspace-glass-arrow svg { width:17px;height:17px; }
+.workspace-glass-tile:focus-visible { outline:2px solid var(--border-focus);outline-offset:3px; }
+@media (hover:hover) and (pointer:fine) {
+  .workspace-glass-tile:is(:hover,:focus-visible) { border-radius:30px 22px 30px 22px; border-color:rgb(224 251 168 / 70%);box-shadow:inset 1px 1px 2px rgb(250 255 222 / 48%),inset -1px -1px 2px rgb(204 239 122 / 32%),0 12px 30px #0006,0 0 26px rgb(154 190 70 / 13%);transform:translateY(-2px); }
+  .workspace-glass-tile:is(:hover,:focus-visible)::before { opacity:.9; }.workspace-glass-tile:is(:hover,:focus-visible)::after { opacity:.7;transform:translateX(10%); }
+  .workspace-glass-tile:is(:hover,:focus-visible) .workspace-glass-relief::before { transform:rotate(-24deg) translate(-7px,5px); }.workspace-glass-tile:is(:hover,:focus-visible) .workspace-glass-relief::after { transform:rotate(22deg) translate(7px,-4px); }
+  .workspace-glass-tile:is(:hover,:focus-visible) .workspace-glass-core { transform:scale(1.055);border-radius:26px 19px 26px 19px;color:#dcf6a0; }
+  .workspace-glass-tile:is(:hover,:focus-visible) .workspace-glass-arrow { color:var(--text-inverse);background-color:var(--accent);border-color:#e1f4ad;transform:scale(1.06); }
+}
+.workspace-hub-back { display:inline-flex;align-items:center;gap:8px;color:var(--text-secondary);font-size:13px;text-decoration:none;min-height:44px;margin:0 0 8px; }.workspace-hub-back svg { width:18px;height:18px;color:var(--accent); }.workspace-hub-back:hover { color:var(--text-primary); }
+.workspace-glass-panel { padding:clamp(13px,1.8vw,24px); min-block-size: min(250px,calc(100dvh - 230px)); max-block-size:calc(100dvh - 230px); overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable; border-radius:25px; }
+.workspace-glass-panel .files-page { min-height:0; margin:0;padding:0; }.workspace-glass-panel .files-page-header { margin-top:0; }.workspace-glass-panel .page-heading h2 { font-size:clamp(24px,2.8vw,32px); }
+@media(max-width:900px){.workspace-glass-panel{max-block-size:none;min-block-size:0;overflow:visible;scrollbar-gutter:auto}.workspace-glass-grid{gap:10px}.workspace-glass-relief{width:76px;height:76px}.workspace-glass-core{width:58px;height:58px}.workspace-glass-copy strong{font-size:19px}}
+@media(max-width:600px){.workspace-glass-grid{grid-template-columns:1fr;gap:11px}.workspace-glass-tile{min-height:112px;height:112px;padding:15px;justify-content:center;border-radius:20px}.workspace-glass-relief{width:65px;height:65px;top:50%;left:10px;right:auto;transform:translateY(-50%)}.workspace-glass-core{width:50px;height:50px;border-radius:17px}.workspace-glass-core svg{width:25px;height:25px}.workspace-glass-copy{padding-left:70px;padding-right:37px}.workspace-glass-copy strong{font-size:19px}.workspace-glass-copy small{font-size:11px}.workspace-glass-arrow{top:50%;bottom:auto;transform:translateY(-50%);right:13px}.workspace-glass-panel{border-radius:20px;padding:10px}.workspace-hub-back{margin-bottom:5px}}
+/* The transition has ONE glass border painted by the moving DOM surface.
+   Only real content is faded; no snapshots or scaled lettering. Never clip
+   a live glass tile (Safari can retain the compositor mask after cleanup). */
+html[data-workspace-phase="mount"] :is(.workspace-hub,.workspace-panel-shell) { visibility:hidden; }
+html[data-workspace-phase="arrive"] :is(.workspace-hub,.workspace-panel-shell),
+html[data-workspace-phase="reveal"] :is(.workspace-hub,.workspace-panel-shell),
+html[data-workspace-phase="depart"] .workspace-panel-content { pointer-events:none; }
+.workspace-motion-stage {
+  position:fixed; overflow:hidden; z-index:1; pointer-events:none;
+}
+.workspace-motion-surface {
+  position:absolute; pointer-events:none; isolation:isolate; box-sizing:border-box;
+  overflow:hidden; padding:0; margin:0; min-width:0; min-height:0;
+  background-repeat:no-repeat; transition:none!important; will-change:left,top,width,height,border-radius;
+}
+.workspace-motion-optic { position:absolute; pointer-events:none; border-radius:inherit; }
+.workspace-motion-light {
+  position:absolute; inset:0; pointer-events:none; border-radius:inherit; opacity:0;
+  background:linear-gradient(112deg,transparent 15%,rgb(209 247 142 / 9%) 35%,rgb(249 255 216 / 54%) 45%,rgb(224 251 154 / 24%) 51%,transparent 67%);
+  background-size:240% 125%; background-position:105% 50%;
+}
+/* Hiding only the actual destination is deliberate. Do not remove or add
+   its backdrop-filter, transform, outline, background or clipping layer. */
+[data-workspace-motion-target] { visibility:hidden!important; }
+@media(prefers-reduced-transparency:reduce),(forced-colors:active) {
+  .workspace-motion-light,.workspace-motion-optic { display:none; }
+}
+@media(prefers-reduced-motion:reduce){.workspace-glass-tile,.workspace-glass-tile::before,.workspace-glass-tile::after,.workspace-glass-core,.workspace-glass-relief::before,.workspace-glass-relief::after,.workspace-glass-arrow{transition:none!important;transform:none!important}.workspace-glass-tile:hover{transform:none}}
+@media(prefers-reduced-transparency:reduce),(forced-colors:active){.workspace-glass-tile,.workspace-glass-panel{background:var(--surface-primary);backdrop-filter:none;-webkit-backdrop-filter:none}.workspace-glass-tile::before,.workspace-glass-tile::after{display:none}}

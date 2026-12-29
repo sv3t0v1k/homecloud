@@ -133,13 +133,13 @@
   padding: 4px 5px 5px;
 }
 
-.liquid-upload-dock .upload-queue {
+:is(.liquid-upload-dock, .transfer-center) .upload-queue {
   gap: 6px;
   max-height: none;
   overflow: visible;
 }
 
-.liquid-upload-dock .upload-queue-item {
+:is(.liquid-upload-dock, .transfer-center) .upload-queue-item {
   position: relative;
   min-width: 0;
   padding: 10px;
@@ -148,7 +148,7 @@
   background: var(--surface-primary);
 }
 
-.liquid-upload-dock .upload-queue-title {
+:is(.liquid-upload-dock, .transfer-center) .upload-queue-title {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -178,7 +178,7 @@
 .upload-file-copy > small,
 .upload-file-statusline,
 .upload-file-size,
-.liquid-upload-dock .upload-details {
+:is(.liquid-upload-dock, .transfer-center) .upload-details {
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.4;
@@ -187,8 +187,8 @@
 
 .upload-file-statusline { display: flex; flex-wrap: wrap; gap: 5px; }
 .upload-file-statusline > span:first-child { font-weight: 600; }
-.liquid-upload-dock .upload-details > p { margin: 0; }
-.liquid-upload-dock .upload-save-note { color: var(--warning); }
+:is(.liquid-upload-dock, .transfer-center) .upload-details > p { margin: 0; }
+:is(.liquid-upload-dock, .transfer-center) .upload-save-note { color: var(--warning); }
 .upload-file-percent {
   flex-shrink: 0;
   color: var(--upload-amber);
@@ -196,32 +196,32 @@
   font-variant-numeric: tabular-nums;
 }
 
-.liquid-upload-dock .upload-progress-bar {
+:is(.liquid-upload-dock, .transfer-center) .upload-progress-bar {
   display: block;
   height: 5px;
   accent-color: var(--upload-amber);
   overflow: hidden;
   border-radius: 999px;
 }
-.liquid-upload-dock .upload-progress-bar::-webkit-progress-bar { background-color: var(--surface-elevated); }
-.liquid-upload-dock .upload-progress-bar::-webkit-progress-value { background: var(--upload-amber); }
-.liquid-upload-dock .upload-progress-bar::-moz-progress-bar { background: var(--upload-amber); }
+:is(.liquid-upload-dock, .transfer-center) .upload-progress-bar::-webkit-progress-bar { background-color: var(--surface-elevated); }
+:is(.liquid-upload-dock, .transfer-center) .upload-progress-bar::-webkit-progress-value { background: var(--upload-amber); }
+:is(.liquid-upload-dock, .transfer-center) .upload-progress-bar::-moz-progress-bar { background: var(--upload-amber); }
 
-.liquid-upload-dock [data-transferring="true"] .upload-file-mark {
+:is(.liquid-upload-dock, .transfer-center) [data-transferring="true"] .upload-file-mark {
   border-color: color-mix(in srgb, var(--upload-amber) 34%, transparent);
   background: color-mix(in srgb, var(--upload-amber) 12%, transparent);
   color: var(--upload-amber);
 }
 
-.liquid-upload-dock [data-upload-state="completed"] .upload-file-mark {
+:is(.liquid-upload-dock, .transfer-center) [data-upload-state="completed"] .upload-file-mark {
   border-color: var(--accent-muted);
   background: var(--accent-soft);
   color: var(--success);
 }
-.liquid-upload-dock [data-upload-state="completed"] .upload-file-statusline .muted { color: var(--success); }
+:is(.liquid-upload-dock, .transfer-center) [data-upload-state="completed"] .upload-file-statusline .muted { color: var(--success); }
 
 /* Remove the redundant meter visually, without hiding its completion from AT. */
-.liquid-upload-dock [data-upload-state="completed"] .upload-progress-bar {
+:is(.liquid-upload-dock, .transfer-center) [data-upload-state="completed"] .upload-progress-bar {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -230,14 +230,14 @@
   clip-path: inset(50%);
 }
 
-.liquid-upload-dock :is([data-upload-state="error"], [data-upload-state="unavailable"]) { border-color: color-mix(in srgb, var(--danger) 35%, var(--border-subtle)); }
-.liquid-upload-dock :is([data-upload-state="error"], [data-upload-state="unavailable"]) .upload-file-mark { background: var(--danger-soft); color: var(--danger); }
-.liquid-upload-dock :is([data-upload-state="error"], [data-upload-state="unavailable"]) .upload-file-statusline .muted { color: var(--danger); }
-.liquid-upload-dock :is([data-upload-state="paused"], [data-upload-state="retrying"], [data-upload-state="waiting-hdd"], [data-needs-file="true"]) .upload-file-statusline .muted { color: var(--warning); }
+:is(.liquid-upload-dock, .transfer-center) :is([data-upload-state="error"], [data-upload-state="unavailable"]) { border-color: color-mix(in srgb, var(--danger) 35%, var(--border-subtle)); }
+:is(.liquid-upload-dock, .transfer-center) :is([data-upload-state="error"], [data-upload-state="unavailable"]) .upload-file-mark { background: var(--danger-soft); color: var(--danger); }
+:is(.liquid-upload-dock, .transfer-center) :is([data-upload-state="error"], [data-upload-state="unavailable"]) .upload-file-statusline .muted { color: var(--danger); }
+:is(.liquid-upload-dock, .transfer-center) :is([data-upload-state="paused"], [data-upload-state="retrying"], [data-upload-state="waiting-hdd"], [data-needs-file="true"]) .upload-file-statusline .muted { color: var(--warning); }
 
-.liquid-upload-dock .state-actions { gap: 5px; margin-top: 8px; }
-.liquid-upload-dock .state-actions:empty { display: none; }
-.liquid-upload-dock :is(.state-actions > .button, .upload-clear) {
+:is(.liquid-upload-dock, .transfer-center) .state-actions { gap: 5px; margin-top: 8px; }
+:is(.liquid-upload-dock, .transfer-center) .state-actions:empty { display: none; }
+:is(.liquid-upload-dock, .transfer-center) :is(.state-actions > .button, .upload-clear) {
   min-height: 44px;
   padding: 6px 10px;
   border-radius: 9px;
@@ -245,9 +245,9 @@
   font-size: 12px;
   line-height: 1.4;
 }
-.liquid-upload-dock .state-actions > .button[aria-label^="Отменить загрузку:"] { color: var(--danger); }
-.liquid-upload-dock .state-actions > label:focus-within { outline: 2px solid var(--border-focus); outline-offset: 2px; }
-.liquid-upload-dock .upload-clear { margin-top: 6px; }
+:is(.liquid-upload-dock, .transfer-center) .state-actions > .button[aria-label^="Отменить загрузку:"] { color: var(--danger); }
+:is(.liquid-upload-dock, .transfer-center) .state-actions > label:focus-within { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+:is(.liquid-upload-dock, .transfer-center) .upload-clear { margin-top: 6px; }
 
 @media (prefers-reduced-motion: no-preference) {
   .liquid-upload-dock {
@@ -267,11 +267,11 @@
       border-color var(--motion-normal) ease;
   }
   .liquid-upload-dock[data-transfer-phase="uploading"] .upload-dock-mark > svg,
-  .liquid-upload-dock [data-transferring="true"] .upload-file-mark > svg {
+  :is(.liquid-upload-dock, .transfer-center) [data-transferring="true"] .upload-file-mark > svg {
     animation: hc-transfer-lift 1.4s ease-in-out 2;
   }
   .liquid-upload-dock[data-transfer-phase="completed"] .upload-dock-mark > svg,
-  .liquid-upload-dock [data-upload-state="completed"] .upload-file-mark > svg {
+  :is(.liquid-upload-dock, .transfer-center) [data-upload-state="completed"] .upload-file-mark > svg {
     animation: hc-success-settle 320ms cubic-bezier(.22, 1, .36, 1);
   }
   .upload-dock-chevron > svg { transition: transform var(--motion-fast) ease; }
@@ -306,3 +306,55 @@
   }
   .liquid-upload-dock[data-collapsed="true"] { width: min(320px, calc(100vw - 24px)); }
 }
+
+/* The center reuses the upload row, not another queue or floating list. */
+.liquid-topbar-transfers { position: relative; }
+.transfer-launcher-icon { position: relative; display: grid; place-items: center; flex: 0 0 20px; width: 20px; height: 20px; }
+.transfer-launcher-icon > svg { width: 20px; height: 20px; }
+.transfer-badge { position: absolute; top: -8px; right: -8px; min-width: 18px; padding: 1px 3px; border-radius: 999px; background: var(--accent); color: var(--on-accent, #17200d); font-size: 10px; text-align: center; }
+.transfer-center { display: grid; gap: 12px; min-width: 0; --upload-amber: var(--warning); }
+.transfer-center-summary { display: flex; flex-wrap: wrap; gap: 10px 24px; padding: 12px; border: 1px solid var(--divider); border-radius: 14px; }
+.transfer-center-summary > div { display: grid; gap: 3px; }
+.transfer-center-summary small { color: var(--text-secondary); }
+.transfer-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; border-radius: 14px; background: var(--surface-primary); }
+.transfer-tabs button { flex: 1 1 auto; min-height: 44px; padding: 6px 12px; border-radius: 999px; }
+.transfer-tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text-primary); }
+.transfer-tabs button span { font-variant-numeric: tabular-nums; }
+.transfer-center .upload-queue { margin: 0; max-height: none; }
+.transfer-stage { color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
+.transfer-downloads { border-top: 1px solid var(--divider); padding: 12px 0 0; min-width: 0; }
+.transfer-downloads h3 { margin: 0 0 6px; font-size: 17px; }
+.transfer-downloads ul { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 6px; }
+.transfer-downloads li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 8px; align-items: center; border: 1px solid var(--divider); padding: 10px; border-radius: 12px; }
+.transfer-downloads strong { overflow-wrap: anywhere; }
+.transfer-downloads li span { color: var(--text-secondary); font-size: 12px; }
+.transfer-external-note { margin: 0; font-size: 12px; }
+@media (max-width: 600px) {
+  .transfer-tabs { gap: 3px; }
+  .transfer-tabs button { flex: 1 1 28%; padding: 4px; font-size: 12px; white-space: normal; }
+  .transfer-downloads li { grid-template-columns: 20px minmax(0, 1fr); align-items: start; }
+  .transfer-downloads li span { grid-column: 2; }
+}
+
+.transfer-center .upload-queue-title { flex-wrap: nowrap; }
+.transfer-center .upload-queue { overflow: visible; }
+@media (prefers-reduced-motion: reduce) { .transfer-center progress:indeterminate { appearance: none; background: var(--surface-elevated); } .transfer-center progress:indeterminate::-webkit-progress-bar { background: var(--surface-elevated); } }
+.transfer-center .upload-details {
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  width: auto;
+  max-width: none;
+}
+.transfer-center .upload-queue-item .state-actions > .button { border-radius: 999px; }
+.transfer-center .upload-save-note { margin: 0; }
+.transfer-center .upload-details:empty { display: none; }
+
+.transfer-group { display: grid; gap: 7px; min-width: 0; }
+.transfer-group > h3 { font-size: 13px; font-weight: 600; color: var(--text-secondary); display: flex; justify-content: space-between; margin: 0; }
+.transfer-group > h3 > span { font-variant-numeric: tabular-nums; }
+.transfer-attention > h3 { color: var(--warning); }
+.transfer-center .transfer-empty { min-height: 108px; }
+.transfer-center .transfer-empty > h3 { font-size: 15px; }
+.transfer-center .transfer-empty > p { font-size: 12px; }
+.transfer-center-summary { padding: 8px 10px; font-size: 12px; gap: 7px 12px; border-radius: 12px; }

@@ -331,16 +331,18 @@ describe('global search in the shared authenticated workspace', () => {
     searchResult.folders = [folder()]
     renderWorkspace('/files')
     const user = userEvent.setup()
-    const manager = await screen.findByLabelText('Загрузки')
-    expect(within(manager).getByText('paused-upload.bin')).toBeInTheDocument()
-    const collapsed = within(manager).getByRole('button', { name: 'Пульт загрузок' })
-    expect(collapsed).toHaveAttribute('aria-expanded', 'true')
-    await user.click(collapsed)
-    expect(collapsed).toHaveAttribute('aria-expanded', 'false')
+    const launcher = await screen.findByRole('button', { name: 'Передачи' })
+    await waitFor(() => expect(launcher).toHaveTextContent('1'))
+    await user.click(launcher)
+    const center = screen.getByRole('dialog', { name: 'Центр передач' })
+    expect(within(center).getByText('paused-upload.bin')).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(center).not.toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Поиск во всех файлах' }))
     const input = await screen.findByRole('searchbox', { name: 'Название файла или папки' })
-    expect(screen.getByLabelText('Загрузки')).toBe(manager)
-    expect(collapsed).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: 'Передачи' })).toBe(launcher)
+    expect(launcher).toHaveTextContent('1')
+    expect(screen.queryByRole('dialog', { name: 'Центр передач' })).not.toBeInTheDocument()
     await user.type(input, 'report{Enter}')
 
     const spotlight = screen.getByRole('region', {
@@ -361,8 +363,9 @@ describe('global search in the shared authenticated workspace', () => {
       }),
     )
     expect(await screen.findByRole('heading', { name: 'report-folder' })).toBeInTheDocument()
-    expect(screen.getByLabelText('Загрузки')).toBe(manager)
-    expect(collapsed).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: 'Передачи' })).toBe(launcher)
+    expect(launcher).toHaveTextContent('1')
+    expect(screen.queryByRole('dialog', { name: 'Центр передач' })).not.toBeInTheDocument()
     expect(screen.getByTestId('route')).toHaveTextContent(/^\/files\/folders\/7$/)
     expect(screen.queryByRole('region', {
       name: 'Поиск во всём облаке',
@@ -396,13 +399,15 @@ describe('global search in the shared authenticated workspace', () => {
     expect(calls.filter(call => call.url === '/files/search')).toHaveLength(1)
 
     await user.keyboard('{Escape}')
-    expect(screen.getByLabelText('Загрузки')).toBe(manager)
-    expect(collapsed).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: 'Передачи' })).toBe(launcher)
+    expect(launcher).toHaveTextContent('1')
+    expect(screen.queryByRole('dialog', { name: 'Центр передач' })).not.toBeInTheDocument()
     expect(calls.filter(call => call.url === '/uploads/sessions')).toHaveLength(1)
     expect(calls.some(call => call.method === 'delete' || call.url?.includes('/chunks'))).toBe(false)
-    await user.click(collapsed)
-    expect(within(manager).getByText('paused-upload.bin')).toBeVisible()
-    expect(within(manager).getByText('Для докачки выберите исходный файл')).toBeVisible()
+    await user.click(launcher)
+    const reopenedCenter = screen.getByRole('dialog', { name: 'Центр передач' })
+    expect(within(reopenedCenter).getByText('paused-upload.bin')).toBeVisible()
+    expect(within(reopenedCenter).getByText('Для докачки выберите исходный файл')).toBeVisible()
   })
 
   it('restores the Spotlight query, page, scroll and result after opening a folder and going Back', async () => {

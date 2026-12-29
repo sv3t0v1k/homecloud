@@ -1159,6 +1159,7 @@ class DurableAdmissionTests(WorkerCase):
 
         names = (
             'maintenance.inhibit',
+            'nfs-capture.pending.json',
             'restore.pending.json',
             'restore-migration.' + 'a' * 32,
             'postgres-transition.pending.json',
@@ -12549,6 +12550,51 @@ class OrdinaryApplicationRestoreTests(unittest.TestCase):
             with self.subTest(changes=changes),self.assertRaises(worker.Refusal): self.execute()
             self.assertEqual(self.events[-1],'release')
 
+    def test_restore_warning_and_acknowledgement_precede_every_manual_dispatch(self):
+        import contextlib
+        import io
+        warning = ('Восстановление вернёт состояние прав и публичных ссылок на момент копии. '
+                   'Доступы и ссылки, отозванные после создания копии, могут снова стать действующими. '
+                   'После восстановления проверьте выданные права.')
+        for on in (True,False):
+            with self.subTest(on=on), \
+                 mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='test' if on else None), \
+                 mock.patch.object(worker,'ordinary_application_restore',return_value=self.receipt) as native, \
+                 mock.patch.object(worker,'run_user_recovery',return_value=self.receipt) as legacy, \
+                 contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                 contextlib.redirect_stdout(io.StringIO()) as stdout:
+                with self.assertRaises(worker.Refusal):
+                    worker.main(['recovery-restore',self.generation],deps=object())
+                self.assertIn(warning,stderr.getvalue())
+                self.assertEqual(stdout.getvalue(),'')
+                native.assert_not_called()
+                legacy.assert_not_called()
+                stderr.seek(0)
+                stderr.truncate()
+                def approved(*args):
+                    self.assertIn(warning,stderr.getvalue())
+                    return self.receipt
+                native.side_effect=legacy.side_effect=approved
+                worker.main(['recovery-restore',self.generation,'--acknowledge-access-restore'],deps=object())
+                self.assertEqual((native.call_count,legacy.call_count),(int(on),int(not on)))
+                self.assertEqual(json.loads(stdout.getvalue()),self.receipt)
+
+    def test_acknowledgement_is_restore_only(self):
+        import contextlib
+        import io
+        for mode in ('recovery-backup','recovery-inspect','recovery-validate','install'):
+            with self.subTest(mode=mode), \
+                 mock.patch.object(worker,'ordinary_archive_inspection') as inspect, \
+                 mock.patch.object(worker,'ordinary_archive_validation') as validate, \
+                 mock.patch.object(worker,'ordinary_application_backup') as backup, \
+                 contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(worker.Refusal):
+                    worker.main([mode,'--acknowledge-access-restore'],deps=object())
+                self.assertNotIn('Восстановление вернёт',stderr.getvalue())
+                inspect.assert_not_called()
+                validate.assert_not_called()
+                backup.assert_not_called()
+
     def test_unselected_generation_do_not_call_admission_or_legacy_on_ssd_on(self):
         with mock.patch.object(worker,'manual_ssd_recovery_window') as admit:
             for gen in (None,'../outside','latest'):
@@ -12559,7 +12605,7 @@ class OrdinaryApplicationRestoreTests(unittest.TestCase):
                  mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='test' if on else None), \
                  mock.patch.object(worker,'ordinary_application_restore',return_value=self.receipt) as native, \
                  mock.patch.object(worker,'run_user_recovery',return_value={}) as legacy,mock.patch('builtins.print'):
-                worker.main(['recovery-restore',self.generation],deps=object())
+                worker.main(['recovery-restore',self.generation,'--acknowledge-access-restore'],deps=object())
                 self.assertEqual((native.call_count,legacy.call_count),(int(on),int(not on)))
 
 

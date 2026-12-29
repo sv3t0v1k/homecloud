@@ -46,6 +46,24 @@ class AppendGuardPostgresTest(unittest.TestCase):
         reservation=json.dumps({'operationId':operation,'ownerId':owner,'sourceIdentity':source,'stageName':stage})
         return (f"INSERT INTO public.nfs_append_operations(operation_id,owner_id,source_identity,stage_name,reservation,phase,stage_allowed) VALUES ('{operation}',{owner},'{source}','{stage}','{reservation}'::jsonb,'{phase}',{'true' if allowed else 'false'});\n").encode()
 
+    def capture_ddl(self,inventory=True):
+        migration=(ROOT/'backend/src/migrations/1792834500000-AddNfsResumableCapture.ts').read_text().split('async down')[0]
+        ddl=b';\n'.join(x.encode() for x in re.findall(r'queryRunner.query\(`([^`]+)`\)',migration,re.S))+b';\n'
+        if inventory: ddl+=b"INSERT INTO public.migrations VALUES (1792834500000,'AddNfsResumableCapture1792834500000');\n"
+        return self.ddl+ddl
+
+    def capture_row(self,phase,cancelled):
+        operation=str(uuid.uuid4());owner='7';source='nfs-append-v1:'+'b'*64;stage='hc-'+operation.replace('-','')
+        reservation=json.dumps({'operationId':operation,'ownerId':owner,'sourceIdentity':source,'stageName':stage,'size':'3'})
+        capture=json.dumps({'stageHandleSha256':None,'allocated':False,'cursor':{'size':'3','offset':'0','last':None},'pendingPart':None,'cancelRequested':cancelled})
+        return (f"INSERT INTO public.nfs_append_operations(operation_id,owner_id,source_identity,stage_name,reservation,phase,stage_allowed,protocol,capture) VALUES ('{operation}',{owner},'{source}','{stage}','{reservation}'::jsonb,'{phase}',false,'append-resumable-v1','{capture}'::jsonb);\n").encode()
+
+    def test_capture_schema_without_migration_blocks(self):self.sql(self.capture_ddl(False),False)
+    def test_capture_migration_without_schema_blocks(self):self.sql(self.ddl+b"INSERT INTO public.migrations VALUES (1792834500000,'AddNfsResumableCapture1792834500000');\n",False)
+    def test_capture_pending_blocks_and_empty_cancel_passes(self):
+        self.sql(self.capture_ddl()+self.capture_row('reserved',False),False)
+        self.sql(self.capture_ddl()+self.capture_row('cancelled',True),True)
+
     def test_missing_schema_is_not_zero(self):self.sql(b'',False)
     def test_wrong_migration_identity_blocks(self):self.sql(self.ddl+b"UPDATE public.migrations SET name='wrong';\n",False)
     def test_exact_empty_schema_accepts_zero(self):self.sql(self.ddl,True)

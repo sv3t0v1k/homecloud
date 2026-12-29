@@ -124,6 +124,59 @@ describe("pinned owner upload v3 transport", () => {
     for (const req of invalid)
       expect(() => appendOwnerTransport(req)).toThrow(BadRequestException);
   });
+  it("accepts only exact capture parts and refuses mixed or ambiguous headers", () => {
+    const protocol = ["X-HomeCloud-NFS-Append-Protocol", "append-resumable-v1"];
+    const part = [
+      "X-HomeCloud-NFS-Append-Offset",
+      "0",
+      "X-HomeCloud-NFS-Append-Part-SHA256",
+      "a".repeat(64),
+    ];
+    const capture = [head[0], "capture-chunk", ...head.slice(2)];
+    expect(
+      appendOwnerTransport(stage([...protocol, ...part], capture)),
+    ).toEqual({
+      action: "capture-chunk",
+      operation,
+      revision: "2",
+      part: { offset: "0", bytes: 3, sha256: "a".repeat(64) },
+    });
+    expect(
+      appendOwnerTransport(
+        metadata("capture-advance", { revision: "2" }, protocol),
+      ),
+    ).toEqual({ action: "capture-advance", operation, revision: "2" });
+    expect(
+      appendOwnerTransport(
+        metadata("capture-cancel", { revision: "2" }, protocol),
+      ),
+    ).toEqual({
+      action: "capture-cancel",
+      operation,
+      revision: "2",
+      kind: "empty",
+    });
+    for (const req of [
+      stage(part, capture),
+      stage(protocol, capture),
+      stage([...protocol, ...part], head),
+      metadata("advance", { revision: "2" }, protocol),
+      metadata("capture-advance", { revision: "2" }, [...protocol, ...part]),
+      stage([...protocol, ...part, part[0], "0"], capture),
+      stage([...protocol, part[0], "1", ...part.slice(2)], capture),
+      request([
+        ...capture,
+        ...protocol,
+        ...part,
+        "Content-Type",
+        "application/octet-stream",
+        "Content-Length",
+        "8388609",
+      ]),
+      request(protocol),
+    ])
+      expect(() => appendOwnerTransport(req)).toThrow(BadRequestException);
+  });
   it("bounds only HTTP response, never redispatches or pretends to reap the operation", async () => {
     expect(WRITER_TOTAL_MS + 2 * HANDSHAKE_MS).toBeLessThan(
       APPEND_HTTP_RESPONSE_MS,

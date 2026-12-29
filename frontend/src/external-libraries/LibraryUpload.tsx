@@ -1,3 +1,4 @@
+import { useExternalTransferStatus } from '../files/externalTransferStatus'
 import { useState, type FormEvent } from 'react'
 import { apiRequest } from '../api/client'
 import './external-libraries.css'
@@ -10,6 +11,7 @@ export function LibraryUpload({ path, guest = false, onUploaded, onBusyChange }:
   const [progress, setProgress] = useState(0)
   const [status, setStatus] = useState('')
   const [error, setError] = useState('')
+  useExternalTransferStatus('Добавление во внешнюю библиотеку', busy, guest)
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()

@@ -5,6 +5,8 @@ import { tokenStorage } from '../auth/tokenStorage'
 import { isOfficeCandidate, OFFICE_PREVIEW_LIMIT_TEXT } from '../files/officePreview'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { Icon } from '../ui/Icon'
+import { PreviewLayer } from '../ui/PreviewLayer'
+import { loadPdfRuntime, PreviewBuildChangedError, PREVIEW_BUILD_CHANGED_MESSAGE } from '../files/loadPdfRuntime'
 import type { PdfDocumentHandle } from '../files/pdfRuntime'
 import { downloadLibraryFile, fetchLibraryPreview, type LibraryPreview, type LibraryPreviewNode } from './libraryContent'
 import './library-preview.css'
@@ -65,13 +67,13 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVers
     }
   }
 
-  return <div className="dialog-overlay">
-    <div ref={dialog} className="dialog-surface preview-dialog library-preview" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
-      <header className="library-preview__header">
-        <h2 id={titleId}>{name}</h2>
+  return <PreviewLayer><div className="dialog-overlay preview-overlay">
+    <div ref={dialog} className="dialog-surface preview-dialog ql-window library-preview" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
+      <header className="ql-titlebar library-preview__header">
+        <h2 id={titleId} className="ql-heading" title={name}><span className="ql-filename">{name}</span></h2>
         <div className="library-preview__controls">
-          <button className="icon-button liquid-icon-control library-preview__download" type="button" aria-label="Скачать оригинал" title="Скачать оригинал" aria-busy={downloading} disabled={downloading} onClick={() => void download()}><Icon name="download" /></button>
-          <LiquidCloseButton ref={closeButton} aria-label="Закрыть просмотр" title="Закрыть просмотр" onClick={onClose} />
+          <button className="ql-command liquid-icon-control library-preview__download" type="button" aria-label="Скачать оригинал" title="Скачать оригинал" aria-busy={downloading} disabled={downloading} onClick={() => void download()}><Icon name="download" /></button>
+          <LiquidCloseButton className="ql-command ql-close" ref={closeButton} aria-label="Закрыть просмотр" title="Закрыть просмотр" onClick={onClose} />
         </div>
       </header>
       <div className="library-preview__surface">
@@ -84,7 +86,7 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVers
         {downloading&&<p role="status">Готовим файл…</p>}
       </footer>}
     </div>
-  </div>
+  </div></PreviewLayer>
 }
 
 function LibraryContent({ content, name }: { content: LibraryPreview; name: string }) {
@@ -117,22 +119,22 @@ function LibraryImage({ blob, name }: { blob: Blob; name: string }) {
 
 function LibraryPdf({ data }: { data: Uint8Array }) {
   const [document, setDocument] = useState<PdfDocument>()
-  const [failed, setFailed] = useState(false)
+  const [failure, setFailure] = useState<string>()
   const activeDocument = useRef<PdfDocumentHandle | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
     // PDF.js transfers/detaches its buffer; StrictMode may open the effect twice.
-    void import('../files/pdfRuntime').then(async ({ createBufferedPdfDocument }) => {
+    void loadPdfRuntime(controller.signal).then(async ({ createBufferedPdfDocument }) => {
       if (controller.signal.aborted) return
       const handle = createBufferedPdfDocument(data.slice(), controller.signal, () => {
-        if (!controller.signal.aborted) setFailed(true)
+        if (!controller.signal.aborted) setFailure(failureText)
       })
       activeDocument.current = handle
       const ready = await handle.ready
       if (!controller.signal.aborted) setDocument(ready)
-    }).catch(() => {
-      if (!controller.signal.aborted) setFailed(true)
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setFailure(error instanceof PreviewBuildChangedError ? PREVIEW_BUILD_CHANGED_MESSAGE : failureText)
     })
     return () => {
       controller.abort()
@@ -140,7 +142,7 @@ function LibraryPdf({ data }: { data: Uint8Array }) {
     }
   }, [data])
 
-  if (failed) return <p role="alert">{failureText}</p>
+  if (failure) return <p role="alert">{failure}</p>
   if (!document) return <p role="status">Открываем PDF…</p>
-  return <PdfViewer pdf={document} onError={() => { activeDocument.current?.close(); setFailed(true) }} />
+  return <PdfViewer pdf={document} onError={() => { activeDocument.current?.close(); setFailure(failureText) }} />
 }

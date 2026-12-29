@@ -1,3 +1,5 @@
+import { tokenStorage } from '../auth/tokenStorage'
+import { downloadHandoffs } from '../files/transferHandoffs'
 import { afterEach, expect, it, vi } from 'vitest'
 import { apiRequest } from '../api/client'
 import { downloadLibraryFile, fetchLibraryPreview } from './libraryContent'
@@ -62,6 +64,17 @@ it('explicit download hands the file to the browser and does not fetch into JS',
   await downloadLibraryFile('opaque-library', target.id)
   expect(click).toHaveBeenCalledOnce()
   expect(fetcher).not.toHaveBeenCalled()
+})
+
+it('records only the native library handoff, never its capability or private identifiers', async () => {
+  tokenStorage.set({ accessToken:'owner', refreshToken:'secret' })
+  try {
+    vi.mocked(apiRequest).mockResolvedValue({ downloadPath: path })
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    await downloadLibraryFile('opaque-library', target.id)
+    expect(downloadHandoffs.getSnapshot()).toEqual([expect.objectContaining({ name:'Файл внешней библиотеки', state:'handed-off' })])
+    expect(JSON.stringify(downloadHandoffs.getSnapshot())).not.toContain('opaque')
+  } finally { tokenStorage.clear() }
 })
 
 it('uses the pinned identity for preview and download and never falls back to the replacement path', async () => {

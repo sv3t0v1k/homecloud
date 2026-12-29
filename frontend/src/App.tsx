@@ -7,24 +7,29 @@ import { safeOperationError } from './files/operationErrors'
 import { useDialogFocus } from './accessibility/useDialogFocus'
 import { LoginPage } from './auth/LoginPage'
 import { useSession } from './auth/SessionContext'
-import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider } from './files/FileBrowserPage'
+import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider, TransferCenter, TransferLauncher } from './files/FileBrowserPage'
 import { TrashPage } from './files/TrashPage'
 import { ProtectedRoute } from './routing/ProtectedRoute'
 import { Icon } from './ui/Icon'
 import { WorkspaceDockProvider } from './ui/WorkspaceDock'
+import { PreviewLayerProvider } from './ui/PreviewLayer'
 import { LiquidCloseButton } from './ui/LiquidCloseButton'
 import { AccountDialog } from './account/AccountDialog'
 import { QuotaBadge } from './account/QuotaBadge'
 import { InitialsAvatar } from './ui/InitialsAvatar'
 import { LibraryGuestPage } from './external-libraries/LibraryGuestPage'
-import { ExternalLibrariesPage, LibraryShelf } from './external-libraries/ExternalLibrariesPage'
+import { ExternalLibrariesPage, LibraryShelf, LibrariesOverviewPage } from './external-libraries/ExternalLibrariesPage'
 import { PublicSharePage } from './sharing/PublicSharePage'
+import { ReceivedFilesPage, ReceivedShelf } from './private-sharing/ReceivedFilesPage'
 import { GlobalSearchPage } from './files/GlobalSearchPage'
 import { SearchSessionProvider } from './files/useGlobalSearch'
 import { HolidayDecorAuto, HolidayLogoDecorAuto } from './holidays/HolidayDecor'
 import { FavoritesProvider } from "./favorites/FavoritesContext"
 import { FavoritesPage } from "./favorites/FavoritesPage"
 import { HolidayPreviewPage } from './holidays/HolidayPreviewPage'
+import { WorkspaceHub, WorkspacePanel, HUB_PATH, type HubSection } from './workspace/WorkspaceHub'
+import { WorkspaceAtmosphere } from './workspace/WorkspaceAtmosphere'
+import { useWorkspaceAvailability } from './workspace/useWorkspaceAvailability'
 
 function App() {
   return (
@@ -36,17 +41,21 @@ function App() {
         <Route element={<ProtectedRoute />}>
           <Route path="/files" element={<FileBrowserLayout />}>
             <Route index element={<DirectoryRoute root />} />
+            <Route path="home" element={<WorkspaceHub />} />
+            <Route path="personal" element={<DirectoryRoute personal />} />
             <Route path="folders/:folderId" element={<DirectoryRoute />} />
             <Route path="trash" element={<DirectoryRoute />} />
             <Route path="favorites" element={<FavoritesPage />} />
             <Route path="activity" element={<ActivityPage />} />
             <Route path="search" element={<GlobalSearchPage />} />
-            <Route path="libraries" element={<Navigate to="/files" replace />} />
+            <Route path="received" element={<ReceivedFilesPage />} />
+            <Route path="received/:grantId/:folderId" element={<ReceivedFilesPage />} />
+            <Route path="libraries" element={<LibrariesOverview />} />
             <Route path="libraries/:libraryId" element={<LibraryDirectoryRoute />} />
             <Route path="preview/holidays" element={<HolidayPreviewPage />} />
           </Route>
         </Route>
-        <Route path="/" element={<Navigate to="/files" replace />} />
+        <Route path="/" element={<Navigate to={HUB_PATH} replace />} />
         <Route path="*" element={<NotFoundPage />} />
       </Routes>
     </div>
@@ -78,9 +87,14 @@ function LibraryDirectoryRoute() {
   return <ExternalLibrariesPage key={`${user?.id}:${libraryId}:${libraryRevision}`} libraryId={libraryId!} />
 }
 
-function DirectoryRoute({ root = false }: { root?: boolean }) {
-  const { revision, libraryRevision } = useOutletContext<{ revision: number; libraryRevision: number }>()
-  return <FileBrowserPage revision={revision} rootContent={root ? <LibraryShelf key={libraryRevision} /> : undefined} />
+function DirectoryRoute({ root = false, personal = false }: { root?: boolean; personal?: boolean }) {
+  const { revision, libraryRevision, hubMode } = useOutletContext<{ revision: number; libraryRevision: number; hubMode: boolean }>()
+  return <FileBrowserPage revision={revision} rootContent={root && !personal && !hubMode ? <><ReceivedShelf/><LibraryShelf key={libraryRevision} /></> : undefined} />
+}
+
+function LibrariesOverview() {
+  const { libraryRevision } = useOutletContext<{ libraryRevision: number }>()
+  return <LibrariesOverviewPage key={libraryRevision} />
 }
 
 function useOffline(): boolean {
@@ -102,20 +116,32 @@ function FileBrowserLayout() {
   const session = useSession()
   const navigate = useNavigate()
   const location = useLocation()
+  const home = location.pathname === HUB_PATH
   const trash = location.pathname === '/files/trash'
+  const [hubVisited, setHubVisited] = useState(location.pathname === HUB_PATH || location.pathname === '/files/personal' || Boolean(location.state?.workspaceHub))
+  const hubMode = hubVisited || location.pathname === HUB_PATH || location.pathname === '/files/personal' || Boolean(location.state?.workspaceHub)
+  useEffect(() => { if (location.pathname === HUB_PATH || location.pathname === '/files/personal' || location.state?.workspaceHub) setHubVisited(true) }, [location.pathname, location.state])
+  const panelSection: HubSection | null = location.pathname === '/files/personal' || (hubMode && (location.pathname === '/files' || location.pathname.startsWith('/files/folders/'))) ? 'mine' : location.pathname.startsWith('/files/received') ? 'received' : location.pathname.startsWith('/files/libraries') ? 'libraries' : null
+  const received = location.pathname === '/files/received' || location.pathname.startsWith('/files/received/')
   const [accountOpen, setAccountOpen] = useState(false)
   const [collection, setCollection] = useState<CollectionKind | null>(null)
+  const [transferVisited, setTransferVisited] = useState(false)
   const [trashOpen, setTrashOpen] = useState(trash)
   const [revision, setRevision] = useState(0)
   const [libraryRevision, setLibraryRevision] = useState(0)
+  const availability = useWorkspaceAvailability(session.user?.id, home, libraryRevision)
   const backgroundRef = useRef<HTMLDivElement>(null)
   const [dockHost, setDockHost] = useState<HTMLDivElement | null>(null)
+  const [previewHost, setPreviewHost] = useState<HTMLDivElement | null>(null)
   const offline = useOffline()
   useEffect(() => { if (trash) setTrashOpen(true) }, [trash])
   const modalOpen = accountOpen || trashOpen || collection !== null
   useEffect(() => { setCollection(null) }, [location.key])
   function openCollection(kind: CollectionKind) {
-    if (!accountOpen && !trashOpen && location.pathname !== '/files/' + kind) setCollection(kind)
+    if (!accountOpen && !trashOpen && location.pathname !== '/files/' + kind) {
+      if (kind === 'transfers') setTransferVisited(true)
+      setCollection(kind)
+    }
   }
   // Engage inert after the dialog captures its opener. Release it in the
   // layout phase, before the focus trap's passive cleanup restores focus.
@@ -128,7 +154,7 @@ function FileBrowserLayout() {
   }, [modalOpen])
 
   const closeTrash = useCallback(() => { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }, [navigate, trash])
-  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider>
+  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider centerMode ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider><PreviewLayerProvider host={previewHost}>
     <div className="app-shell ux-v2">
       {offline ? (
         <div className="offline-banner" role="status">
@@ -138,19 +164,21 @@ function FileBrowserLayout() {
       ) : null}
       <div className="app-frame" ref={backgroundRef}>
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
-        <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} />
-        <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision, libraryRevision, openCollection }} /></main>
+        <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} accountOpen={accountOpen} collection={collection} />
+        <main className={home ? "workspace workspace--hub" : "workspace"} id="workspace" tabIndex={-1}><WorkspaceAtmosphere active={home} />{panelSection ? <WorkspacePanel section={panelSection} availability={availability}><Outlet context={{ revision, libraryRevision, openCollection, hubMode, availability }} /></WorkspacePanel> : <Outlet context={{ revision, libraryRevision, openCollection, hubMode, availability }} />}</main>
         <div className="workspace-dock" ref={setDockHost}>
-          <button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>
+          {!received&&<button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>}
         </div>
       </div>
       {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}
       {collection === "activity" ? <ActivityPage onClose={() => setCollection(null)} /> : null}
       {collection === "favorites" ? <FavoritesPage onClose={() => setCollection(null)} /> : null}
+      {transferVisited ? <TransferCenter ownerId={session.user?.id} open={collection === "transfers"} onClose={() => setCollection(null)} /> : null}
       {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} onLibrariesChanged={() => setLibraryRevision(value => value + 1)} /> : null}
       <HolidayDecorAuto />
+      <div className="preview-layer" ref={setPreviewHost} />
     </div>
-  </FavoritesProvider></FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
+  </PreviewLayerProvider></FavoritesProvider></FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
 }
 
 function TrashDialog({ onClose }: { onClose(): void }) {
@@ -189,7 +217,7 @@ function TrashDialog({ onClose }: { onClose(): void }) {
   </div></div>
 }
 
-function Navbar({ onOpenAccount, onOpenCollection }: { onOpenAccount(): void; onOpenCollection(kind: CollectionKind): void }) {
+function Navbar({ onOpenAccount, onOpenCollection, accountOpen, collection }: { onOpenAccount(): void; onOpenCollection(kind: CollectionKind): void; accountOpen: boolean; collection: CollectionKind | null }) {
   const session = useSession()
   const location = useLocation()
   const [loggingOut, setLoggingOut] = useState(false)
@@ -302,7 +330,7 @@ function Navbar({ onOpenAccount, onOpenCollection }: { onOpenAccount(): void; on
   return (
     <>
     <header className="topbar">
-      <Link className="brand" to="/files" aria-label="HomeCloud"><span className="brand-mark"><Icon name="cloud" /><HolidayLogoDecorAuto /></span><span>HomeCloud</span></Link>
+      <Link className="brand" to={HUB_PATH} aria-label="HomeCloud"><span className="brand-mark"><Icon name="cloud" /><HolidayLogoDecorAuto /></span><span>HomeCloud</span></Link>
       <div className="spotlight-launcher-slot">
         <button
           className="global-search-launcher button button--ghost"
@@ -319,13 +347,16 @@ function Navbar({ onOpenAccount, onOpenCollection }: { onOpenAccount(): void; on
         </button>
       </div>
       <div className="account-area">
-        <button className="button button--ghost favorites-nav liquid-topbar-button liquid-topbar-favorites" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} type="button" aria-haspopup="dialog" onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("favorites") }}><Icon name="star" /><span className="liquid-topbar-label" aria-hidden="true">Избранное</span></button>
-        <button className="button button--ghost liquid-topbar-button liquid-topbar-activity" aria-label="Недавние и история" aria-current={location.pathname === "/files/activity" ? "page" : undefined} type="button" aria-haspopup="dialog" onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("activity") }}><Icon name="clock"/><span className="liquid-topbar-label" aria-hidden="true">Активность</span></button>
+        <button className="button button--ghost favorites-nav liquid-topbar-button liquid-topbar-favorites" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} type="button" aria-haspopup="dialog" aria-expanded={collection === "favorites"} onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("favorites") }}><Icon name="star" /><span className="liquid-topbar-label" aria-hidden="true">Избранное</span></button>
+        <button className="button button--ghost liquid-topbar-button liquid-topbar-activity" aria-label="Недавние и история" aria-current={location.pathname === "/files/activity" ? "page" : undefined} type="button" aria-haspopup="dialog" aria-expanded={collection === "activity"} onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("activity") }}><Icon name="clock"/><span className="liquid-topbar-label" aria-hidden="true">Активность</span></button>
+        <TransferLauncher expanded={collection === "transfers"} onOpen={() => { closeSearch(); onOpenCollection("transfers") }} />
         {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button
             aria-label={`Открыть аккаунт: ${session.user.name}`}
             className="button button--ghost liquid-topbar-button liquid-topbar-account"
+            aria-haspopup="dialog"
+            aria-expanded={accountOpen}
             onClick={(event) => {
               event.currentTarget.focus()
               onOpenAccount()

@@ -109,6 +109,42 @@ class AppendObservationTests(unittest.TestCase):
         for options in ({'approved':True},{'incomplete':True},{'changed':True},{'malformed':True}):
             with self.subTest(options=options):self.exercise(**options)
 
+class CaptureCapabilityTests(unittest.TestCase):
+    def exercise(self, *, changed=False, incomplete=False, bad_result=False, foreign=False):
+        import hashlib
+        raw=json.dumps({'version':3,'serverDurability':'operator-confirmed-sync','exportIsolation':'operator-confirmed-no-alias','sources':[SOURCE]}).encode()
+        profile=Path('/etc/homecloud/external-libraries-nfs-append.json')
+        pair=dict(PAIR,reader=None) if incomplete else PAIR
+        root='19 1 8:1 / / rw,relatime - ext4 /dev/fixture rw\n'
+        output=b'NFS_CAPTURE_PROBE_OK\n' if not bad_result else b'NFS_APPEND_PROBE_OK\n'
+        with (patch.object(p.os,'geteuid',return_value=0),patch.object(p.platform,'system',return_value='Linux'),
+              patch.object(p,'_ext_read_profile',side_effect=[raw,b'changed' if changed else raw]),
+              patch.object(p,'_ext_mountinfo',return_value=root),
+              patch.object(p,'_ext_append_mount_pair',return_value=pair),
+              patch.object(p,'_ext_locked_nfs_child',return_value=(output,0)) as run):
+            if changed or incomplete or bad_result or foreign:
+                with self.assertRaises(ValueError):p.observe_nfs_capture_capability(profile,'foreign' if foreign else 'nas')
+                self.assertEqual(run.call_count,0 if incomplete or foreign else 1)
+            else:
+                result=p.observe_nfs_capture_capability(profile,'nas')
+                self.assertEqual(result,{'format':'homecloud-nfs-capture-capability-v1','profileSha256':hashlib.sha256(raw).hexdigest(),
+                    'sourceIdentity':p._ext_append_identity(SOURCE),'allocation':'native-fallocate-statx-v1'})
+                self.assertEqual(run.call_args.args[0],profile.parent/'external-nfs-probe.lock')
+                self.assertEqual(run.call_args.args[1],p._EXT_CAPTURE_PROBE_PROGRAM)
+                self.assertEqual(run.call_args.args[2]['physicalMounts'],PAIR)
+                self.assertEqual(run.call_args.args[2]['source'],SOURCE)
+    def test_exact_explicit_capability(self):self.exercise()
+    def test_invalid_or_changed_authority_refused(self):
+        for options in ({'changed':True},{'incomplete':True},{'bad_result':True},{'foreign':True}):
+            with self.subTest(options=options):self.exercise(**options)
+    def test_no_alternate_or_mounted_profile(self):
+        root='19 1 8:1 / / rw,relatime - ext4 /dev/fixture rw\n'
+        for path,table in ((Path('/etc/alternate/external-libraries-nfs-append.json'),root),
+                           (Path('/etc/homecloud/external-libraries-nfs-append.json'),root+'20 19 8:1 /other /etc/homecloud/external-libraries-nfs-append.json rw - ext4 /dev/fixture rw\n')):
+            with self.subTest(path=path,table=table),patch.object(p.os,'geteuid',return_value=0),patch.object(p.platform,'system',return_value='Linux'),patch.object(p,'_ext_mountinfo',return_value=table),patch.object(p,'_ext_read_profile') as read,patch.object(p,'_ext_locked_nfs_child') as run:
+                with self.assertRaises(ValueError):p.observe_nfs_capture_capability(path,'nas')
+                read.assert_not_called();run.assert_not_called()
+
 class AppendChildScopeTests(unittest.TestCase):
     def namespace(self):
         ns={'__name__':'synthetic-host-child'}

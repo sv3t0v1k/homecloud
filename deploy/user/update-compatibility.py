@@ -383,11 +383,14 @@ def without_qualified_append_external(project, external_backend, append_writer):
     """Strip the exact signed v3 paired projection and auxiliary worker only."""
     import copy
     import json
+    import hashlib
     code='NFS_APPEND_COMPOSE_CONTRACT_CHANGED'
     role='nfs-append-writer'
     reader_key='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
     writer_key='HOMECLOUD_NFS_APPEND_WRITER_SOURCES'
     enable_key='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED'
+    capture_reader_key='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_CAPTURE_SOURCES'
+    capture_writer_key='HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES'
     require(type(project) is dict and type(external_backend) is dict
             and set(external_backend)=={'environment','volumes'} and type(append_writer) is dict,code)
     env=external_backend['environment'];require(type(env) is dict,code)
@@ -410,6 +413,18 @@ def without_qualified_append_external(project, external_backend, append_writer):
               'restart':'unless-stopped','platform':'linux/amd64','init':True,'cpus':1.0,'mem_limit':'256m','memswap_limit':'256m','pids_limit':32,
               'healthcheck':{'test':['CMD','/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-health.js'],'interval':'5s','timeout':'3s','retries':5},
               'environment':{writer_key:raw},'volumes':write_mounts}
+    # New capture data is optional and MUST be the canonical descriptor of
+    # this very paired v3 source in both roles; no independent boolean flag.
+    capture_raw=env.get(capture_reader_key)
+    if capture_reader_key in env:
+        fields=('version','kind','key','server','exportPath','filesystemRoot','minor','security',
+                'rootHandleSha256','markerHandleSha256','markerSha256','stagingHandleSha256','uploadDirectory','uploadHandleSha256')
+        handles=('rootHandleSha256','markerHandleSha256','markerSha256','stagingHandleSha256','uploadHandleSha256')
+        require(set(source)==set(fields) and all(type(source[k]) is str and re.fullmatch(r'[a-f0-9]{64}',source[k]) for k in handles),code)
+        identity='nfs-append-v1:'+hashlib.sha256(json.dumps(['nfs-append-v1']+[source[k] for k in fields]+['.homecloud-nfs-staging',1001,65533],separators=(',',':'),ensure_ascii=False).encode('utf-8')).hexdigest()
+        descriptor={'protocol':'append-resumable-v1','sourceIdentity':identity,**{k:source[k] for k in handles}}
+        require(capture_raw==json.dumps([descriptor],sort_keys=True,separators=(',',':'),ensure_ascii=True),code)
+        expected['environment'][capture_writer_key]=capture_raw
     require(append_writer==expected and type(external_backend['volumes']) is list
             and all(external_backend['volumes'].count(m)==1 for m in read_mounts),code)
     clean=copy.deepcopy(project);services=clean.get('services')
@@ -425,8 +440,10 @@ def without_qualified_append_external(project, external_backend, append_writer):
     actual_env=backend.get('environment');actual_mounts=backend.get('volumes')
     require(type(actual_env) is dict and actual_env.get(reader_key)==raw and actual_env.get(enable_key)=='1'
             and type(actual_mounts) is list and all(actual_mounts.count(m)==1 for m in read_mounts),code)
+    if capture_reader_key in env:
+        require(actual_env.get(capture_reader_key)==capture_raw,code);del actual_env[capture_reader_key]
     del actual_env[reader_key];del actual_env[enable_key];backend['volumes']=[m for m in actual_mounts if m not in read_mounts]
-    legacy_env={k:v for k,v in env.items() if k not in (reader_key,enable_key)}
+    legacy_env={k:v for k,v in env.items() if k not in (reader_key,enable_key,capture_reader_key)}
     legacy_volumes=[m for m in external_backend['volumes'] if m not in read_mounts]
     if legacy_env=={'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':''} and not legacy_volumes:
         require(all(actual_env.get(k)==v for k,v in legacy_env.items()),code)
@@ -453,7 +470,7 @@ def without_qualified_external(project, external_backend):
     key_pattern = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 
     def external_env(key):
-        return key.startswith(('HOMECLOUD_EXTERNAL_LIBRARY_', 'HOMECLOUD_EXTERNAL_LINK_')) or key == 'HOMECLOUD_NFS_APPEND_WRITER_SOURCES'
+        return key.startswith(('HOMECLOUD_EXTERNAL_LIBRARY_', 'HOMECLOUD_EXTERNAL_LINK_')) or key in ('HOMECLOUD_NFS_APPEND_WRITER_SOURCES','HOMECLOUD_NFS_APPEND_CAPTURE_WRITER_SOURCES')
 
     def mount(origin, target, readonly):
         return {'type': 'bind', 'source': origin, 'target': target,

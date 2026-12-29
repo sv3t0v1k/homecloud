@@ -3,6 +3,7 @@ import { apiRequest } from '../api/client'
 import { tokenStorage } from '../auth/tokenStorage'
 import { formatBytes, storagePercent } from '../ui/formatBytes'
 import './storage-diagnostics.css'
+import { StorageHistoryPanel } from './StorageHistoryPanel'
 
 type VolumeState='online'|'read-only'|'unavailable'|'unverified'|'not-configured'
 type Volume={state:VolumeState;totalBytes:string|null;usedBytes:string|null;availableBytes:string|null;observedAt:string|null}
@@ -80,7 +81,7 @@ export function StorageDiagnosticsSection(){
       <article className="storage-diagnostic-card"><h4>Операции в работе</h4>{snapshot.transfers?<dl className="storage-diagnostic-list">{([['Загрузки (резервы)',snapshot.transfers.personal],['Финализация SSD',snapshot.transfers.finalizing],['Внешние загрузки',snapshot.transfers.external],['Запись NFS',snapshot.transfers.nfs]] as const).map(([label,count])=><div key={label}><dt>{label}</dt><dd>{count}</dd></div>)}</dl>:<p>Сведения об операциях недоступны</p>}<p className="storage-diagnostic-note">Состояния могут пересекаться; это не количество подключённых пользователей.</p></article>
       <article className="storage-diagnostic-card"><h4>Внешние хранилища</h4><dl className="storage-diagnostic-list"><div><dt>Локальные источники</dt><dd>{snapshot.nas.localConfigured}</dd></div><div><dt>NAS / NFS</dt><dd>{snapshot.nas.nasConfigured}</dd></div><div><dt>Только чтение</dt><dd>{snapshot.nas.readOnly}</dd></div><div><dt>Разрешено добавление (настроено)</dt><dd>{snapshot.nas.appendConfigured}</dd></div></dl>{snapshot.nas.nasConfigured>0?<><div className="storage-diagnostic-statuses"><span data-state="online">{snapshot.nas.available} · подтверждено</span><span data-state="unavailable">{snapshot.nas.unavailable} · проверка не прошла</span><span data-state="unverified">{snapshot.nas.unknown} · нет свежей проверки</span></div><p className="storage-diagnostic-note">Последние штатные проверки чтения не старше {snapshot.nas.freshnessSeconds/60} мин. Страница не опрашивает NAS; разрешение записи не означает проверку writer.</p></>:<p>NAS не настроен.</p>}</article>
       <article className="storage-diagnostic-card"><h4>Недавние ошибки передачи</h4><p className="storage-diagnostic-note">За {snapshot.telemetry.errorWindowSeconds} с; учтённые сервером категории HTTP-ошибок передачи, не полный журнал сетевых отказов и не диагноз диска.</p><dl className="storage-diagnostic-list">{reasonKeys.map(key=><div key={key}><dt>{reasons[key]}</dt><dd>{snapshot.telemetry.errors[key]}</dd></div>)}</dl></article>
-      <p className="storage-diagnostic-note">Обновлено: {new Date(snapshot.sampledAt).toLocaleTimeString('ru-RU')} · автоматически раз в 10 с</p>
+      <StorageHistoryPanel/><p className="storage-diagnostic-note">Обновлено: {new Date(snapshot.sampledAt).toLocaleTimeString('ru-RU')} · автоматически раз в 10 с</p>
     </>:null}
   </section>
 }
