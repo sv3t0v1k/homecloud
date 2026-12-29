@@ -1,6 +1,8 @@
 # HomeCloud — единый roadmap
 
-## Актуальная линия 1.x — 29 декабря 2026
+## Актуальная линия 1.x — 30 декабря 2026
+
+- Кандидат 1.1.4: исправления корзины, восстановления, SSD и центра передач; подписанный TEST и все 10 native recovery сценариев прошли. RELEASE готовится, PROD остаётся 1.1.3. [Заметки 1.1.4](releases/1.1.4.md).
 
 - Подписанный RELEASE [1.1.3](https://github.com/sv3t0v1k/homecloud/releases/tag/v1.1.3), [CI 52464833574](https://github.com/sv3t0v1k/homecloud/actions/runs/52464833574): 15/15 заданий, Ed25519, 168 хэшей источников, 64 миграции, пять квалифицированных ролей. Коммит `af4fc93a930b4c88be1dab2cfaf4a10d66c7956d`, manifest `7b2e58fc9e0c6e7f16810bfc22c7ddac25da63cac07c53ef71e64f7f4a358c13`; [подписанный каталог](https://github.com/sv3t0v1k/homecloud/actions/runs/52481253299).
 - Подписанный TEST: `bb55148ced0c5b37505d6f5a76c78abfca2774d6`, [CI 52438047740](https://github.com/sv3t0v1k/homecloud/actions/runs/52438047740), manifest `1b1ce4a2d082008ad6d1a2ed6091fce68558b1d4df8494eb584324c356564f8b`, 175 хэшей источников, 64 миграции. Установлен штатно 29.12.2026 в 13:33 (UTC+10); шесть здоровых сервисов и отдельный ingress, контрольные показатели базы, файлов и NAS совпали. [Заметки 1.1.3](releases/1.1.3.md).
