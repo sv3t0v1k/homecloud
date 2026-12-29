@@ -126,6 +126,30 @@ describe('authentication UX', () => {
     expect(document.querySelector<HTMLElement>('.app-frame')?.inert).toBe(false)
   })
 
+  it('keeps the single transfer launcher in the header on compact screens and after resize', async () => {
+    const listeners = new Set<(event: { matches: boolean }) => void>()
+    const media = { matches: true, addEventListener: (_: string, callback: (event: { matches: boolean }) => void) => listeners.add(callback), removeEventListener: (_: string, callback: (event: { matches: boolean }) => void) => listeners.delete(callback) }
+    const original = window.matchMedia
+    window.matchMedia = (query: string) => ({ ...media, matches: query === '(max-width: 900px)' && media.matches }) as unknown as MediaQueryList
+    try {
+      tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+      sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+      apiClient.defaults.adapter = async config => config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+      renderApp('/files')
+      const opener = await screen.findByRole('button', { name: 'Передачи' })
+      expect(opener.closest('.topbar')).not.toBeNull()
+      expect(opener.closest('.workspace-dock')).toBeNull()
+      expect(screen.getAllByRole('button', { name: 'Передачи' })).toHaveLength(1)
+      const user = userEvent.setup()
+      await user.click(opener)
+      expect(screen.getByRole('dialog', { name: 'Центр передач' })).toBeVisible()
+      await act(async () => { media.matches = false; listeners.forEach(callback => callback({ matches: false })) })
+      expect(screen.getByRole('button', { name: 'Передачи', hidden: true })).toBe(opener)
+      await user.keyboard('{Escape}')
+      expect(opener).toHaveFocus()
+    } finally { window.matchMedia = original }
+  })
+
   it('keeps the activity modal open while its object menu and preview are dismissed', async () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })

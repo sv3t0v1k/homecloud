@@ -1107,3 +1107,17 @@ and (min-width: 741px) {
   .ux-v2 .topbar .brand > span:last-child {display:none;}
   .ux-v2 .topbar .account-area {gap:4px;}
 }
+
+/* Seven header controls remain reachable in one row on the narrowest phones.
+   Keep the 44px standard from 360px upwards and compact only below that. */
+@media (max-width: 359px) {
+  .ux-v2 .topbar { --header-compact-control: 40px; padding-inline: 5px; gap: 2px; }
+  .ux-v2 .topbar .brand { flex-basis: var(--header-compact-control); min-width: var(--header-compact-control); min-height: var(--header-compact-control); }
+  .ux-v2 .topbar .account-area { gap: 2px; }
+  .ux-v2 .topbar .account-area > .liquid-topbar-button,
+  .ux-v2 .spotlight-launcher-slot > .global-search-launcher {
+    inline-size: var(--header-compact-control); min-inline-size: var(--header-compact-control);
+    block-size: var(--header-compact-control); min-block-size: var(--header-compact-control);
+  }
+  .ux-v2 .spotlight-launcher-slot { flex: 0 0 var(--header-compact-control); }
+}
