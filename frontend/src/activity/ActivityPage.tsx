@@ -1,3 +1,4 @@
+import { PERSONAL_PATH } from '../workspace/workspacePaths'
 import { CollectionDialog } from '../ui/CollectionDialog'
 import { useEffect, useRef, useState } from 'react'
 import { Link,useNavigate } from 'react-router-dom'
@@ -57,7 +58,7 @@ export function ActivityPage({onClose}:{onClose?:()=>void} = {}){
     if(ownerLost)return
     const id=item.isFolder?item.folderId:item.parentId
     onClose?.()
-    navigate(id?'/files/folders/'+id:'/files',item.isFolder?undefined:{state:{target:{kind:'file',id:item.fileId}}})
+    navigate(id?'/files/folders/'+id:PERSONAL_PATH,item.isFolder?undefined:{state:{target:{kind:'file',id:item.fileId}}})
   }
   function open(item:ActivityItem){
     if(ownerLost)return
@@ -73,7 +74,7 @@ export function ActivityPage({onClose}:{onClose?:()=>void} = {}){
   }
   const refreshButton = <button className={onClose ? "icon-button collection-refresh" : "button button--ghost activity-refresh"} aria-label="Обновить активность" title="Обновить активность" type="button" onClick={refresh} disabled={ownerLost||(!result&&!error)}><Icon name="refresh"/></button>
   const content = <section className="files-page activity-page" aria-labelledby={onClose ? undefined : "activity-heading"}>
-    {!onClose && <nav className="breadcrumbs" aria-label="Путь"><Link className="text-link" to="/files">Мои файлы</Link><span aria-hidden="true"> / </span><span aria-current="page">Активность</span></nav>}
+    {!onClose && <nav className="breadcrumbs" aria-label="Путь"><Link className="text-link" to={PERSONAL_PATH}>Мои файлы</Link><span aria-hidden="true"> / </span><span aria-current="page">Активность</span></nav>}
     {!onClose && <header className="files-page-header"><div className="page-heading"><h2 id="activity-heading">Активность</h2></div>{refreshButton}</header>}
     <div className="activity-tabs" role="group" aria-label="Раздел активности">
       <button type="button" aria-pressed={tab==='recent'} onClick={()=>changeTab('recent')}>Недавние</button>
@@ -83,7 +84,7 @@ export function ActivityPage({onClose}:{onClose?:()=>void} = {}){
     {!result&&!error&&!ownerLost?<p role="status">Загружаем активность…</p>:null}
     {error?<p role="alert" className="inline-alert">Не удалось загрузить активность. Проверьте соединение и обновите список.</p>:null}
     {ownerLost?<p role="status">Сессия изменилась.</p>:null}
-    {result&&!result.items.length?<div className="empty-state"><Icon name="clock"/><h3>{tab==='recent'?'Недавних просмотров пока нет':'История пока пуста'}</h3><>{onClose ? <button className="text-link" type="button" onClick={onClose}>К моим файлам</button> : <Link className="text-link" to="/files">К моим файлам</Link>}</></div>:null}
+    {result&&!result.items.length?<div className="empty-state"><Icon name="clock"/><h3>{tab==='recent'?'Недавних просмотров пока нет':'История пока пуста'}</h3><>{onClose ? <button className="text-link" type="button" onClick={onClose}>К моим файлам</button> : <Link className="text-link" to={PERSONAL_PATH}>К моим файлам</Link>}</></div>:null}
     {result?.items.length?<ul className="activity-list" aria-label={tab==='recent'?'Недавние просмотры':'История действий'}>
       {result.items.map(item=><li className="directory-row activity-row" key={item.id}>
         <FileFormatIcon name={item.name} mimeType={item.mimeType} isFolder={item.isFolder}/>

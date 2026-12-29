@@ -20,6 +20,7 @@ import { ActionMenu } from '../ui/ActionMenu'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { Link, useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom'
 import { WorkspaceDirectoryToolbar, WorkspaceEmptyState, WorkspaceNameFilter, WorkspacePageHeader } from '../workspace/WorkspaceSectionChrome'
+import { PERSONAL_PATH } from '../workspace/workspacePaths'
 
 import { ApiError } from '../api/errors'
 import { DestinationBranch } from './DestinationBranch'
@@ -198,12 +199,12 @@ function FileWorkspaceScope({ children }: { children: ReactNode }) {
   </FileWorkspaceContext.Provider>
 }
 
-export function FileBrowserPage({ revision = 0, rootContent }: { revision?: number; rootContent?: ReactNode }) {
+export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
   const workspace = useContext(FileWorkspaceContext)
   if (!workspace) {
-    return <FileWorkspaceProvider><FileBrowserContent revision={revision} rootContent={rootContent} /></FileWorkspaceProvider>
+    return <FileWorkspaceProvider><FileBrowserContent revision={revision} /></FileWorkspaceProvider>
   }
-  return <FileBrowserContent revision={revision} rootContent={rootContent} />
+  return <FileBrowserContent revision={revision} />
 }
 
 function useTreeRecoveryScope(queue: UploadQueue, destination: number | null | undefined) {
@@ -218,7 +219,7 @@ function useTreeRecoveryScope(queue: UploadQueue, destination: number | null | u
   return () => scope.active
 }
 
-function FileBrowserContent({ revision, rootContent }: { revision: number; rootContent?: ReactNode }) {
+function FileBrowserContent({ revision }: { revision: number }) {
   const { undoRevision } = useFileWorkspace()
   const workspaceMode = Boolean(useOutletContext<{hubMode?:boolean} | null>()?.hubMode)
   const { folderId: folderIdParam } = useParams()
@@ -402,7 +403,6 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
             parentId={folderId ?? undefined}
           />
         ) : null}/>
-      {folderIdParam === undefined ? rootContent : null}
       {page.status === 'loading' ? (
         <div aria-live="polite" className="directory-loading" role="status"><p className="sr-only">Загрузка файлов…</p>{[1, 2, 3, 4].map((row) => <div aria-hidden="true" className="skeleton-row" key={row}><span className="skeleton-icon" /><span className="skeleton-line" /><span className="skeleton-line skeleton-short" /></div>)}</div>
       ) : null}
@@ -411,7 +411,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
           <p className="error-text">{page.message}</p>
           <div className="state-actions">
             <button className="text-link" onClick={() => setReloadKey((key) => key + 1)} type="button">Повторить</button>
-            <Link className="text-link" to="/files">К моим файлам</Link>
+            <Link className="text-link" to={PERSONAL_PATH}>К моим файлам</Link>
           </div>
         </div>
       ) : null}
@@ -452,7 +452,7 @@ function DirectoryAccessState({ message }: { message: string }) {
   return (
     <div className="empty-state" role="alert">
       <p className="muted">{message}</p>
-      <Link className="text-link" to="/files">К моим файлам</Link>
+      <Link className="text-link" to={PERSONAL_PATH}>К моим файлам</Link>
     </div>
   )
 }
@@ -508,7 +508,7 @@ function Breadcrumbs({ crumbs, onChanged, dropLock }: {
         <li
           className={itemsDrop.dropKey === rootKey ? 'is-drop-target' : undefined}
           {...(crumbs.length > 0 ? itemsDrop.targetHandlers(rootKey, null) : {})}
-        >{crumbs.length === 0 ? <span aria-current="page">Мои файлы</span> : <Link className="text-link" to="/files">Мои файлы</Link>}</li>
+        >{crumbs.length === 0 ? <span aria-current="page">Мои файлы</span> : <Link className="text-link" to={PERSONAL_PATH}>Мои файлы</Link>}</li>
         {collapsible ? <li className="breadcrumb-ellipsis"><button type="button" className="icon-button" aria-label={expanded ? 'Свернуть путь' : 'Показать весь путь'} aria-expanded={expanded} aria-controls="directory-path" onClick={() => setExpanded(!expanded)}><Icon name="more" /></button></li> : null}
         {crumbs.map((crumb, index) => {
           const current = index === crumbs.length - 1

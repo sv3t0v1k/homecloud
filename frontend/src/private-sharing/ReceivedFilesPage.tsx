@@ -1,3 +1,4 @@
+import { PERSONAL_PATH } from '../workspace/workspacePaths'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Link, useNavigate, useOutletContext, useParams } from 'react-router-dom'
 import { WorkspaceDirectoryToolbar, WorkspaceEmptyState, WorkspaceNameFilter, WorkspacePageHeader, WorkspaceRefreshButton } from '../workspace/WorkspaceSectionChrome'
@@ -14,7 +15,6 @@ import './private-sharing.css'
 
 const ROOT='/files/received'
 const destination=(item:PrivateShareItem)=>`${ROOT}/${item.id}/${item.folderId}`
-export function ReceivedShelf(){return <section className="external-library-shelf private-received-shelf" aria-label="Доступно мне"><Link className="library-mount private-received-mount" to={ROOT}><span className="file-icon library-mount__icon"><Icon name="user"/></span><span className="library-mount__copy"><span className="library-mount__name">Доступно мне</span><small className="library-mount__mode">Личные доступы</small></span><Icon name="chevron"/></Link></section>}
 export function ReceivedFilesPage(){
   const initial=useRef(tokenStorage.getOwnerGeneration()).current
   const generation=useSyncExternalStore(tokenStorage.onOwnerChange,tokenStorage.getOwnerGeneration)
@@ -62,7 +62,7 @@ function ReceivedDirectory({owner,grantId,folderId}:{owner:number;grantId?:strin
   const clearFilter=<button className="text-link" type="button" onClick={()=>setQuery('')}>Сбросить фильтр</button>
   return <section className="files-page private-received-page workspace-section-page" aria-labelledby="received-heading">
     {grantId||!workspaceMode?<nav className="breadcrumbs" aria-label="Путь к доступным файлам"><ol>
-      {!workspaceMode?<li><Link className="text-link" to="/files">Мои файлы</Link></li>:null}
+      {!workspaceMode?<li><Link className="text-link" to={PERSONAL_PATH}>Мои файлы</Link></li>:null}
       <li>{!workspaceMode?<Icon name="chevron"/>:null}{grantId?<Link className="text-link" to={ROOT}>Доступно мне</Link>:<span aria-current="page">Доступно мне</span>}</li>
       {grantId&&<li><Icon name="chevron"/><span aria-current="page">{currentFolder?.name??'Папка'}</span></li>}
     </ol></nav>:null}

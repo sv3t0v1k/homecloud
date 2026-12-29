@@ -81,7 +81,7 @@ describe('authentication UX', () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
     apiClient.defaults.adapter = async config => config.url?.startsWith('/activity/') ? response(config, { success: true, data: { items: [], hasMore: false } }) : config.url === '/favorites' || config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     const opener = await screen.findByRole('button', { name: launcher })
     const workspace = document.querySelector('.workspace > .files-page') ?? document.querySelector('.workspace')
@@ -105,7 +105,7 @@ describe('authentication UX', () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
     apiClient.defaults.adapter = async config => config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     const opener = await screen.findByRole('button', { name: 'Передачи' })
     const workspace = document.querySelector('.workspace')
@@ -135,7 +135,7 @@ describe('authentication UX', () => {
       tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
       sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
       apiClient.defaults.adapter = async config => config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
-      renderApp('/files')
+      renderApp('/files/personal')
       const opener = await screen.findByRole('button', { name: 'Передачи' })
       expect(opener.closest('.topbar')).not.toBeNull()
       expect(opener.closest('.workspace-dock')).toBeNull()
@@ -155,7 +155,7 @@ describe('authentication UX', () => {
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
     const item = { id: '1', fileId: 7, name: 'Report.txt', size: '15', mimeType: 'text/plain', updatedAt: '2026-12-27T00:00:00Z', occurredAt: '2026-12-27T00:00:00Z' }
     apiClient.defaults.adapter = async config => config.url?.startsWith('/activity/') ? response(config, { success: true, data: { items: [item], hasMore: false } }) : config.url === '/favorites' || config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     const opener = await screen.findByRole('button', { name: 'Недавние и история' })
     await user.click(opener)
@@ -186,7 +186,7 @@ describe('authentication UX', () => {
     sessionClient.defaults.adapter = async config => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
     const item = {key:'f-7',source:'owner',kind:'file',fileId:7,name:'Report.txt',size:'15',mimeType:'text/plain',updatedAt:'2026-12-27T00:00:00Z'}
     apiClient.defaults.adapter = async config => config.url === '/favorites' ? response(config,{success:true,data:[item]}) : config.url === '/uploads/sessions' || isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button',{name:'Избранное'}))
     const dialog=screen.getByRole('dialog',{name:'Избранное'})
@@ -210,17 +210,17 @@ describe('authentication UX', () => {
     const grantId='c0d0e0f0-1234-4abc-8def-123456789abc',stamp='2026-12-28T00:00:00Z'
     const row={id:grantId,ownerName:'Владелец',fileId:12,folderId:34,name:'Проект',isFolder:true,mimeType:null,size:'0',createdAt:stamp,updatedAt:stamp,revokedAt:null,canPreview:false}
     apiClient.defaults.adapter=async config=>config.url==='/private-shares/incoming'?response(config,{success:true,data:{items:[row],nextCursor:null}}):config.url===`/private-shares/${grantId}/children`?response(config,{success:true,data:{items:[],nextCursor:null,currentFolder:row,parentFolderId:null}}):isDirectoryRequest(config.url)?emptyDirectoryResponse(config):userResponse(config)
-    renderApp('/files')
+    renderApp('/files/home')
     const user=userEvent.setup()
     expect(await screen.findByRole('button',{name:'Открыть корзину'})).toBeVisible()
-    await user.click(screen.getByRole('link',{name:/Доступно мне/}))
+    await user.click(await screen.findByRole('link',{name:/Доступно мне/}))
     await screen.findByRole('button',{name:'Открыть папку: Проект'})
     expect(screen.queryByRole('button',{name:'Открыть корзину'})).not.toBeInTheDocument()
     expect(screen.getByRole('button',{name:'Передачи'})).toBeVisible()
     await user.click(screen.getByRole('button',{name:'Открыть папку: Проект'}))
     await screen.findByText('В папке нет доступных файлов.')
     expect(screen.queryByRole('button',{name:'Открыть корзину'})).not.toBeInTheDocument()
-    await user.click(screen.getByRole('link',{name:'Мои файлы'}))
+    await user.click(screen.getByRole('link',{name:'Хранилище'}))
     expect(await screen.findByRole('button',{name:'Открыть корзину'})).toBeVisible()
   })
 
@@ -228,7 +228,7 @@ describe('authentication UX', () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
     apiClient.defaults.adapter = async (config) => config.url === '/files/trash' ? response(config, { success: true, data: { files: [], folders: [] } }) : isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     const opener = await screen.findByRole('button', { name: 'Открыть корзину' })
     expect(opener.querySelector('.trash-launcher-tooltip')).toHaveAttribute('aria-hidden', 'true')
@@ -265,7 +265,7 @@ describe('authentication UX', () => {
       }
       return isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
     }
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     const opener = await screen.findByRole('button', { name: 'Открыть корзину' })
     await user.click(opener)
@@ -303,7 +303,7 @@ describe('authentication UX', () => {
       }
       return isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
     }
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'Открыть корзину' }))
     await user.click(await screen.findByRole('button', { name: 'Очистить корзину' }))
@@ -320,7 +320,7 @@ describe('authentication UX', () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
     apiClient.defaults.adapter = async (config) => config.url === '/files/trash' ? response(config, { success: true, data: { files: [{ id: 4, name: 'old.txt', deletedAt: null, trashGeneration: 'generation', originalParentPath: [] }], folders: [], snapshotToken: 'snapshot' } }) : isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'Открыть корзину' }))
     const remove = await screen.findByRole('button', { name: 'Удалить old.txt навсегда' })
@@ -371,7 +371,7 @@ describe('authentication UX', () => {
       if (config.url === '/files/storage-info') return response(config, { success: true, data: { storageUsed: '25', storageQuota: '1000', fileCount: 1, folderCount: 0 } })
       return isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
     }
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     const account = await screen.findByRole('button', { name: 'Открыть аккаунт: Owner' })
     // Safari pointer clicks do not natively focus buttons.
@@ -402,7 +402,7 @@ describe('authentication UX', () => {
   beforeEach(() => tokenStorage.clear())
   afterEach(cleanup)
 
-  it('opens an allowed library directly from My Files and hides the old launcher and admin tools', async () => {
+  it('opens an allowed library from the dedicated hub section and hides the old launcher and admin tools', async () => {
     tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
     sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
     const requests: string[] = []
@@ -418,16 +418,18 @@ describe('authentication UX', () => {
       } })
       return isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
     }
-    renderApp('/files')
+    renderApp('/files/home')
     const user = userEvent.setup()
-    expect(await screen.findByRole('heading', { name: 'Мои файлы' })).toBeVisible()
+    expect(await screen.findByRole('region', { name: 'Хранилище' })).toBeVisible()
+    await user.click(await screen.findByRole('link', { name: /Библиотеки/ }))
+    expect(await screen.findByRole('heading', { name: 'Библиотеки' })).toBeVisible()
     expect(await screen.findByText('Диск недоступен')).toBeVisible()
     expect(screen.queryByRole('link', { name: 'Офлайн архив' })).toBeNull()
     expect(screen.queryByRole('link', { name: 'Внешние библиотеки' })).toBeNull()
     await user.click(screen.getByRole('link', { name: 'Семейный архив' }))
     expect(await screen.findByRole('button', { name: 'Фото' })).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Настроить библиотеки' })).toBeNull()
-    await user.click(screen.getByRole('link', { name: 'Мои файлы' }))
+    await user.click(screen.getByRole('link', { name: 'Библиотеки' }))
     expect(await screen.findByRole('link', { name: 'Семейный архив' })).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Открыть аккаунт: Owner' }))
     expect(screen.queryByRole('button', { name: 'Внешние библиотеки' })).toBeNull()
@@ -559,7 +561,7 @@ describe('authentication UX', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
 
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'Выйти' }))
 
@@ -588,7 +590,7 @@ describe('authentication UX', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
 
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'Выйти' }))
 
@@ -606,7 +608,7 @@ describe('authentication UX', () => {
     apiClient.defaults.adapter = async (config) =>
       isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
 
-    renderApp('/files')
+    renderApp('/files/personal')
     expect(await screen.findByRole('heading', { name: 'Мои файлы' })).toBeInTheDocument()
 
     act(() => publishSessionExpired())
@@ -637,7 +639,7 @@ describe('authentication UX', () => {
       throw new Error(`Unexpected request: ${config.url}`)
     }
 
-    renderApp('/files')
+    renderApp('/files/personal')
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'Добавить' }))
     await user.click(screen.getByRole('menuitem', { name: 'Новая папка' }))
@@ -657,7 +659,7 @@ describe('not found page', () => {
     renderApp('/definitely-not-a-route')
     expect(screen.getByRole('heading', { name: 'Страница не найдена' })).toBeInTheDocument()
     expect(screen.getByText(/Такого адреса в HomeCloud нет/)).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'К моим файлам' })).toHaveAttribute('href', '/files')
+    expect(screen.getByRole('link', { name: 'К моим файлам' })).toHaveAttribute('href', '/files/personal')
     expect(document.querySelector('.not-found-page .empty-state svg')).toBeInTheDocument()
   })
 })

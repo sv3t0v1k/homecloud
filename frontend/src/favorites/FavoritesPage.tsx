@@ -1,3 +1,4 @@
+import { PERSONAL_PATH } from '../workspace/workspacePaths'
 import { CollectionDialog } from '../ui/CollectionDialog'
 import { useEffect, useRef, useState, type MouseEvent, type KeyboardEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
@@ -23,7 +24,7 @@ function canOpen(item: Favorite) {
 function directory(item: Favorite) {
   if (item.source === 'owner') {
     const id = item.kind === 'folder' ? item.folderId : item.parentId
-    return id ? `/files/folders/${id}` : '/files'
+    return id ? `/files/folders/${id}` : PERSONAL_PATH
   }
   const key = item.kind === 'folder' ? item.nodeId : item.parentNodeId
   return `/files/libraries/${item.libraryId}${key ? '?folder=' + encodeURIComponent(key) : ''}`
@@ -83,11 +84,11 @@ export function FavoritesPage({onClose}:{onClose?:()=>void} = {}) {
   }
   const refreshButton = <button className={onClose ? "icon-button collection-refresh" : "button button--ghost"} aria-label={onClose ? "Обновить избранное" : undefined} title="Обновить избранное" type="button" onClick={()=>void refresh?.()}><Icon name="refresh" />{!onClose && "Обновить"}</button>
   const content = <section className="files-page favorites-page" aria-labelledby={onClose ? undefined : "favorites-heading"}>
-    {!onClose && <nav className="breadcrumbs" aria-label="Путь"><Link className="text-link" to="/files">Мои файлы</Link><span aria-hidden="true"> / </span><span aria-current="page">Избранное</span></nav>}
+    {!onClose && <nav className="breadcrumbs" aria-label="Путь"><Link className="text-link" to={PERSONAL_PATH}>Мои файлы</Link><span aria-hidden="true"> / </span><span aria-current="page">Избранное</span></nav>}
     {!onClose && <header className="files-page-header"><div className="page-heading"><h2 id="favorites-heading">Избранное</h2></div>{refreshButton}</header>}
     {opening || favorites?.status === 'loading' ? <p role="status">Загружаем избранное…</p> : null}
     {favorites?.status === 'error' ? <p className="inline-alert" role="alert">Не удалось загрузить избранное. Проверьте связь и нажмите «Обновить».</p> : null}
-    {!opening && favorites?.status === 'ready' && !favorites.items.length ? <div className="empty-state"><Icon name="star" /><h3>Сохраните нужное под рукой</h3><p>Откройте меню файла или папки и выберите «В избранное».</p><>{onClose ? <button className="text-link" type="button" onClick={onClose}>К моим файлам</button> : <Link className="text-link" to="/files">К моим файлам</Link>}</></div> : null}
+    {!opening && favorites?.status === 'ready' && !favorites.items.length ? <div className="empty-state"><Icon name="star" /><h3>Сохраните нужное под рукой</h3><p>Откройте меню файла или папки и выберите «В избранное».</p><>{onClose ? <button className="text-link" type="button" onClick={onClose}>К моим файлам</button> : <Link className="text-link" to={PERSONAL_PATH}>К моим файлам</Link>}</></div> : null}
     {!opening && favorites?.status === 'ready' && favorites.items.length > 0 ? <ul className="favorites-list" aria-label="Избранные объекты">
       {favorites.items.map(item => <li className="directory-row favorite-row" key={item.key} onContextMenu={event=>showMenu(event,item)} onKeyDown={event=>{ if(event.key==="ContextMenu"||(event.shiftKey&&event.key==="F10")) showMenu(event,item) }}>
         <FileFormatIcon name={item.name} mimeType={item.mimeType} isFolder={item.kind==='folder'} />
