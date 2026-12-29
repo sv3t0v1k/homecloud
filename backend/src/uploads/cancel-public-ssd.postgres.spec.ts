@@ -180,10 +180,17 @@ postgres("Public SSD cancellation guards", () => {
   }
 
   async function waitForExactExpiry() {
-    // The operation's session is immutable once reserved. Test a genuine
-    // observed wall-clock expiry rather than rewriting the guarded row.
-    await db.query(`SELECT pg_sleep(GREATEST(0,extract(epoch FROM ("expiresAt"-clock_timestamp())))+0.02)
-      FROM upload_sessions WHERE id=$1`, [session]);
+    // The reserved session is immutable. Observe the actual database deadline
+    // without holding a SQL statement open near its 5s statement_timeout.
+    const stop = performance.now() + 10_000;
+    for (;;) {
+      const [row] = await db.query(`SELECT "expiresAt"<=clock_timestamp() AS expired
+        FROM upload_sessions WHERE id=$1`, [session]);
+      if (!row) throw new Error("Expiry fixture session disappeared");
+      if (row.expired) return;
+      if (performance.now() >= stop) throw new Error("Expiry fixture deadline was not reached");
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
   }
 
   it("prioritizes the globally reserved expired ordinary journal ahead of an unrelated blocked backlog", async () => {
