@@ -41,6 +41,9 @@ SSD_INTENT_FILE = 'ssd-checkpoint.intent.json'
 SSD_RECEIPT_FILE = 'ssd-checkpoint.json'
 SSD_INTENT_FORMAT = 'homecloud-update-ssd-intent-v1'
 SSD_RECEIPT_FORMAT = 'homecloud-update-ssd-checkpoint-v1'
+DB_ONLY_FORMAT = 'update-db-only-v1'
+DB_ONLY_RECEIPT_FORMAT = 'homecloud-update-ssd-db-only-checkpoint-v1'
+DB_ONLY_HANDOFF = 'HOMECLOUD_UPDATE_CHECKPOINT_PROFILE'
 
 
 class CheckpointError(ValueError):
@@ -52,11 +55,12 @@ def require(condition, reason):
         raise CheckpointError(reason)
 
 
-def artifact_names(backup_id):
+def artifact_names(backup_id, *, db_only=False):
     require(type(backup_id) is str and BACKUP_ID.fullmatch(backup_id), 'invalid backup identity')
+    require(type(db_only) is bool, 'invalid checkpoint profile')
     return {
         'db_dump': f'homecloud_db_{backup_id}.sql.gz',
-        'storage_archive': f'homecloud_storage_{backup_id}.tar.gz',
+        **({} if db_only else {'storage_archive': f'homecloud_storage_{backup_id}.tar.gz'}),
         'meta': f'homecloud_{backup_id}.meta',
         'meta_sha256': f'homecloud_{backup_id}.meta.sha256',
     }
@@ -92,8 +96,8 @@ def fsync_directory(path):
         os.close(fd)
 
 
-def verify_backup(directory, backup_id, installed_manifest):
-    names = artifact_names(backup_id)
+def verify_backup(directory, backup_id, installed_manifest, *, db_only=False):
+    names = artifact_names(backup_id, db_only=db_only)
     metadata = read_small(directory / names['meta'], 16384)
     expected_sidecar = hashlib.sha256(metadata).hexdigest() + '  ' + names['meta'] + '\n'
     require(
@@ -102,12 +106,16 @@ def verify_backup(directory, backup_id, installed_manifest):
     )
     meta = json.loads(metadata)
     require(
-        type(meta) is dict and meta.get('format_version') in ('1', '2') and meta.get('backup_id') == backup_id
+        type(meta) is dict and meta.get('format_version') in ((DB_ONLY_FORMAT,) if db_only else ('1', '2')) and meta.get('backup_id') == backup_id
         and type(installed_manifest) is str and HASH.fullmatch(installed_manifest)
         and meta.get('app_version') == 'manifest:' + installed_manifest,
         'checkpoint installed manifest mismatch',
     )
 
+    if db_only:
+        require(set(meta) == {'format_version', 'backup_id', 'app_version', 'share_policy',
+                              'db_dump', 'db_dump_size', 'db_dump_sha256'},
+                'database-only checkpoint metadata inventory mismatch')
     if meta['format_version'] == '1':
         require('share_policy' not in meta,
                 'unexpected legacy backup policy')
@@ -124,7 +132,7 @@ def verify_backup(directory, backup_id, installed_manifest):
         except ConfigError:
             raise CheckpointError('invalid checkpoint share policy') from None
 
-    for role in ('db_dump', 'storage_archive'):
+    for role in (('db_dump',) if db_only else ('db_dump', 'storage_archive')):
         require(meta.get(role) == names[role], 'checkpoint artifact name mismatch')
         with private_file(directory / names[role]) as (stream, info):
             expected_size = meta.get(role + '_size')
@@ -139,10 +147,10 @@ def verify_backup(directory, backup_id, installed_manifest):
 
 
 def check_checkpoint_policy(metadata, snapshot):
-    if metadata['format_version'] == '2':
+    if metadata['format_version'] in ('2', DB_ONLY_FORMAT):
         from recovery_config import check_share_policy_restore, ConfigError
         try:
-            check_share_policy_restore(metadata, snapshot['share_policy'])
+            check_share_policy_restore(dict(metadata, format_version='2'), snapshot['share_policy'])
         except (ConfigError, KeyError):
             raise CheckpointError('checkpoint share policy mismatch') from None
 
@@ -402,11 +410,92 @@ def run_helper_process(args, *, timeout, drain_channel=None, drain_prepare_timeo
             process.stderr.close()
 
 
+def produce_db_only_backup(storage, snapshot, root, compose_argv, directory,
+                           installed_manifest, capture_timeout):
+    """Produce only an SQL dump under the existing exclusive HDD fence.
+
+    The caller owns the SSD upload checkpoint fence and its pending-work
+    checks. No file enumeration or archive creation occurs on the HDD.
+    """
+    from datetime import datetime, timezone
+    require(type(installed_manifest) is str and HASH.fullmatch(installed_manifest),
+            'invalid database-only source identity')
+    require(type(capture_timeout) is int and capture_timeout > 0,
+            'invalid database-only capture timeout')
+    backup_id = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_') + secrets.token_hex(4)
+    names = artifact_names(backup_id, db_only=True)
+    require(not any(os.path.lexists(directory / name) for name in names.values()),
+            'database-only checkpoint already exists')
+    deadline = time.monotonic() + capture_timeout
+    def remaining():
+        seconds = deadline - time.monotonic()
+        require(seconds > 0, 'database-only capture exceeded time budget')
+        return seconds
+    source_fd = os.open(snapshot['source'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        storage.backup_fence(snapshot, source_fd, acquire=True)
+        dump = directory / names['db_dump']
+        fd = os.open(dump, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            with subprocess.Popen(
+                [*compose_argv, 'exec', '-T', 'db', 'pg_dump',
+                 '-U', 'homecloud', '-d', 'homecloud', '--clean', '--if-exists',
+                 '--exclude-table-data=public.viewer_capabilities',
+                 '--exclude-table-data=public.download_capabilities'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as producer:
+                try:
+                    result = subprocess.run(
+                        ['/usr/bin/gzip', '-c'], stdin=producer.stdout, stdout=stream,
+                        stderr=subprocess.DEVNULL, timeout=remaining(), check=False)
+                    producer.stdout.close()
+                    require(result.returncode == 0 and producer.wait(timeout=remaining()) == 0,
+                            'database-only pg_dump failed')
+                finally:
+                    if producer.poll() is None:
+                        producer.kill()
+                        producer.wait()
+            stream.flush()
+            os.fsync(stream.fileno())
+        result = subprocess.run(
+            ['/bin/bash', str(root / 'scripts/backup-dump-structure.sh'), str(dump)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=remaining(), check=False)
+        require(result.returncode == 0, 'database-only dump structure invalid')
+        with private_file(dump) as (stream, info):
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                remaining()
+                digest.update(chunk)
+            metadata = {'format_version': DB_ONLY_FORMAT, 'backup_id': backup_id,
+                        'app_version': 'manifest:' + installed_manifest,
+                        'share_policy': snapshot['share_policy'],
+                        'db_dump': names['db_dump'], 'db_dump_size': info.st_size,
+                        'db_dump_sha256': digest.hexdigest()}
+        storage.backup_fence(snapshot, source_fd, acquire=False)
+        write_control(directory, metadata, names['meta'])
+        raw = read_small(directory / names['meta'], 16384)
+        fd = os.open(directory / names['meta_sha256'],
+                     os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write((hashlib.sha256(raw).hexdigest() + '  ' + names['meta'] + '\n').encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        fsync_directory(directory)
+        return backup_id
+    finally:
+        os.close(source_fd)
+
+
 def capture_active(storage, root, inherited_fds, environment, directory, *, drain_handoff=None):
     require(not any(directory.iterdir()), 'checkpoint destination must be empty')
     identity = environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256']
     operation_id = secrets.token_hex(32)
 
+    db_only = requested_db_only(environment)
+    require(not db_only or SSD_CHECKPOINT_HANDOFF in environment,
+            'database-only checkpoint requires SSD admission')
     upload_plan = None
     external_authority = environment.get(EXTERNAL_AUTHORITY_HANDOFF)
     if external_authority is not None:
@@ -462,6 +551,10 @@ def capture_active(storage, root, inherited_fds, environment, directory, *, drai
             'HOMECLOUD_BACKUP_MARKER_IDENTITY': json.dumps(marker_identity),
         }
         def produce_backup():
+            if db_only:
+                from recovery_config import compose_command
+                return produce_db_only_backup(storage, window['snapshot'], root,
+                                              compose_command(), directory, identity, capture_timeout)
             process = subprocess.run(
                 ['/bin/bash', str(root / 'scripts/backup.sh'), '--yes'],
                 cwd=root, env=backup_environment, pass_fds=inherited_fds,
@@ -589,6 +682,23 @@ def ssd_artifact_identity(directory, names):
     return result
 
 
+def requested_db_only(environment):
+    profile = environment.get(DB_ONLY_HANDOFF, 'full-v1')
+    require(profile in ('full-v1', DB_ONLY_FORMAT), 'invalid update checkpoint profile')
+    return profile == DB_ONLY_FORMAT
+
+
+def receipt_db_only(receipt, environment):
+    format_ = receipt.get('format')
+    require(format_ in (SSD_RECEIPT_FORMAT, DB_ONLY_RECEIPT_FORMAT),
+            'invalid SSD checkpoint receipt format')
+    db_only = format_ == DB_ONLY_RECEIPT_FORMAT
+    if DB_ONLY_HANDOFF in environment:
+        require(db_only == requested_db_only(environment),
+                'SSD checkpoint profile differs from requested mode')
+    return db_only
+
+
 def verify_ssd_checkpoint(directory, environment, evidence):
     """Validate an SSD receipt against independently qualified current evidence.
 
@@ -600,16 +710,20 @@ def verify_ssd_checkpoint(directory, environment, evidence):
     require(intent == ssd_capture_intent(directory, environment, evidence),
             'SSD checkpoint intent mismatch')
     receipt, _ = read_ssd_record(directory, SSD_RECEIPT_FILE)
+    db_only = receipt_db_only(receipt, environment)
     require(set(receipt) == {'format', 'operation_id', 'intent_sha256', 'backup_id', 'metadata_sha256'}
-            and receipt['format'] == SSD_RECEIPT_FORMAT
             and receipt['operation_id'] == intent['operation_id']
             and receipt['intent_sha256'] == digest,
             'SSD checkpoint receipt mismatch')
-    names = artifact_names(receipt['backup_id'])
+    names = artifact_names(receipt['backup_id'], db_only=db_only)
+    if db_only:
+        require({p.name for p in directory.iterdir()} == set(names.values()) |
+                {CAPTURE_FILE, SSD_INTENT_FILE, SSD_RECEIPT_FILE},
+                'database-only checkpoint artifact inventory mismatch')
     raw = read_small(directory / names['meta'], 16384)
     require(hashlib.sha256(raw).hexdigest() == receipt['metadata_sha256'],
             'SSD checkpoint metadata binding mismatch')
-    metadata = verify_backup(directory, receipt['backup_id'], environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256'])
+    metadata = verify_backup(directory, receipt['backup_id'], environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256'], db_only=db_only)
     require(read_small(directory / names['meta'], 16384) == raw,
             'SSD checkpoint metadata changed during verification')
     return receipt, metadata
@@ -629,6 +743,7 @@ def capture_ssd_checkpoint(storage, snapshot, operation_fd, marker_identity,
             'SSD checkpoint requires a fresh capture directory')
     prepared = None
     committed = None
+    db_only = requested_db_only(environment)
 
     def publish(evidence):
         nonlocal committed
@@ -637,13 +752,16 @@ def capture_ssd_checkpoint(storage, snapshot, operation_fd, marker_identity,
         actual, actual_digest = read_ssd_record(directory, SSD_INTENT_FILE)
         require(actual == intent == ssd_capture_intent(directory, environment, evidence)
                 and digest == actual_digest, 'SSD checkpoint intent changed')
-        names = artifact_names(backup_id)
+        names = artifact_names(backup_id, db_only=db_only)
+        if db_only:
+            require({p.name for p in directory.iterdir()} == set(names.values()) | {CAPTURE_FILE, SSD_INTENT_FILE},
+                    'database-only checkpoint artifact inventory mismatch')
         require(hashlib.sha256(read_small(directory / names['meta'], 16384)).hexdigest() == metadata_sha,
                 'SSD checkpoint metadata changed before publication')
         require(ssd_artifact_identity(directory, names) == identities,
                 'SSD checkpoint artifacts changed before publication')
         require(not os.path.lexists(directory / CONTROL_FILE), 'legacy checkpoint receipt present')
-        receipt = {'format': SSD_RECEIPT_FORMAT, 'operation_id': intent['operation_id'],
+        receipt = {'format': DB_ONLY_RECEIPT_FORMAT if db_only else SSD_RECEIPT_FORMAT, 'operation_id': intent['operation_id'],
                    'intent_sha256': digest, 'backup_id': backup_id,
                    'metadata_sha256': metadata_sha}
         new_ssd_record(directory, SSD_RECEIPT_FILE, receipt)
@@ -657,10 +775,10 @@ def capture_ssd_checkpoint(storage, snapshot, operation_fd, marker_identity,
                 'SSD checkpoint snapshot mismatch')
         digest = new_ssd_record(directory, SSD_INTENT_FILE, intent)
         backup_id = capture_backup()
-        names = artifact_names(backup_id)
+        names = artifact_names(backup_id, db_only=db_only)
         identities = ssd_artifact_identity(directory, names)
         raw = read_small(directory / names['meta'], 16384)
-        metadata = verify_backup(directory, backup_id, environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256'])
+        metadata = verify_backup(directory, backup_id, environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256'], db_only=db_only)
         check_checkpoint_policy(metadata, snapshot)
         require(read_small(directory / names['meta'], 16384) == raw,
                 'SSD checkpoint metadata changed during capture')
@@ -753,7 +871,8 @@ def qualify_ssd_checkpoint_restore(storage, snapshot, operation_fd, marker_ident
                                          publish=finalize) as (evidence, confirm):
         verify_services()
         receipt, receipt_sha = read_ssd_record(directory, SSD_RECEIPT_FILE)
-        names = {**artifact_names(receipt.get('backup_id')),
+        db_only = receipt_db_only(receipt, environment)
+        names = {**artifact_names(receipt.get('backup_id'), db_only=db_only),
                  'capture': CAPTURE_FILE, 'intent': SSD_INTENT_FILE,
                  'receipt': SSD_RECEIPT_FILE}
         require({path.name for path in directory.iterdir()} == set(names.values()),
@@ -764,7 +883,7 @@ def qualify_ssd_checkpoint_restore(storage, snapshot, operation_fd, marker_ident
         # a v1 backup without policy evidence is only valid for a legacy target.
         from recovery_config import check_share_policy_restore, ConfigError
         try:
-            check_share_policy_restore(metadata, snapshot['share_policy'])
+            check_share_policy_restore(dict(metadata, format_version='2') if db_only else metadata, snapshot['share_policy'])
         except (ConfigError, KeyError):
             raise CheckpointError('SSD restore checkpoint share policy mismatch') from None
         require(verified == receipt

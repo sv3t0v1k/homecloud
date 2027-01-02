@@ -5620,9 +5620,10 @@ def replay_nfs_append_precapture_terminal(config,deps,descriptors,identity):
 
 def checkpoint_call(config, public_der, deployment, installed,
                     descriptors, identity, action, *, plan=None,
-                    allow_ssd_capture=False, drain_handoff=None, expected_external=None):
+                    allow_ssd_capture=False, drain_handoff=None, expected_external=None, db_only=False):
     upload = read_upload_lifecycle_contract(config, deployment)
-    require(type(allow_ssd_capture) is bool,
+    require(type(allow_ssd_capture) is bool and type(db_only) is bool
+            and (not db_only or (allow_ssd_capture and action == 'capture' and upload['mode'] == 'on')),
             'invalid SSD checkpoint admission')
     require(drain_handoff is None or (upload['mode'] == 'on' and callable(drain_handoff)),
             'invalid SSD drain checkpoint handoff')
@@ -5666,6 +5667,8 @@ def checkpoint_call(config, public_der, deployment, installed,
         require(helper_lock['manifest_sha256'] == identity, 'checkpoint helper identity changed')
         config = dict(config, checkpoint_helper_root=str(root))
     backup = load_signed_module(helper_config, helper_lock, 'update-backup.py')
+    if db_only:
+        require(supports_db_only_checkpoint(backup), 'signed helper lacks database-only checkpoint support')
     if upload['mode'] == 'on':
         if expected_external is not None:
             require_external_checkpoint_helper(backup, nfs=external_binding_has_nfs(expected_external), **({'append':True} if external_binding_has_append(expected_external) else {}))
@@ -5683,6 +5686,8 @@ def checkpoint_call(config, public_der, deployment, installed,
             'project': project,
             'manifest_sha256': installed['manifest_sha256'],
         }, fingerprint, inherited)
+        if db_only:
+            environment[DB_ONLY_CHECKPOINT_HANDOFF] = DB_ONLY_CHECKPOINT_FORMAT
         if plan is not None:
             environment.update({
                 'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT':
@@ -5881,7 +5886,10 @@ def recover_checkpoint(
 
             receipt, receipt_sha = helper['read_ssd_record'](
                 directory, SSD_CHECKPOINT_FILES[1])
-            require(receipt.get('format') == helper.get('SSD_RECEIPT_FORMAT'),
+            allowed_formats = {helper.get('SSD_RECEIPT_FORMAT')}
+            if supports_db_only_checkpoint(helper):
+                allowed_formats.add(DB_ONLY_CHECKPOINT_RECEIPT)
+            require(receipt.get('format') in allowed_formats,
                     'invalid SSD publication checkpoint receipt')
 
             proposal = {
@@ -6244,7 +6252,7 @@ def directory_size(config, deps, path, *, inodes=False):
     return positive_size(output.split()[0])
 
 
-def plan_update_resources(config, deps, identity, staged, *, upload_receipt=None):
+def plan_update_resources(config, deps, identity, staged, *, upload_receipt=None, db_only=False):
     """Run after staging and pulling, before checkpoint maintenance."""
 
     values = read_runtime_values(config)
@@ -6281,10 +6289,9 @@ def plan_update_resources(config, deps, identity, staged, *, upload_receipt=None
 
     options = {} if upload_receipt is None else {'upload_receipt': upload_receipt}
     db_bytes = database_size(config, deps, **options)
-    storage_bytes = directory_size(config, deps, storage)
-    storage_entries = directory_size(
-        config, deps, storage, inodes=True,
-    )
+    require(type(db_only) is bool, 'invalid checkpoint resource profile')
+    storage_bytes = 0 if db_only else directory_size(config, deps, storage)
+    storage_entries = 0 if db_only else directory_size(config, deps, storage, inodes=True)
 
     db_entries = directory_size(
         config, deps, database, inodes=True,
@@ -6360,6 +6367,9 @@ def plan_update_resources(config, deps, identity, staged, *, upload_receipt=None
 
 ROLLBACK_PROOF = 'verified-rollback.json'
 SSD_ROLLBACK_PROOF = 'ssd-rollback.json'
+DB_ONLY_CHECKPOINT_FORMAT = 'update-db-only-v1'
+DB_ONLY_CHECKPOINT_RECEIPT = 'homecloud-update-ssd-db-only-checkpoint-v1'
+DB_ONLY_CHECKPOINT_HANDOFF = 'HOMECLOUD_UPDATE_CHECKPOINT_PROFILE'
 SSD_CHECKPOINT_FILES = ('ssd-checkpoint.intent.json', 'ssd-checkpoint.json', SSD_ROLLBACK_PROOF)
 ROLLBACK_RUNTIME = 'rollback-runtime.env'
 RETENTION_FORMAT = 'homecloud-update-retention-v1'
@@ -6369,7 +6379,7 @@ def retention_registry_path():
     return BASE_DIR / 'status' / 'rollback-retention.json'
 
 
-def rollback_names(backup_id):
+def rollback_names(backup_id, *, db_only=False):
     require(
         type(backup_id) is str
         and re.fullmatch(
@@ -6383,8 +6393,8 @@ def rollback_names(backup_id):
 
     return {
         'db_dump': 'homecloud_db_' + backup_id + '.sql.gz',
-        'storage_archive':
-            'homecloud_storage_' + backup_id + '.tar.gz',
+        **({} if db_only else {'storage_archive':
+            'homecloud_storage_' + backup_id + '.tar.gz'}),
         'meta': meta,
         'meta_sha256': meta + '.sha256',
     }
@@ -6487,9 +6497,10 @@ def rollback_metadata(
 
 
 def verify_rollback_metadata(directory, previous, backup_id, *,
-                             verify_bytes=False, runtime=None):
+                             verify_bytes=False, runtime=None, db_only=False):
     # Internal artifact validator; caller must separately authenticate receipt.
-    names = rollback_names(backup_id)
+    require(type(db_only) is bool, 'invalid retained checkpoint profile')
+    names = rollback_names(backup_id, db_only=db_only)
     payload = read_deployment_file(
         directory / names['meta'], 0o600,
     )
@@ -6511,11 +6522,15 @@ def verify_rollback_metadata(directory, previous, backup_id, *,
 
     require(
         metadata.get('backup_id') == backup_id
-        and metadata.get('format_version') in ('1', '2')
+        and metadata.get('format_version') in ((DB_ONLY_CHECKPOINT_FORMAT,) if db_only else ('1', '2'))
         and metadata.get('app_version') == 'manifest:' + previous,
         'retained backup manifest mismatch',
     )
 
+    if db_only:
+        require(set(metadata) == {'format_version', 'backup_id', 'app_version', 'share_policy',
+                                  'db_dump', 'db_dump_size', 'db_dump_sha256'},
+                'database-only rollback metadata inventory mismatch')
     if metadata['format_version'] == '1':
         require('share_policy' not in metadata,
                 'unexpected legacy rollback policy')
@@ -6545,7 +6560,7 @@ def verify_rollback_metadata(directory, previous, backup_id, *,
                 'rollback runtime share policy mismatch',
             )
 
-    for role in ('db_dump', 'storage_archive'):
+    for role in (('db_dump',) if db_only else ('db_dump', 'storage_archive')):
         path = directory / names[role]
         info = path.lstat()
 
@@ -6684,6 +6699,19 @@ def ssd_rollback_entry_keys(entry, *, published, recovery=False, dispatch_only=F
     return keys
 
 
+def checkpoint_is_db_only(directory, entry):
+    # The durable journal already binds the exact receipt bytes. Read the
+    # format before determining the inventory, never infer from a missing file.
+    raw = read_upload_config_bytes(directory / 'ssd-checkpoint.json', 0o600, 16384)
+    require(hashlib.sha256(raw).hexdigest() == entry['ssd_checkpoint_sha256'],
+            'SSD checkpoint receipt differs from journal')
+    receipt = json.loads(raw, object_pairs_hook=unique_upload_json)
+    require(type(receipt) is dict and receipt.get('format') in
+            ('homecloud-update-ssd-checkpoint-v1', DB_ONLY_CHECKPOINT_RECEIPT),
+            'SSD checkpoint profile invalid')
+    return receipt['format'] == DB_ONLY_CHECKPOINT_RECEIPT
+
+
 def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *,
                                  published, recovery=False, retained_runtime=False,
                                  forward=False, finalizing=False, retired=False):
@@ -6701,7 +6729,6 @@ def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *
     keys = ssd_rollback_entry_keys(entry, published=published, recovery=recovery,
                                   dispatch_only=forward)
     entry = dict(entry)
-    names = rollback_names(entry['backup_id'])
     verify_ssd_rollback_locks(descriptors)
     journal = ssd_retired_journal_path(entry) if retired else journal_path()
     def journal_authority():
@@ -6744,6 +6771,8 @@ def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *
     candidate_authority = dict(staged, runtime_env=config['runtime_env'])
     stage_names = {'runtime.env'} | ({ROLLBACK_RUNTIME} if published or retained_runtime else set())
     stage_names.update(path.name for path in (previous_root, candidate_root) if path.parent == stage)
+    db_only = checkpoint_is_db_only(directory, entry)
+    names = rollback_names(entry['backup_id'], db_only=db_only)
     checkpoint_names = set(names.values()) | {'capture.json', *SSD_CHECKPOINT_FILES[:2]}
     if published:
         checkpoint_names.add(SSD_ROLLBACK_PROOF)
@@ -6837,19 +6866,19 @@ def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *
                 == authority['upload_device'],
             'SSD rollback capture binding mismatch')
     require(set(receipt) == {'format', 'operation_id', 'intent_sha256', 'backup_id', 'metadata_sha256'}
-            and receipt['format'] == helper['SSD_RECEIPT_FORMAT']
+            and receipt['format'] == (helper.get('DB_ONLY_RECEIPT_FORMAT') if db_only else helper['SSD_RECEIPT_FORMAT'])
             and receipt['operation_id'] == entry['ssd_operation_id']
             and receipt['intent_sha256'] == intent_sha
             and receipt['backup_id'] == entry['backup_id']
             and receipt_sha == entry['ssd_checkpoint_sha256'], 'SSD rollback receipt binding mismatch')
     metadata_sha = verify_rollback_metadata(directory, entry['previous'], entry['backup_id'],
-                                            verify_bytes=True, runtime=original)
+                                            verify_bytes=True, runtime=original, db_only=db_only)
     require(metadata_sha == receipt['metadata_sha256'], 'SSD rollback metadata binding mismatch')
     raw_metadata = read_upload_config_bytes(directory / names['meta'], 0o600, 16384)
     require(hashlib.sha256(raw_metadata).hexdigest() == metadata_sha,
             'SSD rollback metadata changed')
     metadata = json.loads(raw_metadata, object_pairs_hook=unique_upload_json)
-    require(metadata['format_version'] == '2' and metadata['share_policy']['version'] == 1,
+    require(metadata['format_version'] == (DB_ONLY_CHECKPOINT_FORMAT if db_only else '2') and metadata['share_policy']['version'] == 1,
             'SSD rollback requires current backup share policy')
     proof = {'format': 'homecloud-ssd-rollback-v1', **{key: entry[key] for key in keys - {'format', 'step'}},
              'capture_sha256': intent['capture_sha256'], 'intent_sha256': intent_sha,
@@ -9212,7 +9241,8 @@ def verify_retired_ssd_kit(config, deps, public_der, signed_candidate, *, verify
         require(root.resolve(strict=True) == root, 'noncanonical SSD retention path')
     trees = {role: retention_tree(root) for role, root in roots.items()}
     seals = {role: ssd_retention_file_seals(root, trees[role]) for role, root in roots.items()}
-    names = rollback_names(entry['backup_id'])
+    db_only = checkpoint_is_db_only(directory, entry)
+    names = rollback_names(entry['backup_id'], db_only=db_only)
     require({p.name for p in directory.iterdir()} == set(names.values()) | {'capture.json', *SSD_CHECKPOINT_FILES}
             and {p.name for p in stage.iterdir()} == {'previous', 'runtime.env', ROLLBACK_RUNTIME},
             'SSD retention artifact inventory differs')
@@ -9255,11 +9285,11 @@ def verify_retired_ssd_kit(config, deps, public_der, signed_candidate, *, verify
             and capture['operation_id'] == intent['operation_id'] == entry['ssd_operation_id']
             and intent['capture_sha256'] == digest(capture_raw), 'historical SSD capture intent differs')
     metadata_sha = verify_rollback_metadata(directory, entry['previous'], entry['backup_id'],
-                                            verify_bytes=verify_bytes, runtime=original)
+                                            verify_bytes=verify_bytes, runtime=original, db_only=db_only)
     metadata = json.loads(read_upload_config_bytes(directory / names['meta'], 0o600, 16384),
                           object_pairs_hook=unique_upload_json)
-    require(metadata['format_version'] == '2' and metadata['share_policy']['version'] == 1
-            and receipt == {'format': helper['SSD_RECEIPT_FORMAT'], 'operation_id': entry['ssd_operation_id'],
+    require(metadata['format_version'] == (DB_ONLY_CHECKPOINT_FORMAT if db_only else '2') and metadata['share_policy']['version'] == 1
+            and receipt == {'format': helper.get('DB_ONLY_RECEIPT_FORMAT') if db_only else helper['SSD_RECEIPT_FORMAT'], 'operation_id': entry['ssd_operation_id'],
                             'intent_sha256': intent_sha, 'backup_id': entry['backup_id'],
                             'metadata_sha256': metadata_sha}
             and receipt_sha == entry['ssd_checkpoint_sha256'], 'historical SSD receipt differs')
@@ -10233,6 +10263,24 @@ def checkpoint_drain_options(external):
 
 
 
+def supports_db_only_checkpoint(helper):
+    return (helper.get('DB_ONLY_FORMAT') == DB_ONLY_CHECKPOINT_FORMAT
+            and helper.get('DB_ONLY_RECEIPT_FORMAT') == DB_ONLY_CHECKPOINT_RECEIPT
+            and helper.get('DB_ONLY_HANDOFF') == DB_ONLY_CHECKPOINT_HANDOFF)
+
+
+def choose_db_only_checkpoint(installed, candidate, installed_helper, candidate_helper):
+    if not supports_db_only_checkpoint(installed_helper):
+        # Historic signed source uses its original full-checkpoint contract.
+        return False
+    require(supports_db_only_checkpoint(candidate_helper),
+            'candidate does not support database-only update checkpoints')
+    schema = installed.get('schema_migrations')
+    require(type(schema) is list and schema and candidate.get('schema_migrations') == schema,
+            'database-only update requires unchanged signed migration history')
+    return True
+
+
 def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs, *, ssd_forward=False):
     require(
         not staged.get('share_policy_discovery_only'),
@@ -10245,6 +10293,7 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
 
     upload = read_upload_lifecycle_contract(config, deployment)
     ssd = upload['mode'] == 'on'
+    db_only = False
     require(type(ssd_forward) is bool and
             (not ssd_forward or ssd), 'SSD forward qualification requires an ON source')
     try:
@@ -10258,6 +10307,9 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
                     'installed helper lacks fenced SSD transaction capability')
             require(helper.get('SSD_DRAIN_HANDOFF_PROTOCOL') == SSD_DRAIN_HANDOFF_PROTOCOL,
                     'installed helper lacks SSD drain checkpoint protocol')
+            if supports_db_only_checkpoint(helper):
+                next_helper = load_signed_module(staged, candidate, 'update-backup.py')
+                db_only = choose_db_only_checkpoint(installed, candidate, helper, next_helper)
             candidate_authority = dict(staged, runtime_env=config['runtime_env'])
             external = external_compose_pair(config, deployment, candidate_authority, candidate)
             require(external == staged.get('external_binding'),
@@ -10296,6 +10348,8 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             cleanup_failed_retention()
 
         options = {'upload_receipt': upload} if ssd else {}
+        if db_only:
+            options['db_only'] = True
         report_update_phase(identity, deps, 'PREPARE_RESOURCES')
         with timed_update_stage('PREPARE_RESOURCES'):
             plan = plan_update_resources(config, deps, identity, staged, **options)
@@ -10351,7 +10405,8 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
                     backup = checkpoint_call(
                         config, key, deployment, installed,
                         descriptors, identity, 'capture', plan=plan,
-                        allow_ssd_capture=True, drain_handoff=handoff, expected_external=external)
+                        allow_ssd_capture=True, drain_handoff=handoff, expected_external=external,
+                        **({'db_only': True} if db_only else {}))
                 require(seen == ['before-intent', 'before-stop', 'writers-fenced']
                         and os.path.lexists(checkpoint_intent()),
                         'SSD drain checkpoint handoff did not complete')
