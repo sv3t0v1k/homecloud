@@ -1,0 +1,11 @@
+# Database-only update checkpoint (HomeCloud 1.1.4 baseline)
+
+The update worker keeps the existing signed release, maintenance/drain, SSD/HDD fencing, isolated SQL restore, durable journal, and deployment rollback mechanism. A new typed SSD update checkpoint stores the PostgreSQL dump and a small verified metadata sidecar; the existing rollback runtime file and retained signed previous deployment are still used. It neither enumerates the HDD file tree for backup sizing nor creates a payload archive. The ordinary/manual full backup and restore scripts are unchanged.
+
+Admission is limited to SSD ON, a source and candidate with the exact database-only helper capability, and unchanged signed migration history. An unsupported successor is refused before maintenance; the new profile does not silently fall back to a full file archive. Historic source generations and existing complete backups retain their original contract. The first upgrade executed by an unmodified v1.1.4 worker still follows that worker's full checkpoint contract. A direct, no-archive bootstrap of that historical installation is not enabled by this change.
+
+The database-only receipt has a different format and the exact three backup artifacts (SQL gzip, metadata, metadata hash). The existing receipt hash in the journal binds that profile. A missing, extra, or changed artifact is not a reason to reinterpret the checkpoint as a different type. Full restore tools must not consume this checkpoint as a complete backup.
+
+The existing automatic pre-database deployment rollback remains unchanged. After the database/application boundary, continue using the original fail-closed forward/recovery contract; do not restore metadata over a filesystem which may have changed since that checkpoint. The SQL checkpoint is not a substitute for a full independent backup if application data have changed. No automatic payload deletion or copying is introduced.
+
+Qualification so far: existing update-backup and update-worker suites, including the SQL-only profile and historical full checkpoint path; actual PostgreSQL 16 isolated dump and SQL restore against synthetic data. Full signed server update, boot, recovery, and a user-visible timing measurement remain required before deployment; no PROD authorization implied.

@@ -60,6 +60,86 @@ def write_backup(directory, identity=IDENTITY, *,
     }
 
 
+class DatabaseOnlyCheckpointTests(unittest.TestCase):
+    def write_db_only(self, directory):
+        db_name = f'homecloud_db_{BACKUP_ID}.sql.gz'
+        meta_name = f'homecloud_{BACKUP_ID}.meta'
+        data = b'a database-only checkpoint'
+        put(directory, db_name, data)
+        meta = {'format_version': 'update-db-only-v1',
+                'backup_id': BACKUP_ID,
+                'app_version': 'manifest:' + IDENTITY,
+                'share_policy': {'version': 1, 'configuration': {}},
+                'db_dump': db_name, 'db_dump_size': len(data),
+                'db_dump_sha256': hashlib.sha256(data).hexdigest()}
+        raw = json.dumps(meta, sort_keys=True).encode()
+        put(directory, meta_name, raw)
+        put(directory, meta_name + '.sha256',
+            (hashlib.sha256(raw).hexdigest() + '  ' + meta_name + '\n').encode())
+        return meta
+
+    def test_explicit_database_only_receipt_does_not_require_payload_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            meta = self.write_db_only(directory)
+            with mock.patch.object(backup, '__homecloud_signed_recovery_config__',
+                                   {'validate_share_policy_snapshot': lambda value: value,
+                                    'ConfigError': ValueError}, create=True):
+                self.assertEqual(backup.verify_backup(
+                    directory, BACKUP_ID, IDENTITY, db_only=True), meta)
+            self.assertEqual(set(backup.artifact_names(BACKUP_ID, db_only=True)),
+                             {'db_dump', 'meta', 'meta_sha256'})
+            with self.assertRaises(backup.CheckpointError):
+                backup.verify_backup(directory, BACKUP_ID, IDENTITY)
+
+    def test_producer_dumps_database_and_never_opens_payload_files(self):
+        import gzip
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            data = directory / 'data'
+            data.mkdir()
+            (data / 'untouched.bin').write_bytes(b'original payload')
+            out = directory / 'checkpoint'
+            out.mkdir()
+            storage = mock.Mock()
+            snapshot = {'source': str(data),
+                        'share_policy': {'version': 1, 'configuration': {}}}
+            root = Path(__file__).resolve().parents[2]
+            # Real subprocess and real compression, with only the Compose
+            # boundary replaced by a deterministic SQL-only fixture.
+            command = ['/bin/bash', '-c', 'printf "CREATE TABLE test (id int);\\n"', 'compose']
+            with mock.patch.object(backup, '__homecloud_signed_recovery_config__',
+                                   {'validate_share_policy_snapshot': lambda value: value,
+                                    'ConfigError': ValueError}, create=True):
+                backup_id = backup.produce_db_only_backup(
+                    storage, snapshot, root, command, out, IDENTITY, 30)
+                meta = backup.verify_backup(out, backup_id, IDENTITY, db_only=True)
+            self.assertEqual(gzip.decompress((out / meta['db_dump']).read_bytes()),
+                             b'CREATE TABLE test (id int);\n')
+            self.assertEqual((data / 'untouched.bin').read_bytes(), b'original payload')
+            self.assertEqual(set(x.name for x in out.iterdir()),
+                             set(backup.artifact_names(backup_id, db_only=True).values()))
+            self.assertEqual(storage.backup_fence.call_count, 2)
+
+    def test_database_only_corrupt_dump_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            meta = self.write_db_only(directory)
+            put(directory, meta['db_dump'], b'x' * meta['db_dump_size'])
+            with mock.patch.object(backup, '__homecloud_signed_recovery_config__',
+                                   {'validate_share_policy_snapshot': lambda value: value,
+                                    'ConfigError': ValueError}, create=True):
+                with self.assertRaises(backup.CheckpointError):
+                    backup.verify_backup(directory, BACKUP_ID, IDENTITY, db_only=True)
+
+    def test_full_backup_cannot_be_substituted_for_database_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            write_backup(directory)
+            with self.assertRaises(backup.CheckpointError):
+                backup.verify_backup(directory, BACKUP_ID, IDENTITY, db_only=True)
+
+
 class CheckpointProducerContractTests(unittest.TestCase):
     def test_ssd_checkpoint_success_has_no_ordinary_backup_marker(self):
         source = (Path(__file__).resolve().parents[2] / 'scripts/backup.sh').read_text()
@@ -565,6 +645,24 @@ class UploadCheckpointReceiptTests(unittest.TestCase):
         self.assertEqual(self.final_checks, 0)
         self.storage.restart_existing_services.assert_not_called()
         self.storage.finish_backup_maintenance.assert_not_called()
+
+    def test_database_only_ssd_receipt_is_distinct_and_has_no_archive(self):
+        self.snapshot['share_policy'] = {'version': 1, 'configuration': {}}
+        self.environment['HOMECLOUD_UPDATE_CHECKPOINT_PROFILE'] = 'update-db-only-v1'
+        def producer():
+            DatabaseOnlyCheckpointTests().write_db_only(self.directory)
+            return BACKUP_ID
+        receipt = self.capture(producer)
+        self.assertEqual(receipt['format'], 'homecloud-update-ssd-db-only-checkpoint-v1')
+        self.assertFalse(any(p.name.endswith('.tar.gz') for p in self.directory.iterdir()))
+        self.assertEqual(self.verify()[0], receipt)
+        extra = put(self.directory, f'homecloud_storage_{BACKUP_ID}.tar.gz', b'foreign')
+        with self.assertRaises(backup.CheckpointError):
+            self.verify()
+        extra.unlink()
+        self.environment['HOMECLOUD_UPDATE_CHECKPOINT_PROFILE'] = 'full-v1'
+        with self.assertRaises(backup.CheckpointError):
+            self.verify()
 
     def test_receipt_binds_capture_intent_metadata_and_artifacts(self):
         receipt = self.capture()
