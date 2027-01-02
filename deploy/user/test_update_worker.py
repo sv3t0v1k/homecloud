@@ -3779,6 +3779,72 @@ class BundleActivationTests(WorkerCase):
 
 
 
+class DatabaseOnlyUpdateTests(unittest.TestCase):
+    def test_signed_same_schema_database_only_profile_and_no_silent_fallback(self):
+        support = {'DB_ONLY_FORMAT': 'update-db-only-v1',
+                   'DB_ONLY_RECEIPT_FORMAT': 'homecloud-update-ssd-db-only-checkpoint-v1',
+                   'DB_ONLY_HANDOFF': 'HOMECLOUD_UPDATE_CHECKPOINT_PROFILE'}
+        installed = {'schema_migrations': ['CreateExample1']}
+        candidate = {'schema_migrations': ['CreateExample1']}
+        self.assertTrue(worker.choose_db_only_checkpoint(installed, candidate, support, support))
+        self.assertFalse(worker.choose_db_only_checkpoint(installed, candidate, {}, support))
+        with self.assertRaises(worker.Refusal):
+            worker.choose_db_only_checkpoint(installed, candidate, support, {})
+        with self.assertRaises(worker.Refusal):
+            worker.choose_db_only_checkpoint(installed, {'schema_migrations': []}, support, support)
+
+    def test_resource_plan_does_not_count_or_size_payload_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in ('storage', 'database', 'deployment', 'stage', 'checkpoint', 'docker/volumes'):
+                (root / name).mkdir(parents=True, exist_ok=True)
+            sizes = {'HDD_STORAGE_DIR': str(root / 'storage'),
+                     'SSD_DB_DIR': str(root / 'database')}
+            def directory_size(_config, _deps, path, *, inodes=False):
+                self.assertEqual(path, root / 'database')
+                self.assertTrue(inodes)
+                return 16
+            with (mock.patch.object(worker, 'read_runtime_values', return_value=sizes),
+                  mock.patch.object(worker, 'check_output', return_value=str(root / 'docker')),
+                  mock.patch.object(worker, 'docker_prefix', return_value=['docker']),
+                  mock.patch.object(worker, 'checkpoint_directory', return_value=root / 'checkpoint'),
+                  mock.patch.object(worker, 'database_size', return_value=worker.MIB),
+                  mock.patch.object(worker, 'directory_size', side_effect=directory_size),
+                  mock.patch.object(worker, 'check_capacity', return_value={}),
+                  mock.patch.object(worker, 'read_resource_history', return_value=None)):
+                plan = worker.plan_update_resources(
+                    {'compose_project_dir': str(root / 'deployment')}, None, 'a' * 64,
+                    {'compose_project_dir': str(root / 'stage/repo')}, db_only=True)
+            self.assertEqual(plan['backup_bytes'], worker.MIB)
+
+    def test_database_only_historical_metadata_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            bid = '20270102_120000_12345678'
+            previous = 'b' * 64
+            names = {'db_dump': f'homecloud_db_{bid}.sql.gz',
+                     'meta': f'homecloud_{bid}.meta',
+                     'meta_sha256': f'homecloud_{bid}.meta.sha256'}
+            data = b'database only'
+            meta = {'format_version': 'update-db-only-v1', 'backup_id': bid,
+                    'app_version': 'manifest:' + previous,
+                    'share_policy': {'version': 1, 'configuration': {}},
+                    'db_dump': names['db_dump'], 'db_dump_size': len(data),
+                    'db_dump_sha256': hashlib.sha256(data).hexdigest()}
+            raw = json.dumps(meta).encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            for key, value in (('db_dump', data), ('meta', raw),
+                               ('meta_sha256', (digest + '  ' + names['meta'] + '\n').encode())):
+                path = directory / names[key]
+                path.write_bytes(value)
+                path.chmod(0o600)
+            with mock.patch.object(worker, 'ROOT_UID', os.geteuid()):
+                self.assertEqual(worker.verify_rollback_metadata(
+                    directory, previous, bid, db_only=True, verify_bytes=True), digest)
+                with self.assertRaises(worker.Refusal):
+                    worker.verify_rollback_metadata(directory, previous, bid)
+
+
 class ResourcePlanTests(WorkerCase):
     def test_common_filesystem_combines_requirements(self):
         gib = worker.GIB
@@ -9165,6 +9231,35 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
     def verify(self, entry):
         return worker.verify_ssd_rollback_binding(self.worker_config, mock.Mock(), b'key', entry, self.descriptors)
 
+    def make_db_only_kit(self):
+        # The source helper is the signed implementation under test. Change
+        # only the typed fixture receipt and its exact artifact inventory.
+        (self.directory / self.names['storage_archive']).unlink()
+        for key in ('storage_archive', 'storage_archive_size', 'storage_archive_sha256'):
+            self.metadata.pop(key)
+        self.metadata['format_version'] = 'update-db-only-v1'
+        raw = json.dumps(self.metadata).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        self.put(self.directory / self.names['meta'], raw)
+        self.put(self.directory / self.names['meta_sha256'],
+                 (digest + '  ' + self.names['meta'] + '\n').encode())
+        self.receipt.update(format='homecloud-update-ssd-db-only-checkpoint-v1',
+                            metadata_sha256=digest)
+        receipt_raw = self.helper['ssd_record_bytes'](self.receipt)
+        self.put(self.directory / 'ssd-checkpoint.json', receipt_raw)
+        self.entry['ssd_checkpoint_sha256'] = hashlib.sha256(receipt_raw).hexdigest()
+        return digest
+
+    def test_database_only_bound_checkpoint_has_no_storage_archive(self):
+        digest = self.make_db_only_kit()
+        proposed = self.record()
+        proof = self.verify(proposed)
+        self.assertEqual(proof['metadata_sha256'], digest)
+        self.assertFalse(any(path.name.endswith('.tar.gz') for path in self.directory.iterdir()))
+        self.put(self.directory / self.names['storage_archive'], b'foreign payload')
+        with self.assertRaises(worker.Refusal):
+            self.verify(proposed)
+
     def test_record_and_verify_exact_binding_without_cutover(self):
         with mock.patch.object(worker, 'compose') as compose:
             proposed = self.record()
@@ -10880,8 +10975,15 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
         self.assertFalse(worker.journal_exists())
 
 
-    def _capture_transaction(self, failure=None):
+    def _capture_transaction(self, failure=None, *, db_only=False):
         from contextlib import contextmanager
+        if db_only:
+            self.make_db_only_kit()
+            self.lock['schema_migrations'] = ['CreateExample1']
+            self.candidate_lock['schema_migrations'] = ['CreateExample1']
+            target = Path(self.staged['compose_project_dir']) / 'deploy/user/update-backup.py'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.put(target, Path(__file__).with_name('update-backup.py').read_bytes(), 0o644)
 
         # The fixture already owns a verified captured kit. Exercise the
         # actual capture_and_activate path with its native boundary mocked.
@@ -10947,6 +11049,10 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
             loaded = original_loader(config, lock, name, directory=directory)
             if name == 'update-backup.py':
                 loaded = dict(loaded, SSD_DRAIN_HANDOFF_PROTOCOL=worker.SSD_DRAIN_HANDOFF_PROTOCOL)
+                if not db_only:
+                    # Historical full-checkpoint contract in this existing fixture.
+                    for key in ('DB_ONLY_FORMAT', 'DB_ONLY_RECEIPT_FORMAT', 'DB_ONLY_HANDOFF'):
+                        loaded.pop(key, None)
             return loaded
 
         @contextmanager
@@ -10997,7 +11103,8 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
             capture.assert_called_once_with(
                 self.worker_config, b'key', self.lock, self.lock,
                 self.descriptors, self.candidate, 'capture',
-                plan=plan, allow_ssd_capture=True, drain_handoff=mock.ANY, expected_external=None)
+                plan=plan, allow_ssd_capture=True, drain_handoff=mock.ANY, expected_external=None,
+                **({'db_only': True} if db_only else {}))
             legacy.assert_not_called()
             activate.assert_not_called()
             compose.assert_not_called()
@@ -11020,6 +11127,15 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
         journal = worker.read_bundle_journal(ssd_recovery=True)
         self.assertEqual(journal['step'], 'DEPLOY')
         self.assertEqual(journal['candidate'], self.candidate)
+        worker.verify_ssd_pre_database_recovery(
+            self.worker_config, mock.Mock(), b'key', journal, self.descriptors)
+
+    def test_operational_database_only_capture_uses_same_fenced_transaction(self):
+        events = self._capture_transaction(db_only=True)
+        self.assertEqual(events, ['fence', 'sql', 'confirm', 'confirm', 'journal', 'cutover'])
+        journal = worker.read_bundle_journal(ssd_recovery=True)
+        self.assertEqual(journal['step'], 'DEPLOY')
+        self.assertFalse(any(path.name.endswith('.tar.gz') for path in self.directory.iterdir()))
         worker.verify_ssd_pre_database_recovery(
             self.worker_config, mock.Mock(), b'key', journal, self.descriptors)
 
